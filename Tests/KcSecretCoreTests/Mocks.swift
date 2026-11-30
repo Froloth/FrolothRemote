@@ -160,6 +160,79 @@ final class MockProcessExecutor: ProcessExecutor {
     }
 }
 
+final class InMemoryOwnerAuthStore: OwnerAuthStore {
+    var seed: Data?
+
+    init(seed: Data? = nil) {
+        self.seed = seed
+    }
+
+    func saveTOTPSeed(_ seed: Data) throws {
+        self.seed = seed
+    }
+
+    func loadTOTPSeed() throws -> Data? {
+        seed
+    }
+
+    func hasTOTPSeed() throws -> Bool {
+        seed != nil
+    }
+
+    @discardableResult
+    func deleteTOTPSeed() throws -> Bool {
+        let existed = seed != nil
+        seed = nil
+        return existed
+    }
+}
+
+final class MockRemoteHandoffRunner: RemoteHandoffRunner {
+    var simulatedSecret: String?
+    var outcomeToReturn: RemoteHandoffOutcome?
+    var callCount = 0
+
+    init(simulatedSecret: String? = nil, outcomeToReturn: RemoteHandoffOutcome? = nil) {
+        self.simulatedSecret = simulatedSecret
+        self.outcomeToReturn = outcomeToReturn
+    }
+
+    func runSession(
+        keyName: String,
+        reason: String?,
+        secretPolicy: SecretPolicy,
+        totpSecret: Data,
+        timeoutSeconds: Int,
+        port: UInt16,
+        publicURL: String?,
+        tunnelMode: RemoteTunnelMode,
+        onReady: (RemoteHandoffReadyInfo) -> Void,
+        onVerifiedSecret: (String) throws -> Void
+    ) throws -> RemoteHandoffOutcome {
+        callCount += 1
+        let base = try publicURL.map { try PublicURLValidator.validateAndNormalize($0) } ?? "http://127.0.0.1:45678"
+        onReady(RemoteHandoffReadyInfo(
+            keyName: keyName,
+            url: "\(base)/s/mock-session-token",
+            localPort: port == 0 ? 45678 : port,
+            expiresAt: Date(timeIntervalSince1970: 1_800_000_000),
+            tunnelMode: tunnelMode
+        ))
+
+        if let secret = simulatedSecret {
+            try onVerifiedSecret(secret)
+            return .completed(RemoteHandoffCompletion(
+                keyName: keyName,
+                maskedPreview: maskSecret(secret),
+                byteCount: secret.utf8.count,
+                verifiedBy: "totp",
+                policy: secretPolicy
+            ))
+        }
+        return outcomeToReturn ?? .expired
+    }
+}
+
 final class CapturedOutput: CLIOutput {
     var stdoutLines: [String] = []
     var stderrLines: [String] = []

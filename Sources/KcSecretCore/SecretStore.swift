@@ -53,11 +53,21 @@ public extension SecretStore {
 }
 
 public final class KeychainSecretStore: SecretStore {
-    public static let defaultService = "dev.oozoofrog.kc-secret"
+    public static let defaultService = "io.kc-secret.cli"
+
+    public static func resolvedDefaultService(
+        environment: [String: String] = ProcessInfo.processInfo.environment
+    ) -> String {
+        if let override = environment["KC_SECRET_SERVICE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !override.isEmpty {
+            return override
+        }
+        return defaultService
+    }
 
     public let service: String
 
-    public init(service: String = KeychainSecretStore.defaultService) {
+    public init(service: String = KeychainSecretStore.resolvedDefaultService()) {
         self.service = service
     }
 

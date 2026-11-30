@@ -23,26 +23,32 @@ public struct StandardCLIOutput: CLIOutput {
 
 public final class AppRunner {
     private let store: any SecretStore
+    private let authStore: any OwnerAuthStore
     private let clipboard: any ClipboardProvider
     private let input: any SecretInputProvider
     private let securePrompt: any SecurePromptProvider
+    private let remoteHandoff: any RemoteHandoffRunner
     private let executor: any ProcessExecutor
     private let output: any CLIOutput
     private let now: () -> Date
 
     public init(
         store: any SecretStore = KeychainSecretStore(),
+        authStore: any OwnerAuthStore = KeychainOwnerAuthStore(),
         clipboard: any ClipboardProvider = PasteboardClipboard(),
         input: any SecretInputProvider = StandardSecretInputProvider(),
         securePrompt: any SecurePromptProvider = NativeSecurePromptProvider(),
+        remoteHandoff: any RemoteHandoffRunner = LoopbackRemoteHandoffRunner(),
         executor: any ProcessExecutor = RedactingProcessExecutor(),
         output: any CLIOutput = StandardCLIOutput(),
         now: @escaping () -> Date = { Date() }
     ) {
         self.store = store
+        self.authStore = authStore
         self.clipboard = clipboard
         self.input = input
         self.securePrompt = securePrompt
+        self.remoteHandoff = remoteHandoff
         self.executor = executor
         self.output = output
         self.now = now
@@ -103,6 +109,32 @@ public final class AppRunner {
                 ttlSeconds: ttlSeconds,
                 oneTime: oneTime
             )
+
+        case let .remoteRequest(
+            keyName,
+            reason,
+            ttlSeconds,
+            oneTime,
+            timeoutSeconds,
+            port,
+            publicURL,
+            tunnelMode,
+            jsonOutput
+        ):
+            return try handleRemoteRequest(
+                keyName: keyName,
+                reason: reason,
+                ttlSeconds: ttlSeconds,
+                oneTime: oneTime,
+                timeoutSeconds: timeoutSeconds,
+                port: port,
+                publicURL: publicURL,
+                tunnelMode: tunnelMode,
+                jsonOutput: jsonOutput
+            )
+
+        case let .auth(action):
+            return try handleAuth(action)
 
         case let .run(envBindings, fdBindings, stdinKey, executable, arguments):
             return try handleRun(
@@ -203,6 +235,159 @@ public final class AppRunner {
             "Saved \(keyName) to macOS Keychain (\(masked), \(byteCount) bytes\(policySuffix))."
         )
         return 0
+    }
+
+    private func handleAuth(_ action: AuthAction) throws -> Int32 {
+        switch action {
+        case let .initTOTP(label, force):
+            guard input.isStdinTTY else {
+                output.writeStderr("Error: 'auth init' requires an interactive TTY so only the human owner can enroll an authenticator.")
+                return 1
+            }
+            if try authStore.hasTOTPSeed(), !force {
+                output.writeStderr("Error: Remote owner TOTP is already configured. Pass '--force' to rotate it.")
+                return 1
+            }
+            let seed = try TOTPAuth.generateSecret()
+            try authStore.saveTOTPSeed(seed)
+            let resolvedLabel = label ?? ProcessInfo.processInfo.hostName
+            let uri = TOTPAuth.otpauthURI(secret: seed, label: resolvedLabel)
+            let manualBase32 = TOTPAuth.base32Encode(seed)
+            output.writeStdout("Configured remote owner TOTP authentication in macOS Keychain.")
+            output.writeStdout("Add this key to Apple Passwords, 1Password, or any TOTP authenticator app:")
+            output.writeStdout("  URI: \(uri)")
+            output.writeStdout("  Manual Base32: \(manualBase32)")
+            output.writeStdout("This seed will not be shown again.")
+            return 0
+
+        case .status:
+            let configured = try authStore.hasTOTPSeed()
+            if configured {
+                output.writeStdout("Remote owner auth: configured (TOTP)")
+            } else {
+                output.writeStdout("Remote owner auth: not configured (run 'kc-secret auth init' in a terminal)")
+            }
+            return 0
+
+        case .reset:
+            guard input.isStdinTTY else {
+                output.writeStderr("Error: 'auth reset' requires an interactive TTY.")
+                return 1
+            }
+            let deleted = try authStore.deleteTOTPSeed()
+            if deleted {
+                output.writeStdout("Deleted remote owner TOTP seed from macOS Keychain.")
+                return 0
+            } else {
+                output.writeStderr("Remote owner TOTP seed is not configured.")
+                return 1
+            }
+        }
+    }
+
+    private func handleRemoteRequest(
+        keyName: String,
+        reason: String?,
+        ttlSeconds: Int?,
+        oneTime: Bool,
+        timeoutSeconds: Int,
+        port: UInt16,
+        publicURL: String?,
+        tunnelMode: RemoteTunnelMode,
+        jsonOutput: Bool
+    ) throws -> Int32 {
+        guard let totpSecret = try authStore.loadTOTPSeed(), !totpSecret.isEmpty else {
+            output.writeStderr("Error: \(RemoteHandoffError.authNotConfigured.description)")
+            return 1
+        }
+
+        let policy = makePolicy(ttlSeconds: ttlSeconds, oneTime: oneTime)
+        let outcome = try remoteHandoff.runSession(
+            keyName: keyName,
+            reason: reason,
+            secretPolicy: policy,
+            totpSecret: totpSecret,
+            timeoutSeconds: timeoutSeconds,
+            port: port,
+            publicURL: publicURL,
+            tunnelMode: tunnelMode,
+            onReady: { ready in
+                if jsonOutput {
+                    output.writeStdout(Self.encodeJSONLine([
+                        "event": "ready",
+                        "key": ready.keyName,
+                        "url": ready.url,
+                        "local_port": Int(ready.localPort),
+                        "expires_at": Self.formatDate(ready.expiresAt),
+                        "auth": "totp",
+                    ]))
+                } else {
+                    output.writeStdout("Remote handoff ready for \(ready.keyName) (TOTP required, expires \(Self.formatDate(ready.expiresAt))):")
+                    output.writeStdout("  URL: \(ready.url)")
+                }
+            },
+            onVerifiedSecret: { verifiedSecret in
+                try store.set(name: keyName, secret: verifiedSecret, policy: policy)
+            }
+        )
+
+        switch outcome {
+        case let .completed(completion):
+            if jsonOutput {
+                var payload: [String: Any] = [
+                    "event": "completed",
+                    "ok": true,
+                    "key": completion.keyName,
+                    "masked": completion.maskedPreview,
+                    "bytes": completion.byteCount,
+                    "verified_by": completion.verifiedBy,
+                    "one_time": completion.policy.oneTime,
+                ]
+                if let expiresAt = completion.policy.expiresAt {
+                    payload["expires_at"] = Self.formatDate(expiresAt)
+                }
+                output.writeStdout(Self.encodeJSONLine(payload))
+            } else {
+                let policySuffix = Self.formatPolicySuffix(completion.policy)
+                output.writeStdout(
+                    "Saved \(completion.keyName) to macOS Keychain via \(completion.verifiedBy) (\(completion.maskedPreview), \(completion.byteCount) bytes\(policySuffix))."
+                )
+            }
+            return 0
+
+        case .burned:
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "event": "failed",
+                    "ok": false,
+                    "key": keyName,
+                    "error": "session_burned",
+                ]))
+            }
+            output.writeStderr("Error: Remote handoff session destroyed after too many failed verification attempts.")
+            return 1
+
+        case .expired:
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "event": "failed",
+                    "ok": false,
+                    "key": keyName,
+                    "error": "timeout",
+                ]))
+            }
+            output.writeStderr("Error: Remote handoff session timed out before verification.")
+            return 1
+        }
+    }
+
+    private static func encodeJSONLine(_ object: [String: Any]) -> String {
+        guard let data = try? JSONSerialization.data(withJSONObject: object, options: [.sortedKeys]),
+              let string = String(data: data, encoding: .utf8)
+        else {
+            return "{}"
+        }
+        return string
     }
 
     private func handleRun(

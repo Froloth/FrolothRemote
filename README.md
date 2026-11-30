@@ -1,32 +1,26 @@
 # kc-secret
 
-T3 Code(`pingdotgg/t3code`)의 보안 정보 전달(`request_secret` / secure input) 패턴을 따르는 범용 macOS Keychain 기반 비밀 핸드오프 CLI입니다.  
-AI 에이전트가 비밀 원문을 보거나 로그·대화 기록·임시 파일·프로세스 인자(`argv`)에 남기지 않고도 안전하게 로컬 CLI·명령에 중요 정보를 전달할 수 있습니다.
+A macOS Keychain secret handoff CLI for AI coding agents — supporting both **local** (TTY / native macOS secure dialog) and **remote/mobile** (out-of-band TOTP-verified one-time web handoff) secret entry, plus **real-time `[REDACTED]` output filtering**.
 
-## T3 보안 정보 전달 패턴과의 대응
+Secrets are stored directly in your macOS Keychain and injected at the execution boundary (environment variables, anonymous pipe file descriptors, or stdin) so AI agents never see raw secret values in chat history, logs, temporary files, or process arguments.
 
-| T3 Code (`request_secret`) 패턴 | `kc-secret` 구현 |
-| --- | --- |
-| 에이전트가 채팅창에 비밀 붙여넣기를 요구하지 않고 **사용자 전용 보안 입력 UI**를 띄움 | `kc-secret request <KEY> --gui --reason "..."` (`AppKit` `NSAlert` + `NSSecureTextField`) 또는 대화형 에코 비활성 TTY(`readpassphrase` `RPP_ECHO_OFF`) |
-| 비대화형 파이프·우회 입력 차단 | `set` / `request`에서 비-TTY 파이프 입력과 `--stdin` 플래그를 원천 차단 (종료 코드 `1`/`2`) |
-| 비밀 원문을 대화 기록·로그·`argv`에 남기지 않음 | CLI 인자 비밀 전달 금지, 출력은 마스킹 프리뷰(`***` 또는 `앞4...뒤4`)와 바이트 길이만 출력 |
-| 스코프 격리 및 만료(TTL)·일회성 핸드오프 | `--ttl <SECONDS>` 만료 자동 파기 및 `--once` 1회 전달 즉시 삭제 (`kSecAttrComment` 메타데이터) |
-| 실행 경계 직접 주입 + 출력 유출 방지 | `kc-secret run`에서 env(`--secret`/`--env`), 익명 파이프 FD(`--fd`, 임시 파일 없음), stdin(`--stdin-secret`) 주입 + **실시간 stdout/stderr `[REDACTED]` 스트리밍 마스킹** |
+## Security Model
 
-## 보안 모델 (절대 불변 조건)
+1. **Zero Secret Exposure to Agents**: Raw secrets are never accepted as CLI arguments (`argv`), never written to disk/temp files, and never printed to stdout/stderr. Commands emit only masked previews (`***` for ≤10 chars, otherwise `<first4>...<last4>`) and byte lengths.
+2. **Real-Time Output Redaction (`[REDACTED]`)**: `kc-secret run` launches child processes via `posix_spawnp` and filters both stdout and stderr through a chunk-boundary-safe `StreamRedactor`. Even if a child tool accidentally echoes a secret across arbitrary read buffer boundaries, it is redacted to `[REDACTED]` before reaching the caller.
+3. **Owner-Only Local Input (Non-TTY Blocked)**: `set` and `request` block non-TTY piped stdin and `--stdin` flags so agents cannot bypass owner entry. Local entry requires either an interactive no-echo TTY (`readpassphrase` with `RPP_ECHO_OFF` + `memset_s` zeroization) or the native macOS secure dialog (`--gui`, `NSAlert` + `NSSecureTextField`).
+4. **Remote/Mobile Owner Verification (Out-of-Band)**:
+   - One-time owner enrollment (`kc-secret auth init`, TTY-only) stores a 160-bit RFC 6238 TOTP seed in an isolated Keychain service (`<service>.auth`) compatible with Apple Passwords, 1Password, and any authenticator app.
+   - `kc-secret remote-request` binds strictly to loopback (`127.0.0.1`, never `0.0.0.0`), rejects external plaintext `http://` URLs, requires a 256-bit one-time URL token + hidden CSRF token + 6-digit TOTP verification (with replay-step tracking and `Sec-Fetch-Site: cross-site` blocking), burns the session after 5 failed attempts, and shuts down immediately after a single verified submission.
+   - The agent only receives `{ "event": "ready", "url": "...", "expires_at": "..." }` and `{ "event": "completed", "ok": true, "key": "...", "masked": "...", "verified_by": "totp" }` — never the secret itself.
+5. **Isolated Keychain Namespace & Ephemeral Policies**: Uses Apple's native `Security` framework directly under service `io.kc-secret.cli` (overridable via `KC_SECRET_SERVICE`) with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (no iCloud sync). Supports `--ttl <SECONDS>` automatic expiry/purge and `--once` single-use consumption.
 
-1. **에이전트 비노출**: 비밀 원문은 stdout/stderr/로그/프로세스 인자(`argv`)/임시 파일에 평문으로 노출되지 않습니다.
-2. **실시간 출력 Redaction**: `kc-secret run`은 `posix_spawnp`로 하위 프로세스를 실행하고 stdout/stderr를 청크 경계 분할에 안전한 `StreamRedactor`로 실시간 필터링해, 하위 프로세스가 실수로 비밀을 출력하더라도 `[REDACTED]`로 치환합니다.
-3. **사용자 전용 입력/승인**: 오너가 직접 터미널 TTY(에코 비활성 + 입력 버퍼 `memset_s` 제로화) 또는 네이티브 macOS 보안 입력 창(`--gui`, `NSSecureTextField`)으로만 비밀을 입력합니다. 비-TTY 파이프 입력은 차단됩니다.
-4. **전용 Keychain 네임스페이스 격리**: Apple `Security` 프레임워크를 직접 호출하며, 전용 서비스 `dev.oozoofrog.kc-secret` (`kSecAttrAccessibleWhenUnlockedThisDeviceOnly`, iCloud 미동기화)만 접근합니다. 다른 앱·iCloud·자격 증명 파일은 절대 조회하지 않습니다.
-5. **디스크 흔적 없는 전달**: `--fd`는 익명 파이프(`pipe()`)와 `POSIX_SPAWN_CLOEXEC_DEFAULT` + `posix_spawn_file_actions_addinherit_np`를 사용해 임시 파일 없이 읽기 전용 FD만 자식 프로세스에 상속합니다.
-
-## 요구 사항
+## Requirements
 
 - macOS 14+
-- Swift 6.0+ 툴체인
+- Swift 6.0+ toolchain
 
-## 빌드 및 설치
+## Build & Install
 
 ```sh
 swift test
@@ -36,70 +30,85 @@ ln -sf "$(pwd)/.build/release/kc-secret" ~/.local/bin/kc-secret
 kc-secret --help
 ```
 
-`~/.local/bin`이 `PATH`에 포함되어 있어야 합니다.
+Ensure `~/.local/bin` is on your `PATH`.
 
-## 사용법
+## Usage
 
-### 1. 사용자 전용 보안 입력으로 비밀 등록 (`request` / `set`)
+### 1. Local Owner Input (`request` / `set` / `import-clipboard`)
 
 ```sh
-# 네이티브 macOS 보안 입력 창(NSSecureTextField)으로 등록 — 에이전트가 호출해도 오너만 직접 입력 가능
-kc-secret request OPENAI_API_KEY --gui --reason "로컬 테스트 실행용"
+# Native macOS secure dialog (NSSecureTextField) — usable even when triggered from an agent
+kc-secret request OPENAI_API_KEY --gui --reason "Run local integration tests"
 
-# 만료 시간(TTL) 및 일회성(--once) 핸드오프 비밀 등록
-kc-secret request DEPLOY_TOKEN --gui --ttl 300 --once --reason "1회 배포용"
+# Ephemeral one-time secret with 5-minute TTL
+kc-secret request DEPLOY_TOKEN --gui --ttl 300 --once --reason "Single release upload"
 
-# 터미널 TTY에서 에코 비활성 입력
+# Interactive no-echo terminal prompt
 kc-secret set GEMINI_API_KEY
-```
 
-### 2. 클립보드에서 가져오기 (`import-clipboard`)
-
-```sh
+# Import from macOS clipboard and immediately clear it
 kc-secret import-clipboard GEMINI_API_KEY --prefix AIza
-# Saved GEMINI_API_KEY to macOS Keychain (AIza...tNsg, 39 bytes). Clipboard cleared.
 ```
 
-### 3. 범용 보안 전달 실행 (`run`)
+### 2. Remote / Mobile Owner Verification (`auth` + `remote-request`)
 
-하위 프로세스가 실수로 비밀을 stdout/stderr에 출력해도 실시간 `[REDACTED]`로 마스킹됩니다.
+One-time setup in an interactive terminal on your Mac:
 
 ```sh
-# 키 이름과 다른 환경변수로 매핑 주입
+# Generates a 160-bit TOTP seed in isolated Keychain and prints the otpauth:// URI once
+kc-secret auth init --label "my-mac"
+kc-secret auth status
+```
+
+Add the printed `otpauth://` URI or Base32 key to Apple Passwords, 1Password, or your authenticator app on iPhone.
+
+When working remotely from mobile or another machine:
+
+```sh
+# Option A: Via Cloudflare Quick Tunnel (temporary HTTPS tunnel, auto-terminated on completion)
+kc-secret remote-request API_TOKEN --tunnel cloudflared --once --ttl 600 --reason "Approve remote deploy" --json
+
+# Option B: Via Tailscale Serve / reverse proxy (HTTPS-only enforced for external hosts)
+# (On Mac: tailscale serve --https=443 http://127.0.0.1:8787)
+kc-secret remote-request API_TOKEN --port 8787 --public-url https://my-mac.example.ts.net --once --json
+
+# Option C: Loopback-only (for SSH port forwarding: ssh -L 8787:127.0.0.1:8787 host)
+kc-secret remote-request API_TOKEN --port 8787 --once --json
+```
+
+Open the generated one-time HTTPS link on your iPhone, enter your 6-digit TOTP code + secret, and tap **Verify & Save to Mac Keychain**. The link closes immediately after saving.
+
+### 3. Universal Secret Delivery (`run`)
+
+Child process stdout and stderr are automatically filtered in real time (`[REDACTED]`).
+
+```sh
+# Inject Keychain key under a different environment variable name
 kc-secret run --secret MY_API_KEY --env API_TOKEN -- your-cli --flag
 kc-secret run --env API_TOKEN=MY_API_KEY -- your-cli --flag
 
-# 기존 호환 형식 (-k / --key / --keys)
-kc-secret run -k GEMINI_API_KEY -- swift test
+# Inject multiple keys directly as matching env vars
+kc-secret run -k OPENAI_API_KEY -- swift test
 kc-secret run --keys OPENAI_API_KEY,ANTHROPIC_API_KEY -- npm test
 
-# 임시 파일 없이 익명 파이프 FD로 주입 (/dev/fd/$SECRET_FD)
+# Inject via an anonymous read-only pipe FD (no temp files on disk)
 kc-secret run --fd SECRET_FD=MY_TOKEN -- sh -c 'my-tool --token-file "/dev/fd/$SECRET_FD"'
 
-# stdin 파이프로 비밀 직접 주입
+# Inject via child process stdin pipe
 kc-secret run --stdin-secret MY_TOKEN -- my-tool --token-stdin
 ```
 
-### 4. `hn-cli` 등 로컬 CLI와의 연동 예시
-
-`hn-cli`는 자체 Keychain 세션(`hn-cli login`)을 사용하며, `kc-secret`과 함께 쓰면 에이전트가 비밀을 전혀 보지 않고도 외부 API 키·보조 토큰을 결합해 자동화할 수 있습니다.
+### 4. Inspect, List, and Delete
 
 ```sh
-# 1) 오너가 네이티브 보안 창으로 1회성/단기 토큰 등록
-kc-secret request HN_WEBHOOK_SECRET --gui --ttl 600 --reason "hn-cli 제출 후 알림 전송"
-
-# 2) 에이전트가 비밀 원문 없이 hn-cli 및 보조 도구 실행 (출력 자동 [REDACTED])
-kc-secret run --secret HN_WEBHOOK_SECRET --env WEBHOOK_SECRET -- \
-  sh -c 'hn-cli status --json && curl -fsS -H "X-Secret: $WEBHOOK_SECRET" https://example.internal/hook'
-```
-
-### 5. 조회·목록·삭제 (`status` / `list` / `delete`)
-
-```sh
-kc-secret status GEMINI_API_KEY
+kc-secret status MY_API_KEY
 kc-secret list
-kc-secret delete GEMINI_API_KEY
+kc-secret delete MY_API_KEY
 ```
 
-- `list`는 `kSecReturnData`를 생략해 비밀 본문에 접근하지 않고 키 이름·수정 시각·정책 태그(`[once]`, `[expires=...]`)만 출력합니다.
-- 키 이름 및 환경변수 이름은 `^[A-Za-z_][A-Za-z0-9_]*$`만 허용합니다(위반 시 종료 코드 `2`).
+- `list` omits `kSecReturnData`, so listing keys and policies (`[once]`, `[expires=...]`) never reads secret payloads.
+- Key and environment variable names must match `^[A-Za-z_][A-Za-z0-9_]*$` (exit code `2` if invalid).
+
+## License
+
+MIT — see [LICENSE](LICENSE).

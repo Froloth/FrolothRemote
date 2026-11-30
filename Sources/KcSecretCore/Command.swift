@@ -20,10 +20,28 @@ public struct FDSecretBinding: Equatable, Sendable {
     }
 }
 
+public enum AuthAction: Equatable, Sendable {
+    case initTOTP(label: String?, force: Bool)
+    case status
+    case reset
+}
+
 public enum CLICommand: Equatable, Sendable {
     case importClipboard(keyName: String, prefix: String?, keepClipboard: Bool, ttlSeconds: Int?, oneTime: Bool)
     case set(keyName: String, useGUI: Bool, ttlSeconds: Int?, oneTime: Bool)
     case request(keyName: String, reason: String?, useGUI: Bool, ttlSeconds: Int?, oneTime: Bool)
+    case remoteRequest(
+        keyName: String,
+        reason: String?,
+        ttlSeconds: Int?,
+        oneTime: Bool,
+        timeoutSeconds: Int,
+        port: UInt16,
+        publicURL: String?,
+        tunnelMode: RemoteTunnelMode,
+        jsonOutput: Bool
+    )
+    case auth(AuthAction)
     case run(
         envBindings: [EnvSecretBinding],
         fdBindings: [FDSecretBinding],
@@ -48,6 +66,9 @@ public enum CLIParseError: Error, Equatable, CustomStringConvertible {
     case missingOptionValue(String)
     case unknownOption(String)
     case invalidTTL(String)
+    case invalidTimeout(String)
+    case invalidPort(String)
+    case invalidTunnelMode(String)
     case missingSecretForEnv(String)
     case duplicateStdinSecret
     case missingKeysForRun
@@ -78,6 +99,12 @@ public enum CLIParseError: Error, Equatable, CustomStringConvertible {
             return "Unknown option '\(option)'."
         case let .invalidTTL(raw):
             return "Invalid --ttl value '\(raw)'. Expected a positive integer number of seconds."
+        case let .invalidTimeout(raw):
+            return "Invalid --timeout value '\(raw)'. Expected a positive integer number of seconds."
+        case let .invalidPort(raw):
+            return "Invalid --port value '\(raw)'. Expected an integer between 0 and 65535."
+        case let .invalidTunnelMode(raw):
+            return "Invalid --tunnel value '\(raw)'. Expected one of: none, cloudflared, tailscale."
         case let .missingSecretForEnv(envVar):
             return "Option '--env \(envVar)' requires a preceding '--secret <KEY>' or '--env <VAR>=<KEY>' syntax."
         case .duplicateStdinSecret:
@@ -94,10 +121,14 @@ public enum CLIParseError: Error, Equatable, CustomStringConvertible {
 
 public enum CLIParser {
     public static let usageText = """
-    kc-secret - macOS Keychain secret handoff CLI (T3 secure-input pattern)
+    kc-secret - macOS Keychain secret handoff CLI (local & remote out-of-band)
 
     USAGE:
+      kc-secret auth init [--label <LABEL>] [--force]
+      kc-secret auth status
+      kc-secret auth reset
       kc-secret request <KEY_NAME> [--reason <TEXT>] [--gui] [--ttl <SEC>] [--once]
+      kc-secret remote-request <KEY_NAME> [--reason <TEXT>] [--ttl <SEC>] [--once] [--timeout <SEC>] [--port <PORT>] [--public-url <HTTPS_URL>] [--tunnel none|cloudflared|tailscale] [--json]
       kc-secret set <KEY_NAME> [--gui] [--ttl <SEC>] [--once]
       kc-secret import-clipboard <KEY_NAME> [--prefix <PREFIX>] [--keep-clipboard] [--ttl <SEC>] [--once]
       kc-secret run [DELIVERY OPTIONS]... -- <COMMAND> [ARGS...]
@@ -107,7 +138,9 @@ public enum CLIParser {
       kc-secret --help | -h
 
     SUBCOMMANDS:
-      request           Prompt the human owner for a secret (interactive no-echo TTY or --gui native dialog).
+      auth              Configure or inspect owner TOTP verification for remote handoffs (TTY-only init).
+      request           Prompt the human owner locally (interactive no-echo TTY or --gui native dialog).
+      remote-request    Start a loopback one-time TOTP-verified web handoff for remote/mobile browsers.
       set               Store a secret from interactive no-echo TTY or --gui native dialog (non-TTY piped stdin is blocked).
       import-clipboard  Read secret from macOS clipboard, store in Keychain, and clear clipboard.
       run               Inject Keychain secrets via env/FD/stdin into a child process with real-time [REDACTED] output filtering.
@@ -139,12 +172,16 @@ public enum CLIParser {
         switch subcommand {
         case "--help", "-h", "help":
             return .help
+        case "auth":
+            return try parseAuth(rest)
         case "import-clipboard":
             return try parseImportClipboard(rest)
         case "set":
             return try parseSet(rest)
         case "request":
             return try parseRequest(rest)
+        case "remote-request":
+            return try parseRemoteRequest(rest)
         case "run":
             return try parseRun(rest)
         case "status":
@@ -156,6 +193,157 @@ public enum CLIParser {
         default:
             throw CLIParseError.unknownSubcommand(subcommand)
         }
+    }
+
+    private static func parseAuth(_ args: [String]) throws -> CLICommand {
+        guard let action = args.first else {
+            throw CLIParseError.missingSubcommand
+        }
+        let rest = Array(args.dropFirst())
+        switch action {
+        case "--help", "-h":
+            return .help
+        case "status":
+            for arg in rest {
+                if arg == "--help" || arg == "-h" { return .help }
+                if arg.hasPrefix("-") { throw CLIParseError.unknownOption(arg) }
+                throw CLIParseError.unexpectedArgument(arg)
+            }
+            return .auth(.status)
+        case "reset":
+            for arg in rest {
+                if arg == "--help" || arg == "-h" { return .help }
+                if arg.hasPrefix("-") { throw CLIParseError.unknownOption(arg) }
+                throw CLIParseError.unexpectedArgument(arg)
+            }
+            return .auth(.reset)
+        case "init":
+            var label: String?
+            var force = false
+            var index = 0
+            while index < rest.count {
+                let arg = rest[index]
+                switch arg {
+                case "--help", "-h":
+                    return .help
+                case "--force":
+                    force = true
+                    index += 1
+                case "--label":
+                    guard index + 1 < rest.count else {
+                        throw CLIParseError.missingOptionValue("--label")
+                    }
+                    label = rest[index + 1]
+                    index += 2
+                default:
+                    if arg.hasPrefix("--label=") {
+                        label = String(arg.dropFirst("--label=".count))
+                        index += 1
+                    } else if arg.hasPrefix("-") {
+                        throw CLIParseError.unknownOption(arg)
+                    } else {
+                        throw CLIParseError.unexpectedArgument(arg)
+                    }
+                }
+            }
+            return .auth(.initTOTP(label: label, force: force))
+        default:
+            throw CLIParseError.unknownSubcommand("auth \(action)")
+        }
+    }
+
+    private static func parseRemoteRequest(_ args: [String]) throws -> CLICommand {
+        var keyName: String?
+        var reason: String?
+        var ttlSeconds: Int?
+        var oneTime = false
+        var timeoutSeconds = 300
+        var port: UInt16 = 0
+        var publicURL: String?
+        var tunnelMode: RemoteTunnelMode = .none
+        var jsonOutput = false
+
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+            switch arg {
+            case "--help", "-h":
+                return .help
+            case "--once":
+                oneTime = true
+                index += 1
+            case "--json":
+                jsonOutput = true
+                index += 1
+            case "--reason":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--reason") }
+                reason = args[index + 1]
+                index += 2
+            case "--ttl":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--ttl") }
+                ttlSeconds = try parsePositiveInt(args[index + 1])
+                index += 2
+            case "--timeout":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--timeout") }
+                timeoutSeconds = try parsePositiveTimeout(args[index + 1])
+                index += 2
+            case "--port":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--port") }
+                port = try parsePort(args[index + 1])
+                index += 2
+            case "--public-url":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--public-url") }
+                publicURL = args[index + 1]
+                index += 2
+            case "--tunnel":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--tunnel") }
+                tunnelMode = try parseTunnelMode(args[index + 1])
+                index += 2
+            default:
+                if arg.hasPrefix("--reason=") {
+                    reason = String(arg.dropFirst("--reason=".count))
+                    index += 1
+                } else if arg.hasPrefix("--ttl=") {
+                    ttlSeconds = try parsePositiveInt(String(arg.dropFirst("--ttl=".count)))
+                    index += 1
+                } else if arg.hasPrefix("--timeout=") {
+                    timeoutSeconds = try parsePositiveTimeout(String(arg.dropFirst("--timeout=".count)))
+                    index += 1
+                } else if arg.hasPrefix("--port=") {
+                    port = try parsePort(String(arg.dropFirst("--port=".count)))
+                    index += 1
+                } else if arg.hasPrefix("--public-url=") {
+                    publicURL = String(arg.dropFirst("--public-url=".count))
+                    index += 1
+                } else if arg.hasPrefix("--tunnel=") {
+                    tunnelMode = try parseTunnelMode(String(arg.dropFirst("--tunnel=".count)))
+                    index += 1
+                } else if arg.hasPrefix("-") {
+                    throw CLIParseError.unknownOption(arg)
+                } else if keyName == nil {
+                    keyName = arg
+                    index += 1
+                } else {
+                    throw CLIParseError.secretPassedAsArgument
+                }
+            }
+        }
+
+        guard let resolvedKey = keyName else {
+            throw CLIParseError.missingKeyName(subcommand: "remote-request")
+        }
+        try validateKey(resolvedKey)
+        return .remoteRequest(
+            keyName: resolvedKey,
+            reason: reason,
+            ttlSeconds: ttlSeconds,
+            oneTime: oneTime,
+            timeoutSeconds: timeoutSeconds,
+            port: port,
+            publicURL: publicURL,
+            tunnelMode: tunnelMode,
+            jsonOutput: jsonOutput
+        )
     }
 
     private static func parseImportClipboard(_ args: [String]) throws -> CLICommand {
@@ -568,6 +756,27 @@ public enum CLIParser {
             throw CLIParseError.invalidTTL(raw)
         }
         return value
+    }
+
+    private static func parsePositiveTimeout(_ raw: String) throws -> Int {
+        guard let value = Int(raw), value > 0 else {
+            throw CLIParseError.invalidTimeout(raw)
+        }
+        return value
+    }
+
+    private static func parsePort(_ raw: String) throws -> UInt16 {
+        guard let value = UInt16(raw) else {
+            throw CLIParseError.invalidPort(raw)
+        }
+        return value
+    }
+
+    private static func parseTunnelMode(_ raw: String) throws -> RemoteTunnelMode {
+        guard let mode = RemoteTunnelMode(rawValue: raw.lowercased()) else {
+            throw CLIParseError.invalidTunnelMode(raw)
+        }
+        return mode
     }
 
     private static func validateKey(_ name: String) throws {

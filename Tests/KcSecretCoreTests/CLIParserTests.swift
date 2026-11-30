@@ -214,4 +214,41 @@ struct CLIParserTests {
         #expect(try CLIParser.parse(["list"]) == .list)
         #expect(try CLIParser.parse(["delete", "API_KEY"]) == .delete(keyName: "API_KEY"))
     }
+
+    @Test("Parses auth and remote-request subcommands")
+    func parseAuthAndRemoteRequest() throws {
+        #expect(try CLIParser.parse(["auth", "init", "--label", "work-mac", "--force"]) == .auth(.initTOTP(label: "work-mac", force: true)))
+        #expect(try CLIParser.parse(["auth", "status"]) == .auth(.status))
+        #expect(try CLIParser.parse(["auth", "reset"]) == .auth(.reset))
+
+        let remoteCmd = try CLIParser.parse([
+            "remote-request",
+            "DEPLOY_KEY",
+            "--reason", "Remote mobile handoff",
+            "--ttl", "600",
+            "--once",
+            "--timeout", "180",
+            "--port", "8443",
+            "--public-url", "https://host.example.ts.net",
+            "--tunnel", "none",
+            "--json",
+        ])
+        #expect(
+            remoteCmd == .remoteRequest(
+                keyName: "DEPLOY_KEY",
+                reason: "Remote mobile handoff",
+                ttlSeconds: 600,
+                oneTime: true,
+                timeoutSeconds: 180,
+                port: 8443,
+                publicURL: "https://host.example.ts.net",
+                tunnelMode: .none,
+                jsonOutput: true
+            )
+        )
+
+        #expect(throws: CLIParseError.invalidTunnelMode("http")) {
+            try CLIParser.parse(["remote-request", "DEPLOY_KEY", "--tunnel", "http"])
+        }
+    }
 }
