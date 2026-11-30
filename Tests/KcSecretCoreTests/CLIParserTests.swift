@@ -10,7 +10,7 @@ struct CLIParserTests {
         #expect(try CLIParser.parse(["help"]) == .help)
     }
 
-    @Test("Parses import-clipboard with options")
+    @Test("Parses import-clipboard with options including ttl and once")
     func parseImportClipboard() throws {
         let cmd = try CLIParser.parse([
             "import-clipboard",
@@ -18,29 +18,90 @@ struct CLIParserTests {
             "--prefix",
             "AIza",
             "--keep-clipboard",
+            "--ttl",
+            "300",
+            "--once",
         ])
-        #expect(cmd == .importClipboard(keyName: "GEMINI_API_KEY", prefix: "AIza", keepClipboard: true))
+        #expect(
+            cmd == .importClipboard(
+                keyName: "GEMINI_API_KEY",
+                prefix: "AIza",
+                keepClipboard: true,
+                ttlSeconds: 300,
+                oneTime: true
+            )
+        )
 
         let cmdEquals = try CLIParser.parse([
             "import-clipboard",
             "--prefix=sk-",
             "OPENAI_API_KEY",
         ])
-        #expect(cmdEquals == .importClipboard(keyName: "OPENAI_API_KEY", prefix: "sk-", keepClipboard: false))
+        #expect(
+            cmdEquals == .importClipboard(
+                keyName: "OPENAI_API_KEY",
+                prefix: "sk-",
+                keepClipboard: false,
+                ttlSeconds: nil,
+                oneTime: false
+            )
+        )
     }
 
-    @Test("Parses set and rejects secret passed as positional CLI arg")
+    @Test("Parses set, blocks --stdin, and rejects secret passed as positional CLI arg")
     func parseSet() throws {
-        #expect(try CLIParser.parse(["set", "OPENAI_API_KEY"]) == .set(keyName: "OPENAI_API_KEY", fromStdin: false))
-        #expect(try CLIParser.parse(["set", "OPENAI_API_KEY", "--stdin"]) == .set(keyName: "OPENAI_API_KEY", fromStdin: true))
+        #expect(
+            try CLIParser.parse(["set", "OPENAI_API_KEY"]) ==
+                .set(keyName: "OPENAI_API_KEY", useGUI: false, ttlSeconds: nil, oneTime: false)
+        )
+        #expect(
+            try CLIParser.parse(["set", "OPENAI_API_KEY", "--gui", "--ttl=60", "--once"]) ==
+                .set(keyName: "OPENAI_API_KEY", useGUI: true, ttlSeconds: 60, oneTime: true)
+        )
 
+        #expect(throws: CLIParseError.stdinInputBlocked) {
+            try CLIParser.parse(["set", "OPENAI_API_KEY", "--stdin"])
+        }
         #expect(throws: CLIParseError.secretPassedAsArgument) {
             try CLIParser.parse(["set", "OPENAI_API_KEY", "sk-secret-in-argv"])
         }
     }
 
+    @Test("Parses request subcommand with reason, gui, ttl, and once")
+    func parseRequest() throws {
+        let cmd = try CLIParser.parse([
+            "request",
+            "HN_TOKEN",
+            "--reason",
+            "Authenticate hn-cli session",
+            "--gui",
+            "--ttl",
+            "600",
+            "--once",
+        ])
+        #expect(
+            cmd == .request(
+                keyName: "HN_TOKEN",
+                reason: "Authenticate hn-cli session",
+                useGUI: true,
+                ttlSeconds: 600,
+                oneTime: true
+            )
+        )
+
+        #expect(throws: CLIParseError.stdinInputBlocked) {
+            try CLIParser.parse(["request", "HN_TOKEN", "--stdin"])
+        }
+        #expect(throws: CLIParseError.invalidTTL("0")) {
+            try CLIParser.parse(["request", "HN_TOKEN", "--ttl", "0"])
+        }
+        #expect(throws: CLIParseError.invalidTTL("-10")) {
+            try CLIParser.parse(["request", "HN_TOKEN", "--ttl=-10"])
+        }
+    }
+
     @Test("Parses run with -k, --key, --keys and preserves unique order")
-    func parseRun() throws {
+    func parseRunLegacyFlags() throws {
         let cmd = try CLIParser.parse([
             "run",
             "-k", "FIRST_KEY",
@@ -54,9 +115,47 @@ struct CLIParserTests {
         ])
         #expect(
             cmd == .run(
-                keys: ["FIRST_KEY", "SECOND_KEY", "THIRD_KEY", "FOURTH_KEY"],
+                envBindings: [
+                    EnvSecretBinding(envVar: "FIRST_KEY", keyName: "FIRST_KEY"),
+                    EnvSecretBinding(envVar: "SECOND_KEY", keyName: "SECOND_KEY"),
+                    EnvSecretBinding(envVar: "THIRD_KEY", keyName: "THIRD_KEY"),
+                    EnvSecretBinding(envVar: "FOURTH_KEY", keyName: "FOURTH_KEY"),
+                ],
+                fdBindings: [],
+                stdinKey: nil,
                 command: "/usr/bin/env",
                 arguments: ["-u", "FOO"]
+            )
+        )
+    }
+
+    @Test("Parses run with --secret/--env mapping, --fd, and --stdin-secret")
+    func parseRunUniversalDelivery() throws {
+        let cmd = try CLIParser.parse([
+            "run",
+            "--secret", "STORED_API_KEY",
+            "--env", "TARGET_API_KEY",
+            "--env", "OTHER_VAR=OTHER_KEY",
+            "--fd", "FD_SECRET",
+            "--fd", "CUSTOM_FD=ANOTHER_KEY",
+            "--stdin-secret", "PIPE_PASS",
+            "--",
+            "my-cli",
+            "--flag",
+        ])
+        #expect(
+            cmd == .run(
+                envBindings: [
+                    EnvSecretBinding(envVar: "TARGET_API_KEY", keyName: "STORED_API_KEY"),
+                    EnvSecretBinding(envVar: "OTHER_VAR", keyName: "OTHER_KEY"),
+                ],
+                fdBindings: [
+                    FDSecretBinding(envVar: "KC_SECRET_FD_FD_SECRET", keyName: "FD_SECRET"),
+                    FDSecretBinding(envVar: "CUSTOM_FD", keyName: "ANOTHER_KEY"),
+                ],
+                stdinKey: "PIPE_PASS",
+                command: "my-cli",
+                arguments: ["--flag"]
             )
         )
     }
@@ -84,7 +183,7 @@ struct CLIParserTests {
         }
     }
 
-    @Test("Rejects run without separator, command, or keys")
+    @Test("Rejects malformed run options")
     func rejectsMalformedRun() {
         #expect(throws: CLIParseError.missingCommandSeparator) {
             try CLIParser.parse(["run", "-k", "MY_KEY", "echo", "hi"])
@@ -94,6 +193,18 @@ struct CLIParserTests {
         }
         #expect(throws: CLIParseError.missingCommandAfterSeparator) {
             try CLIParser.parse(["run", "-k", "MY_KEY", "--"])
+        }
+        #expect(throws: CLIParseError.missingSecretForEnv("ONLY_VAR")) {
+            try CLIParser.parse(["run", "--env", "ONLY_VAR", "--", "echo", "hi"])
+        }
+        #expect(throws: CLIParseError.duplicateStdinSecret) {
+            try CLIParser.parse([
+                "run",
+                "--stdin-secret", "KEY_ONE",
+                "--stdin-key", "KEY_TWO",
+                "--",
+                "cat",
+            ])
         }
     }
 

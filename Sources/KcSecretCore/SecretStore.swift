@@ -6,17 +6,20 @@ public struct SecretMetadata: Equatable, Sendable {
     public let byteCount: Int?
     public let modifiedAt: Date?
     public let createdAt: Date?
+    public let policy: SecretPolicy
 
     public init(
         name: String,
         byteCount: Int? = nil,
         modifiedAt: Date? = nil,
-        createdAt: Date? = nil
+        createdAt: Date? = nil,
+        policy: SecretPolicy = .persistent
     ) {
         self.name = name
         self.byteCount = byteCount
         self.modifiedAt = modifiedAt
         self.createdAt = createdAt
+        self.policy = policy
     }
 }
 
@@ -35,12 +38,18 @@ public enum SecretStoreError: Error, Equatable, CustomStringConvertible {
 }
 
 public protocol SecretStore {
-    func set(name: String, secret: String) throws
+    func set(name: String, secret: String, policy: SecretPolicy) throws
     func get(name: String) throws -> String?
     func metadata(name: String) throws -> SecretMetadata?
     func list() throws -> [SecretMetadata]
     @discardableResult
     func delete(name: String) throws -> Bool
+}
+
+public extension SecretStore {
+    func set(name: String, secret: String) throws {
+        try set(name: name, secret: secret, policy: .persistent)
+    }
 }
 
 public final class KeychainSecretStore: SecretStore {
@@ -52,8 +61,9 @@ public final class KeychainSecretStore: SecretStore {
         self.service = service
     }
 
-    public func set(name: String, secret: String) throws {
+    public func set(name: String, secret: String, policy: SecretPolicy) throws {
         let data = Data(secret.utf8)
+        let comment = policy.encodeMetadataComment() ?? ""
         let baseQuery: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
@@ -63,6 +73,7 @@ public final class KeychainSecretStore: SecretStore {
         var addQuery = baseQuery
         addQuery[kSecValueData as String] = data
         addQuery[kSecAttrAccessible as String] = kSecAttrAccessibleWhenUnlockedThisDeviceOnly
+        addQuery[kSecAttrComment as String] = comment
 
         let addStatus = SecItemAdd(addQuery as CFDictionary, nil)
         if addStatus == errSecSuccess {
@@ -73,6 +84,7 @@ public final class KeychainSecretStore: SecretStore {
             let attributesToUpdate: [String: Any] = [
                 kSecValueData as String: data,
                 kSecAttrAccessible as String: kSecAttrAccessibleWhenUnlockedThisDeviceOnly,
+                kSecAttrComment as String: comment,
             ]
             let updateStatus = SecItemUpdate(
                 baseQuery as CFDictionary,
@@ -135,12 +147,14 @@ public final class KeychainSecretStore: SecretStore {
         let data = attributes[kSecValueData as String] as? Data
         let modifiedAt = attributes[kSecAttrModificationDate as String] as? Date
         let createdAt = attributes[kSecAttrCreationDate as String] as? Date
+        let policy = SecretPolicy.decodeMetadataComment(attributes[kSecAttrComment as String] as? String)
 
         return SecretMetadata(
             name: account,
             byteCount: data?.count,
             modifiedAt: modifiedAt,
-            createdAt: createdAt
+            createdAt: createdAt,
+            policy: policy
         )
     }
 
@@ -170,11 +184,15 @@ public final class KeychainSecretStore: SecretStore {
                 guard let account = attributes[kSecAttrAccount as String] as? String else {
                     return nil
                 }
+                let policy = SecretPolicy.decodeMetadataComment(
+                    attributes[kSecAttrComment as String] as? String
+                )
                 return SecretMetadata(
                     name: account,
                     byteCount: nil,
                     modifiedAt: attributes[kSecAttrModificationDate as String] as? Date,
-                    createdAt: attributes[kSecAttrCreationDate as String] as? Date
+                    createdAt: attributes[kSecAttrCreationDate as String] as? Date,
+                    policy: policy
                 )
             }
             .sorted { $0.name < $1.name }

@@ -3,18 +3,20 @@ import Foundation
 
 public enum SecretInputError: Error, Equatable, CustomStringConvertible {
     case failedToRead(String)
+    case nonTTYBlocked
 
     public var description: String {
         switch self {
         case let .failedToRead(reason):
             return "Failed to read secret: \(reason)"
+        case .nonTTYBlocked:
+            return "Interactive TTY required. Non-TTY piped input is blocked; run in a terminal or pass '--gui' for the native macOS secure prompt."
         }
     }
 }
 
 public protocol SecretInputProvider {
     var isStdinTTY: Bool { get }
-    func readFromStdin() throws -> String
     func readPassphrase(prompt: String) throws -> String
 }
 
@@ -25,15 +27,11 @@ public struct StandardSecretInputProvider: SecretInputProvider {
         isatty(STDIN_FILENO) != 0
     }
 
-    public func readFromStdin() throws -> String {
-        let data = FileHandle.standardInput.readDataToEndOfFile()
-        guard let raw = String(data: data, encoding: .utf8) else {
-            throw SecretInputError.failedToRead("stdin is not valid UTF-8.")
-        }
-        return Self.trimTrailingNewlines(raw)
-    }
-
     public func readPassphrase(prompt: String) throws -> String {
+        guard isStdinTTY else {
+            throw SecretInputError.nonTTYBlocked
+        }
+
         let bufferSize = 16_384
         var buffer = [CChar](repeating: 0, count: bufferSize)
         defer {

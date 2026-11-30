@@ -6,6 +6,7 @@ final class InMemorySecretStore: SecretStore {
         var secret: String
         var createdAt: Date
         var modifiedAt: Date
+        var policy: SecretPolicy
     }
 
     var entries: [String: Entry] = [:]
@@ -17,14 +18,20 @@ final class InMemorySecretStore: SecretStore {
         self.now = now
     }
 
-    func set(name: String, secret: String) throws {
+    func set(name: String, secret: String, policy: SecretPolicy) throws {
         let timestamp = now()
         if var existing = entries[name] {
             existing.secret = secret
             existing.modifiedAt = timestamp
+            existing.policy = policy
             entries[name] = existing
         } else {
-            entries[name] = Entry(secret: secret, createdAt: timestamp, modifiedAt: timestamp)
+            entries[name] = Entry(
+                secret: secret,
+                createdAt: timestamp,
+                modifiedAt: timestamp,
+                policy: policy
+            )
         }
     }
 
@@ -41,7 +48,8 @@ final class InMemorySecretStore: SecretStore {
             name: name,
             byteCount: entry.secret.utf8.count,
             modifiedAt: entry.modifiedAt,
-            createdAt: entry.createdAt
+            createdAt: entry.createdAt,
+            policy: entry.policy
         )
     }
 
@@ -53,7 +61,8 @@ final class InMemorySecretStore: SecretStore {
                 name: name,
                 byteCount: nil,
                 modifiedAt: entry.modifiedAt,
-                createdAt: entry.createdAt
+                createdAt: entry.createdAt,
+                policy: entry.policy
             )
         }
     }
@@ -84,31 +93,48 @@ final class MockClipboard: ClipboardProvider {
 
 final class MockSecretInput: SecretInputProvider {
     var isStdinTTY: Bool
-    var stdinValue: String
     var passphraseValue: String
-    var readStdinCallCount = 0
     var readPassphraseCallCount = 0
     var lastPrompt: String?
 
     init(
         isStdinTTY: Bool = false,
-        stdinValue: String = "",
         passphraseValue: String = ""
     ) {
         self.isStdinTTY = isStdinTTY
-        self.stdinValue = stdinValue
         self.passphraseValue = passphraseValue
     }
 
-    func readFromStdin() throws -> String {
-        readStdinCallCount += 1
-        return StandardSecretInputProvider.trimTrailingNewlines(stdinValue)
-    }
-
     func readPassphrase(prompt: String) throws -> String {
+        guard isStdinTTY else {
+            throw SecretInputError.nonTTYBlocked
+        }
         readPassphraseCallCount += 1
         lastPrompt = prompt
         return StandardSecretInputProvider.trimTrailingNewlines(passphraseValue)
+    }
+}
+
+final class MockSecurePrompt: SecurePromptProvider {
+    var responseValue: String
+    var errorToThrow: Error?
+    var callCount = 0
+    var lastKeyName: String?
+    var lastReason: String?
+
+    init(responseValue: String = "", errorToThrow: Error? = nil) {
+        self.responseValue = responseValue
+        self.errorToThrow = errorToThrow
+    }
+
+    func promptSecret(keyName: String, reason: String?) throws -> String {
+        callCount += 1
+        lastKeyName = keyName
+        lastReason = reason
+        if let errorToThrow {
+            throw errorToThrow
+        }
+        return StandardSecretInputProvider.trimTrailingNewlines(responseValue)
     }
 }
 
@@ -116,16 +142,16 @@ final class MockProcessExecutor: ProcessExecutor {
     struct Invocation: Equatable {
         let command: String
         let arguments: [String]
-        let environment: [String: String]
+        let delivery: SecretDelivery
     }
 
     var invocations: [Invocation] = []
     var returnCode: Int32 = 0
     var errorToThrow: Error?
 
-    func execute(command: String, arguments: [String], environment: [String: String]) throws -> Int32 {
+    func execute(command: String, arguments: [String], delivery: SecretDelivery) throws -> Int32 {
         invocations.append(
-            Invocation(command: command, arguments: arguments, environment: environment)
+            Invocation(command: command, arguments: arguments, delivery: delivery)
         )
         if let errorToThrow {
             throw errorToThrow
