@@ -1,26 +1,26 @@
 # kc-secret
 
-A macOS Keychain secret handoff CLI for AI coding agents — supporting both **local** (TTY / native macOS secure dialog) and **remote/mobile** (out-of-band TOTP-verified one-time web handoff) secret entry, plus **real-time `[REDACTED]` output filtering**.
+`kc-secret` is a macOS Keychain CLI for passing secrets to AI coding agents. It supports local entry through a TTY or native macOS dialog, remote entry through a one-time TOTP-verified web page, and real-time `[REDACTED]` output filtering.
 
-Secrets are stored directly in your macOS Keychain and injected at the execution boundary (environment variables, anonymous pipe file descriptors, or stdin) so AI agents never see raw secret values in chat history, logs, temporary files, or process arguments.
+`kc-secret` stores secrets in the macOS Keychain and injects them into child processes through environment variables, anonymous pipe file descriptors, or standard input. AI agents never read raw secret values from chat history, logs, temporary files, or process arguments.
 
-## Security Model
+## Security model
 
-1. **Zero Secret Exposure to Agents**: Raw secrets are never accepted as CLI arguments (`argv`), never written to disk/temp files, and never printed to stdout/stderr. Commands emit only masked previews (`***` for ≤10 chars, otherwise `<first4>...<last4>`) and byte lengths.
-2. **Real-Time Output Redaction (`[REDACTED]`)**: `kc-secret run` launches child processes via `posix_spawnp` and filters both stdout and stderr through a chunk-boundary-safe `StreamRedactor`. Even if a child tool accidentally echoes a secret across arbitrary read buffer boundaries, it is redacted to `[REDACTED]` before reaching the caller.
-3. **Owner-Only Local Input (Non-TTY Blocked)**: `set` and `request` block non-TTY piped stdin and `--stdin` flags so agents cannot bypass owner entry. Local entry requires either an interactive no-echo TTY (`readpassphrase` with `RPP_ECHO_OFF` + `memset_s` zeroization) or the native macOS secure dialog (`--gui`, `NSAlert` + `NSSecureTextField`).
-4. **Remote/Mobile Owner Verification (Out-of-Band)**:
-   - One-time owner enrollment (`kc-secret auth init`, TTY-only) stores a 160-bit RFC 6238 TOTP seed in an isolated Keychain service (`<service>.auth`) compatible with Apple Passwords, 1Password, and any authenticator app.
-   - `kc-secret remote-request` binds strictly to loopback (`127.0.0.1`, never `0.0.0.0`), rejects external plaintext `http://` URLs, requires a 256-bit one-time URL token + hidden CSRF token + 6-digit TOTP verification (with replay-step tracking and `Sec-Fetch-Site: cross-site` blocking), burns the session after 5 failed attempts, and shuts down immediately after a single verified submission.
-   - The agent only receives `{ "event": "ready", "url": "...", "expires_at": "..." }` and `{ "event": "completed", "ok": true, "key": "...", "masked": "...", "verified_by": "totp" }` — never the secret itself.
-5. **Isolated Keychain Namespace & Ephemeral Policies**: Uses Apple's native `Security` framework directly under service `io.kc-secret.cli` (overridable via `KC_SECRET_SERVICE`) with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` (no iCloud sync). Supports `--ttl <SECONDS>` automatic expiry/purge and `--once` single-use consumption.
+1. The CLI never accepts raw secrets as `argv` arguments, never writes them to disk or temporary files, and never prints them to standard output or standard error. Commands print only byte lengths and masked previews. Values up to 10 characters appear as `***`, and longer values appear as `<first4>...<last4>`.
+2. `kc-secret run` launches child processes with `posix_spawnp` and filters standard output and standard error through `StreamRedactor`. If a child process prints a secret across read buffer boundaries, `StreamRedactor` replaces it with `[REDACTED]` before the output reaches the caller.
+3. `set` and `request` reject piped non-TTY input and `--stdin` flags so agents cannot bypass owner entry. Local entry requires an interactive no-echo TTY using `readpassphrase` with `RPP_ECHO_OFF` and `memset_s` zeroization, or the native macOS dialog enabled by `--gui` using `NSAlert` and `NSSecureTextField`.
+4. Remote and mobile entry uses out-of-band TOTP verification.
+   - `kc-secret auth init` runs only in a TTY and stores a 160-bit RFC 6238 TOTP seed in a separate `<service>.auth` Keychain service. The seed works with Apple Passwords, 1Password, and standard authenticator apps.
+   - `kc-secret remote-request` binds to `127.0.0.1` instead of `0.0.0.0` and rejects external `http://` URLs. Each submission requires a 256-bit one-time URL token, a hidden CSRF token, and a 6-digit TOTP code with replay-step tracking and `Sec-Fetch-Site: cross-site` rejection. The server closes the session after 5 failed attempts or after one verified submission.
+   - The agent receives only `{ "event": "ready", "url": "...", "expires_at": "..." }` and `{ "event": "completed", "ok": true, "key": "...", "masked": "...", "verified_by": "totp" }`, never the secret value.
+5. `kc-secret` calls Apple's `Security` framework under the `io.kc-secret.cli` service, which `KC_SECRET_SERVICE` overrides, with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` to prevent iCloud sync. Pass `--ttl <SECONDS>` to expire and delete a secret after a timeout, or `--once` to delete it after a single read.
 
 ## Requirements
 
 - macOS 14+
 - Swift 6.0+ toolchain
 
-## Build & Install
+## Build and install
 
 ```sh
 swift test
@@ -30,14 +30,14 @@ ln -sf "$(pwd)/.build/release/kc-secret" ~/.local/bin/kc-secret
 kc-secret --help
 ```
 
-Ensure `~/.local/bin` is on your `PATH`.
+Add `~/.local/bin` to your `PATH`.
 
 ## Usage
 
-### 1. Local Owner Input (`request` / `set` / `import-clipboard`)
+### 1. Local owner input
 
 ```sh
-# Native macOS secure dialog (NSSecureTextField) — usable even when triggered from an agent
+# Native macOS secure dialog (NSSecureTextField), usable even when triggered from an agent
 kc-secret request OPENAI_API_KEY --gui --reason "Run local integration tests"
 
 # Ephemeral one-time secret with 5-minute TTL
@@ -50,9 +50,9 @@ kc-secret set GEMINI_API_KEY
 kc-secret import-clipboard GEMINI_API_KEY --prefix AIza
 ```
 
-### 2. Remote / Mobile Owner Verification (`auth` + `remote-request`)
+### 2. Remote and mobile owner verification
 
-One-time setup in an interactive terminal on your Mac:
+Run the one-time setup in an interactive terminal on your Mac:
 
 ```sh
 # Generates a 160-bit TOTP seed in isolated Keychain and prints the otpauth:// URI once
@@ -62,7 +62,7 @@ kc-secret auth status
 
 Add the printed `otpauth://` URI or Base32 key to Apple Passwords, 1Password, or your authenticator app on iPhone.
 
-When working remotely from mobile or another machine:
+Start a remote request from a mobile device or another machine:
 
 ```sh
 # Option A: Via Cloudflare Quick Tunnel (temporary HTTPS tunnel, auto-terminated on completion)
@@ -76,11 +76,11 @@ kc-secret remote-request API_TOKEN --port 8787 --public-url https://my-mac.examp
 kc-secret remote-request API_TOKEN --port 8787 --once --json
 ```
 
-Open the generated one-time HTTPS link on your iPhone, enter your 6-digit TOTP code + secret, and tap **Verify & Save to Mac Keychain**. The link closes immediately after saving.
+Open the one-time HTTPS link on your iPhone, enter your 6-digit TOTP code and the secret, and tap "Verify & Save to Mac Keychain". The server closes the link after saving.
 
-### 3. Universal Secret Delivery (`run`)
+### 3. Secret delivery
 
-Child process stdout and stderr are automatically filtered in real time (`[REDACTED]`).
+The `run` command filters child process standard output and standard error in real time and replaces secret values with `[REDACTED]`.
 
 ```sh
 # Inject Keychain key under a different environment variable name
@@ -98,7 +98,7 @@ kc-secret run --fd SECRET_FD=MY_TOKEN -- sh -c 'my-tool --token-file "/dev/fd/$S
 kc-secret run --stdin-secret MY_TOKEN -- my-tool --token-stdin
 ```
 
-### 4. Inspect, List, and Delete
+### 4. Inspect, list, and delete
 
 ```sh
 kc-secret status MY_API_KEY
@@ -106,9 +106,9 @@ kc-secret list
 kc-secret delete MY_API_KEY
 ```
 
-- `list` omits `kSecReturnData`, so listing keys and policies (`[once]`, `[expires=...]`) never reads secret payloads.
-- Key and environment variable names must match `^[A-Za-z_][A-Za-z0-9_]*$` (exit code `2` if invalid).
+- `list` omits `kSecReturnData`, so listing keys and policies such as `[once]` and `[expires=...]` never reads secret payloads.
+- Key and environment variable names must match `^[A-Za-z_][A-Za-z0-9_]*$`. Invalid names exit with status `2`.
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT. See [LICENSE](LICENSE).
