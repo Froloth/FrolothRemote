@@ -71,6 +71,8 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
         title: String,
         envKey: String? = nil,
         secret: String,
+        domain: String? = nil,
+        username: String? = nil,
         tags: [String] = [],
         notes: String? = nil,
         policy: SecretPolicy = .persistent,
@@ -96,21 +98,31 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
         let id: UUID
         let createdAt: Date
         let version: Int
+        let resolvedDomain: String?
+        let resolvedUsername: String?
         if let idx = existingIndex {
             let old = doc.records[idx].metadata
             id = old.id
             createdAt = old.createdAt
             version = old.version + 1
+            resolvedDomain = domain ?? old.domain
+            resolvedUsername = username ?? old.username
         } else {
             id = existingID ?? UUID()
             createdAt = timestamp
             version = 1
+            resolvedDomain = domain
+            resolvedUsername = username
         }
+
+        let normalizedDomain = resolvedDomain.flatMap { WebDomainPolicy.normalizeDomain($0, extractFromURL: true) } ?? resolvedDomain
 
         let metadata = SecretRecordMetadata(
             id: id,
             title: title,
             envKey: envKey,
+            domain: normalizedDomain,
+            username: resolvedUsername,
             tags: tags,
             notes: notes,
             policy: policy,
@@ -162,6 +174,8 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
             guard !needle.isEmpty else { return true }
             if meta.title.lowercased().contains(needle) { return true }
             if let envKey = meta.envKey, envKey.lowercased().contains(needle) { return true }
+            if let domain = meta.domain, domain.lowercased().contains(needle) { return true }
+            if let username = meta.username, username.lowercased().contains(needle) { return true }
             if meta.tags.contains(where: { $0.lowercased().contains(needle) }) { return true }
             if let notes = meta.notes, notes.lowercased().contains(needle) { return true }
             return false
@@ -183,6 +197,17 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
 
     public func set(name: String, secret: String, policy: SecretPolicy) throws {
         _ = try putRecord(title: name, envKey: name, secret: secret, policy: policy)
+    }
+
+    public func set(name: String, secret: String, policy: SecretPolicy, domain: String?, username: String?) throws {
+        _ = try putRecord(
+            title: name,
+            envKey: name,
+            secret: secret,
+            domain: domain,
+            username: username,
+            policy: policy
+        )
     }
 
     public func get(name: String) throws -> String? {

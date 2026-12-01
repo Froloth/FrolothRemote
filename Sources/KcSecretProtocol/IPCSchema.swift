@@ -13,6 +13,9 @@ public enum IPCMethod: String, Codable, Equatable, Sendable {
 
 public struct IPCLeaseRequest: Codable, Equatable, Sendable {
     public let keys: [String]
+    public let action: String?
+    public let domain: String?
+    public let reason: String?
     public let commandSummary: String
     public let workingDirectory: String?
     public let allowRemoteUnlock: Bool
@@ -20,12 +23,18 @@ public struct IPCLeaseRequest: Codable, Equatable, Sendable {
 
     public init(
         keys: [String],
+        action: String? = nil,
+        domain: String? = nil,
+        reason: String? = nil,
         commandSummary: String,
         workingDirectory: String? = nil,
         allowRemoteUnlock: Bool = true,
         preferRemoteUnlock: Bool = false
     ) {
         self.keys = keys
+        self.action = action
+        self.domain = domain
+        self.reason = reason
         self.commandSummary = commandSummary
         self.workingDirectory = workingDirectory
         self.allowRemoteUnlock = allowRemoteUnlock
@@ -46,17 +55,23 @@ public struct IPCSecretEntryRequest: Codable, Equatable, Sendable {
     public let reason: String?
     public let ttlSeconds: Int?
     public let oneTime: Bool
+    public let domain: String?
+    public let username: String?
 
     public init(
         keyName: String,
         reason: String? = nil,
         ttlSeconds: Int? = nil,
-        oneTime: Bool = false
+        oneTime: Bool = false,
+        domain: String? = nil,
+        username: String? = nil
     ) {
         self.keyName = keyName
         self.reason = reason
         self.ttlSeconds = ttlSeconds
         self.oneTime = oneTime
+        self.domain = domain
+        self.username = username
     }
 }
 
@@ -90,6 +105,8 @@ public struct IPCDaemonStatus: Codable, Equatable, Sendable {
 
 public struct IPCKeyMetadataItem: Codable, Equatable, Sendable {
     public let name: String
+    public let domain: String?
+    public let username: String?
     public let maskedPreview: String?
     public let byteCount: Int?
     public let modifiedAt: Date?
@@ -98,6 +115,8 @@ public struct IPCKeyMetadataItem: Codable, Equatable, Sendable {
 
     public init(
         name: String,
+        domain: String? = nil,
+        username: String? = nil,
         maskedPreview: String? = nil,
         byteCount: Int? = nil,
         modifiedAt: Date? = nil,
@@ -105,6 +124,8 @@ public struct IPCKeyMetadataItem: Codable, Equatable, Sendable {
         tags: [String] = []
     ) {
         self.name = name
+        self.domain = domain
+        self.username = username
         self.maskedPreview = maskedPreview
         self.byteCount = byteCount
         self.modifiedAt = modifiedAt
@@ -114,6 +135,8 @@ public struct IPCKeyMetadataItem: Codable, Equatable, Sendable {
 
     public init(from metadata: SecretMetadata) {
         self.name = metadata.name
+        self.domain = metadata.domain
+        self.username = metadata.username
         self.maskedPreview = metadata.maskedPreview
         self.byteCount = metadata.byteCount
         self.modifiedAt = metadata.modifiedAt
@@ -127,6 +150,8 @@ public struct IPCKeyMetadataItem: Codable, Equatable, Sendable {
             byteCount: byteCount,
             modifiedAt: modifiedAt,
             policy: policy,
+            domain: domain,
+            username: username,
             tags: tags,
             maskedPreview: maskedPreview
         )

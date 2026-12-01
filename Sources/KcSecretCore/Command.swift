@@ -26,11 +26,160 @@ public enum AuthAction: Equatable, Sendable {
     case reset
 }
 
+public struct WebFormField: Equatable, Sendable {
+    public let name: String
+    public let value: String
+
+    public init(name: String, value: String) {
+        self.name = name
+        self.value = value
+    }
+}
+
+public struct WebFormFileField: Equatable, Sendable {
+    public let name: String
+    public let filePath: String
+
+    public init(name: String, filePath: String) {
+        self.name = name
+        self.filePath = filePath
+    }
+}
+
+public struct WebLoginCommand: Equatable, Sendable {
+    public let domain: String
+    public let keyName: String
+    public let loginURL: String
+    public let userField: String
+    public let passField: String
+    public let username: String?
+    public let extraFields: [WebFormField]
+    public let sessionKey: String
+    public let sessionTTLSeconds: Int?
+    public let reason: String?
+    public let preferRemote: Bool
+    public let allowInsecureLoopback: Bool
+    public let dryRun: Bool
+    public let jsonOutput: Bool
+
+    public init(
+        domain: String,
+        keyName: String,
+        loginURL: String,
+        userField: String = "username",
+        passField: String = "password",
+        username: String? = nil,
+        extraFields: [WebFormField] = [],
+        sessionKey: String,
+        sessionTTLSeconds: Int? = nil,
+        reason: String? = nil,
+        preferRemote: Bool = false,
+        allowInsecureLoopback: Bool = false,
+        dryRun: Bool = false,
+        jsonOutput: Bool = false
+    ) {
+        self.domain = domain
+        self.keyName = keyName
+        self.loginURL = loginURL
+        self.userField = userField
+        self.passField = passField
+        self.username = username
+        self.extraFields = extraFields
+        self.sessionKey = sessionKey
+        self.sessionTTLSeconds = sessionTTLSeconds
+        self.reason = reason
+        self.preferRemote = preferRemote
+        self.allowInsecureLoopback = allowInsecureLoopback
+        self.dryRun = dryRun
+        self.jsonOutput = jsonOutput
+    }
+}
+
+public struct WebRequestCommand: Equatable, Sendable {
+    public let sessionKey: String
+    public let domain: String
+    public let method: String
+    public let url: String
+    public let formFields: [WebFormField]
+    public let formFileFields: [WebFormFileField]
+    public let headers: [WebFormField]
+    public let rawBody: String?
+    public let rawBodyFile: String?
+    public let reason: String?
+    public let preferRemote: Bool
+    public let allowInsecureLoopback: Bool
+    public let dryRun: Bool
+    public let jsonOutput: Bool
+
+    public init(
+        sessionKey: String,
+        domain: String,
+        method: String = "GET",
+        url: String,
+        formFields: [WebFormField] = [],
+        formFileFields: [WebFormFileField] = [],
+        headers: [WebFormField] = [],
+        rawBody: String? = nil,
+        rawBodyFile: String? = nil,
+        reason: String? = nil,
+        preferRemote: Bool = false,
+        allowInsecureLoopback: Bool = false,
+        dryRun: Bool = false,
+        jsonOutput: Bool = false
+    ) {
+        self.sessionKey = sessionKey
+        self.domain = domain
+        self.method = method
+        self.url = url
+        self.formFields = formFields
+        self.formFileFields = formFileFields
+        self.headers = headers
+        self.rawBody = rawBody
+        self.rawBodyFile = rawBodyFile
+        self.reason = reason
+        self.preferRemote = preferRemote
+        self.allowInsecureLoopback = allowInsecureLoopback
+        self.dryRun = dryRun
+        self.jsonOutput = jsonOutput
+    }
+}
+
 public enum CLICommand: Equatable, Sendable {
-    case importClipboard(keyName: String, prefix: String?, keepClipboard: Bool, ttlSeconds: Int?, oneTime: Bool)
-    case set(keyName: String, useGUI: Bool, ttlSeconds: Int?, oneTime: Bool)
-    case request(keyName: String, reason: String?, useGUI: Bool, ttlSeconds: Int?, oneTime: Bool)
-    case requestRemote(keyName: String, reason: String?, ttlSeconds: Int?, oneTime: Bool, jsonOutput: Bool)
+    case importClipboard(
+        keyName: String,
+        prefix: String?,
+        keepClipboard: Bool,
+        ttlSeconds: Int?,
+        oneTime: Bool,
+        domain: String? = nil,
+        username: String? = nil
+    )
+    case set(
+        keyName: String,
+        useGUI: Bool,
+        ttlSeconds: Int?,
+        oneTime: Bool,
+        domain: String? = nil,
+        username: String? = nil
+    )
+    case request(
+        keyName: String,
+        reason: String?,
+        useGUI: Bool,
+        ttlSeconds: Int?,
+        oneTime: Bool,
+        domain: String? = nil,
+        username: String? = nil
+    )
+    case requestRemote(
+        keyName: String,
+        reason: String?,
+        ttlSeconds: Int?,
+        oneTime: Bool,
+        jsonOutput: Bool,
+        domain: String? = nil,
+        username: String? = nil
+    )
     case remoteRequest(
         keyName: String,
         reason: String?,
@@ -40,7 +189,9 @@ public enum CLICommand: Equatable, Sendable {
         port: UInt16,
         publicURL: String?,
         tunnelMode: RemoteTunnelMode,
-        jsonOutput: Bool
+        jsonOutput: Bool,
+        domain: String? = nil,
+        username: String? = nil
     )
     case auth(AuthAction)
     case run(
@@ -58,6 +209,8 @@ public enum CLICommand: Equatable, Sendable {
         arguments: [String],
         jsonOutput: Bool
     )
+    case webLogin(WebLoginCommand)
+    case webRequest(WebRequestCommand)
     case status(keyName: String)
     case statusJSON(keyName: String)
     case list
@@ -88,6 +241,10 @@ public enum CLIParseError: Error, Equatable, CustomStringConvertible {
     case missingKeysForRun
     case missingCommandSeparator
     case missingCommandAfterSeparator
+    case missingRequiredOption(String, subcommand: String)
+    case invalidDomain(String)
+    case invalidHTTPMethod(String)
+    case invalidKeyValuePair(option: String, value: String)
 
     public var exitCode: Int32 { 2 }
 
@@ -129,6 +286,14 @@ public enum CLIParseError: Error, Equatable, CustomStringConvertible {
             return "Missing '--' separator before command."
         case .missingCommandAfterSeparator:
             return "Missing <COMMAND> after '--'."
+        case let .missingRequiredOption(option, subcommand):
+            return "Missing required option '\(option)' for '\(subcommand)'."
+        case let .invalidDomain(raw):
+            return "Invalid --domain value '\(raw)'. Expected a bare hostname such as 'news.hada.io'."
+        case let .invalidHTTPMethod(raw):
+            return "Invalid --method value '\(raw)'. Expected one of: GET, POST, PUT, PATCH, DELETE, HEAD."
+        case let .invalidKeyValuePair(option, value):
+            return "Invalid '\(option)' value '\(value)'. Expected 'KEY=VALUE' format."
         }
     }
 }
@@ -141,11 +306,13 @@ public enum CLIParser {
       kc-secret auth init [--label <LABEL>] [--force]
       kc-secret auth status
       kc-secret auth reset
-      kc-secret request <KEY_NAME> [--reason <TEXT>] [--gui] [--ttl <SEC>] [--once]
-      kc-secret remote-request <KEY_NAME> [--reason <TEXT>] [--ttl <SEC>] [--once] [--timeout <SEC>] [--port <PORT>] [--public-url <HTTPS_URL>] [--tunnel none|cloudflared|tailscale] [--json]
-      kc-secret set <KEY_NAME> [--gui] [--ttl <SEC>] [--once]
-      kc-secret import-clipboard <KEY_NAME> [--prefix <PREFIX>] [--keep-clipboard] [--ttl <SEC>] [--once]
+      kc-secret request <KEY_NAME> [--reason <TEXT>] [--gui] [--domain <HOST>] [--username <USER>] [--ttl <SEC>] [--once]
+      kc-secret remote-request <KEY_NAME> [--reason <TEXT>] [--domain <HOST>] [--username <USER>] [--ttl <SEC>] [--once] [--timeout <SEC>] [--port <PORT>] [--public-url <HTTPS_URL>] [--tunnel none|cloudflared|tailscale] [--json]
+      kc-secret set <KEY_NAME> [--gui] [--domain <HOST>] [--username <USER>] [--ttl <SEC>] [--once]
+      kc-secret import-clipboard <KEY_NAME> [--prefix <PREFIX>] [--keep-clipboard] [--domain <HOST>] [--username <USER>] [--ttl <SEC>] [--once]
       kc-secret run [DELIVERY OPTIONS]... -- <COMMAND> [ARGS...]
+      kc-secret web-login --domain <HOST> --key <KEY> --login-url <URL> --session <SESSION_KEY> [--user-field <F>] [--pass-field <F>] [--username <U>] [--extra <K=V>]... [--ttl <SEC>] [--remote] [--reason <TEXT>] [--dry-run] [--json]
+      kc-secret web-request --session <SESSION_KEY> --domain <HOST> --url <URL> [--method <METHOD>] [--form <K=V>]... [--form-file <K=PATH>]... [--header <K:V>]... [--remote] [--reason <TEXT>] [--dry-run] [--json]
       kc-secret status <KEY_NAME> [--json]
       kc-secret list [--json]
       kc-secret delete <KEY_NAME>
@@ -161,6 +328,8 @@ public enum CLIParser {
       set               Store a secret from interactive no-echo TTY or --gui native dialog (non-TTY piped stdin is blocked).
       import-clipboard  Read secret from macOS clipboard, store in Keychain/Vault, and clear clipboard.
       run               Inject secrets via env/FD/stdin into a child process with real-time [REDACTED] output filtering.
+      web-login         Perform domain-bound HTTPS login in memory and store encrypted session cookies in the Vault.
+      web-request       Send an authenticated HTTPS request to a bound domain using an encrypted Vault session.
       status            Show masked preview, byte length, policy, and modification timestamp for a key.
       list              List stored key names and metadata (never reads secret data).
       delete            Delete a stored key.
@@ -203,6 +372,10 @@ public enum CLIParser {
             return try parseRemoteRequest(rest)
         case "run":
             return try parseRun(rest)
+        case "web-login":
+            return try parseWebLogin(rest)
+        case "web-request":
+            return try parseWebRequest(rest)
         case "status":
             return try parseStatus(rest)
         case "list":
@@ -280,6 +453,8 @@ public enum CLIParser {
     private static func parseRemoteRequest(_ args: [String]) throws -> CLICommand {
         var keyName: String?
         var reason: String?
+        var domain: String?
+        var username: String?
         var ttlSeconds: Int?
         var oneTime = false
         var timeoutSeconds = 300
@@ -304,6 +479,14 @@ public enum CLIParser {
                 guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--reason") }
                 reason = args[index + 1]
                 index += 2
+            case "--domain":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--domain") }
+                domain = try parseDomain(args[index + 1])
+                index += 2
+            case "--username":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--username") }
+                username = args[index + 1]
+                index += 2
             case "--ttl":
                 guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--ttl") }
                 ttlSeconds = try parsePositiveInt(args[index + 1])
@@ -327,6 +510,12 @@ public enum CLIParser {
             default:
                 if arg.hasPrefix("--reason=") {
                     reason = String(arg.dropFirst("--reason=".count))
+                    index += 1
+                } else if arg.hasPrefix("--domain=") {
+                    domain = try parseDomain(String(arg.dropFirst("--domain=".count)))
+                    index += 1
+                } else if arg.hasPrefix("--username=") {
+                    username = String(arg.dropFirst("--username=".count))
                     index += 1
                 } else if arg.hasPrefix("--ttl=") {
                     ttlSeconds = try parsePositiveInt(String(arg.dropFirst("--ttl=".count)))
@@ -367,13 +556,17 @@ public enum CLIParser {
             port: port,
             publicURL: publicURL,
             tunnelMode: tunnelMode,
-            jsonOutput: jsonOutput
+            jsonOutput: jsonOutput,
+            domain: domain,
+            username: username
         )
     }
 
     private static func parseImportClipboard(_ args: [String]) throws -> CLICommand {
         var keyName: String?
         var prefix: String?
+        var domain: String?
+        var username: String?
         var keepClipboard = false
         var ttlSeconds: Int?
         var oneTime = false
@@ -396,6 +589,18 @@ public enum CLIParser {
                 }
                 prefix = args[index + 1]
                 index += 2
+            case "--domain":
+                guard index + 1 < args.count else {
+                    throw CLIParseError.missingOptionValue("--domain")
+                }
+                domain = try parseDomain(args[index + 1])
+                index += 2
+            case "--username":
+                guard index + 1 < args.count else {
+                    throw CLIParseError.missingOptionValue("--username")
+                }
+                username = args[index + 1]
+                index += 2
             case "--ttl":
                 guard index + 1 < args.count else {
                     throw CLIParseError.missingOptionValue("--ttl")
@@ -405,6 +610,12 @@ public enum CLIParser {
             default:
                 if arg.hasPrefix("--prefix=") {
                     prefix = String(arg.dropFirst("--prefix=".count))
+                    index += 1
+                } else if arg.hasPrefix("--domain=") {
+                    domain = try parseDomain(String(arg.dropFirst("--domain=".count)))
+                    index += 1
+                } else if arg.hasPrefix("--username=") {
+                    username = String(arg.dropFirst("--username=".count))
                     index += 1
                 } else if arg.hasPrefix("--ttl=") {
                     ttlSeconds = try parsePositiveInt(String(arg.dropFirst("--ttl=".count)))
@@ -429,13 +640,17 @@ public enum CLIParser {
             prefix: prefix,
             keepClipboard: keepClipboard,
             ttlSeconds: ttlSeconds,
-            oneTime: oneTime
+            oneTime: oneTime,
+            domain: domain,
+            username: username
         )
     }
 
     private static func parseSet(_ args: [String]) throws -> CLICommand {
         var keyName: String?
         var useGUI = false
+        var domain: String?
+        var username: String?
         var ttlSeconds: Int?
         var oneTime = false
 
@@ -453,6 +668,18 @@ public enum CLIParser {
             case "--once":
                 oneTime = true
                 index += 1
+            case "--domain":
+                guard index + 1 < args.count else {
+                    throw CLIParseError.missingOptionValue("--domain")
+                }
+                domain = try parseDomain(args[index + 1])
+                index += 2
+            case "--username":
+                guard index + 1 < args.count else {
+                    throw CLIParseError.missingOptionValue("--username")
+                }
+                username = args[index + 1]
+                index += 2
             case "--ttl":
                 guard index + 1 < args.count else {
                     throw CLIParseError.missingOptionValue("--ttl")
@@ -460,7 +687,13 @@ public enum CLIParser {
                 ttlSeconds = try parsePositiveInt(args[index + 1])
                 index += 2
             default:
-                if arg.hasPrefix("--ttl=") {
+                if arg.hasPrefix("--domain=") {
+                    domain = try parseDomain(String(arg.dropFirst("--domain=".count)))
+                    index += 1
+                } else if arg.hasPrefix("--username=") {
+                    username = String(arg.dropFirst("--username=".count))
+                    index += 1
+                } else if arg.hasPrefix("--ttl=") {
                     ttlSeconds = try parsePositiveInt(String(arg.dropFirst("--ttl=".count)))
                     index += 1
                 } else if arg.hasPrefix("-") {
@@ -478,12 +711,21 @@ public enum CLIParser {
             throw CLIParseError.missingKeyName(subcommand: "set")
         }
         try validateKey(resolvedKey)
-        return .set(keyName: resolvedKey, useGUI: useGUI, ttlSeconds: ttlSeconds, oneTime: oneTime)
+        return .set(
+            keyName: resolvedKey,
+            useGUI: useGUI,
+            ttlSeconds: ttlSeconds,
+            oneTime: oneTime,
+            domain: domain,
+            username: username
+        )
     }
 
     private static func parseRequest(_ args: [String]) throws -> CLICommand {
         var keyName: String?
         var reason: String?
+        var domain: String?
+        var username: String?
         var useGUI = false
         var useRemote = false
         var jsonOutput = false
@@ -516,6 +758,18 @@ public enum CLIParser {
                 }
                 reason = args[index + 1]
                 index += 2
+            case "--domain":
+                guard index + 1 < args.count else {
+                    throw CLIParseError.missingOptionValue("--domain")
+                }
+                domain = try parseDomain(args[index + 1])
+                index += 2
+            case "--username":
+                guard index + 1 < args.count else {
+                    throw CLIParseError.missingOptionValue("--username")
+                }
+                username = args[index + 1]
+                index += 2
             case "--ttl":
                 guard index + 1 < args.count else {
                     throw CLIParseError.missingOptionValue("--ttl")
@@ -525,6 +779,12 @@ public enum CLIParser {
             default:
                 if arg.hasPrefix("--reason=") {
                     reason = String(arg.dropFirst("--reason=".count))
+                    index += 1
+                } else if arg.hasPrefix("--domain=") {
+                    domain = try parseDomain(String(arg.dropFirst("--domain=".count)))
+                    index += 1
+                } else if arg.hasPrefix("--username=") {
+                    username = String(arg.dropFirst("--username=".count))
                     index += 1
                 } else if arg.hasPrefix("--ttl=") {
                     ttlSeconds = try parsePositiveInt(String(arg.dropFirst("--ttl=".count)))
@@ -550,7 +810,9 @@ public enum CLIParser {
                 reason: reason,
                 ttlSeconds: ttlSeconds,
                 oneTime: oneTime,
-                jsonOutput: jsonOutput
+                jsonOutput: jsonOutput,
+                domain: domain,
+                username: username
             )
         }
         return .request(
@@ -558,7 +820,9 @@ public enum CLIParser {
             reason: reason,
             useGUI: useGUI,
             ttlSeconds: ttlSeconds,
-            oneTime: oneTime
+            oneTime: oneTime,
+            domain: domain,
+            username: username
         )
     }
 
@@ -897,6 +1161,336 @@ public enum CLIParser {
             }
         }
         return .agentGuide(jsonOutput: jsonOutput)
+    }
+
+    private static func parseWebLogin(_ args: [String]) throws -> CLICommand {
+        var domain: String?
+        var keyName: String?
+        var loginURL: String?
+        var userField = "username"
+        var passField = "password"
+        var username: String?
+        var extraFields: [WebFormField] = []
+        var sessionKey: String?
+        var sessionTTLSeconds: Int?
+        var reason: String?
+        var preferRemote = false
+        var allowInsecureLoopback = false
+        var dryRun = false
+        var jsonOutput = false
+
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+            switch arg {
+            case "--help", "-h":
+                return .help
+            case "--remote":
+                preferRemote = true
+                index += 1
+            case "--allow-insecure-loopback":
+                allowInsecureLoopback = true
+                index += 1
+            case "--dry-run":
+                dryRun = true
+                index += 1
+            case "--json":
+                jsonOutput = true
+                index += 1
+            case "--domain":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--domain") }
+                domain = try parseDomain(args[index + 1])
+                index += 2
+            case "-k", "--key":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue(arg) }
+                keyName = args[index + 1]
+                index += 2
+            case "--login-url":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--login-url") }
+                loginURL = args[index + 1]
+                index += 2
+            case "--user-field":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--user-field") }
+                userField = args[index + 1]
+                index += 2
+            case "--pass-field":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--pass-field") }
+                passField = args[index + 1]
+                index += 2
+            case "--username":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--username") }
+                username = args[index + 1]
+                index += 2
+            case "--extra":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--extra") }
+                extraFields.append(try parseKeyValue(args[index + 1], option: "--extra"))
+                index += 2
+            case "--session":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--session") }
+                sessionKey = args[index + 1]
+                index += 2
+            case "--ttl":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--ttl") }
+                sessionTTLSeconds = try parsePositiveInt(args[index + 1])
+                index += 2
+            case "--reason":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--reason") }
+                reason = args[index + 1]
+                index += 2
+            default:
+                if arg.hasPrefix("--domain=") {
+                    domain = try parseDomain(String(arg.dropFirst("--domain=".count)))
+                    index += 1
+                } else if arg.hasPrefix("--key=") {
+                    keyName = String(arg.dropFirst("--key=".count))
+                    index += 1
+                } else if arg.hasPrefix("--login-url=") {
+                    loginURL = String(arg.dropFirst("--login-url=".count))
+                    index += 1
+                } else if arg.hasPrefix("--user-field=") {
+                    userField = String(arg.dropFirst("--user-field=".count))
+                    index += 1
+                } else if arg.hasPrefix("--pass-field=") {
+                    passField = String(arg.dropFirst("--pass-field=".count))
+                    index += 1
+                } else if arg.hasPrefix("--username=") {
+                    username = String(arg.dropFirst("--username=".count))
+                    index += 1
+                } else if arg.hasPrefix("--extra=") {
+                    extraFields.append(try parseKeyValue(String(arg.dropFirst("--extra=".count)), option: "--extra"))
+                    index += 1
+                } else if arg.hasPrefix("--session=") {
+                    sessionKey = String(arg.dropFirst("--session=".count))
+                    index += 1
+                } else if arg.hasPrefix("--ttl=") {
+                    sessionTTLSeconds = try parsePositiveInt(String(arg.dropFirst("--ttl=".count)))
+                    index += 1
+                } else if arg.hasPrefix("--reason=") {
+                    reason = String(arg.dropFirst("--reason=".count))
+                    index += 1
+                } else if arg.hasPrefix("-") {
+                    throw CLIParseError.unknownOption(arg)
+                } else {
+                    throw CLIParseError.unexpectedArgument(arg)
+                }
+            }
+        }
+
+        guard let resolvedDomain = domain else {
+            throw CLIParseError.missingRequiredOption("--domain", subcommand: "web-login")
+        }
+        guard let resolvedKey = keyName else {
+            throw CLIParseError.missingRequiredOption("--key", subcommand: "web-login")
+        }
+        guard let resolvedURL = loginURL else {
+            throw CLIParseError.missingRequiredOption("--login-url", subcommand: "web-login")
+        }
+        guard let resolvedSession = sessionKey else {
+            throw CLIParseError.missingRequiredOption("--session", subcommand: "web-login")
+        }
+        try validateKey(resolvedKey)
+        try validateKey(resolvedSession)
+
+        return .webLogin(WebLoginCommand(
+            domain: resolvedDomain,
+            keyName: resolvedKey,
+            loginURL: resolvedURL,
+            userField: userField,
+            passField: passField,
+            username: username,
+            extraFields: extraFields,
+            sessionKey: resolvedSession,
+            sessionTTLSeconds: sessionTTLSeconds,
+            reason: reason,
+            preferRemote: preferRemote,
+            allowInsecureLoopback: allowInsecureLoopback,
+            dryRun: dryRun,
+            jsonOutput: jsonOutput
+        ))
+    }
+
+    private static func parseWebRequest(_ args: [String]) throws -> CLICommand {
+        var sessionKey: String?
+        var domain: String?
+        var method = "GET"
+        var url: String?
+        var formFields: [WebFormField] = []
+        var formFileFields: [WebFormFileField] = []
+        var headers: [WebFormField] = []
+        var rawBody: String?
+        var rawBodyFile: String?
+        var reason: String?
+        var preferRemote = false
+        var allowInsecureLoopback = false
+        var dryRun = false
+        var jsonOutput = false
+
+        var index = 0
+        while index < args.count {
+            let arg = args[index]
+            switch arg {
+            case "--help", "-h":
+                return .help
+            case "--remote":
+                preferRemote = true
+                index += 1
+            case "--allow-insecure-loopback":
+                allowInsecureLoopback = true
+                index += 1
+            case "--dry-run":
+                dryRun = true
+                index += 1
+            case "--json":
+                jsonOutput = true
+                index += 1
+            case "--session":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--session") }
+                sessionKey = args[index + 1]
+                index += 2
+            case "--domain":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--domain") }
+                domain = try parseDomain(args[index + 1])
+                index += 2
+            case "--method", "-X":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue(arg) }
+                method = try parseHTTPMethod(args[index + 1])
+                index += 2
+            case "--url":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--url") }
+                url = args[index + 1]
+                index += 2
+            case "--form":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--form") }
+                formFields.append(try parseKeyValue(args[index + 1], option: "--form"))
+                index += 2
+            case "--form-file":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--form-file") }
+                let pair = try parseKeyValue(args[index + 1], option: "--form-file")
+                formFileFields.append(WebFormFileField(name: pair.name, filePath: pair.value))
+                index += 2
+            case "--header", "-H":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue(arg) }
+                headers.append(try parseHeader(args[index + 1], option: arg))
+                index += 2
+            case "--body":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--body") }
+                rawBody = args[index + 1]
+                index += 2
+            case "--body-file":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--body-file") }
+                rawBodyFile = args[index + 1]
+                index += 2
+            case "--reason":
+                guard index + 1 < args.count else { throw CLIParseError.missingOptionValue("--reason") }
+                reason = args[index + 1]
+                index += 2
+            default:
+                if arg.hasPrefix("--session=") {
+                    sessionKey = String(arg.dropFirst("--session=".count))
+                    index += 1
+                } else if arg.hasPrefix("--domain=") {
+                    domain = try parseDomain(String(arg.dropFirst("--domain=".count)))
+                    index += 1
+                } else if arg.hasPrefix("--method=") {
+                    method = try parseHTTPMethod(String(arg.dropFirst("--method=".count)))
+                    index += 1
+                } else if arg.hasPrefix("--url=") {
+                    url = String(arg.dropFirst("--url=".count))
+                    index += 1
+                } else if arg.hasPrefix("--form=") {
+                    formFields.append(try parseKeyValue(String(arg.dropFirst("--form=".count)), option: "--form"))
+                    index += 1
+                } else if arg.hasPrefix("--form-file=") {
+                    let pair = try parseKeyValue(String(arg.dropFirst("--form-file=".count)), option: "--form-file")
+                    formFileFields.append(WebFormFileField(name: pair.name, filePath: pair.value))
+                    index += 1
+                } else if arg.hasPrefix("--header=") {
+                    headers.append(try parseHeader(String(arg.dropFirst("--header=".count)), option: "--header"))
+                    index += 1
+                } else if arg.hasPrefix("--body=") {
+                    rawBody = String(arg.dropFirst("--body=".count))
+                    index += 1
+                } else if arg.hasPrefix("--body-file=") {
+                    rawBodyFile = String(arg.dropFirst("--body-file=".count))
+                    index += 1
+                } else if arg.hasPrefix("--reason=") {
+                    reason = String(arg.dropFirst("--reason=".count))
+                    index += 1
+                } else if arg.hasPrefix("-") {
+                    throw CLIParseError.unknownOption(arg)
+                } else {
+                    throw CLIParseError.unexpectedArgument(arg)
+                }
+            }
+        }
+
+        guard let resolvedSession = sessionKey else {
+            throw CLIParseError.missingRequiredOption("--session", subcommand: "web-request")
+        }
+        guard let resolvedDomain = domain else {
+            throw CLIParseError.missingRequiredOption("--domain", subcommand: "web-request")
+        }
+        guard let resolvedURL = url else {
+            throw CLIParseError.missingRequiredOption("--url", subcommand: "web-request")
+        }
+        try validateKey(resolvedSession)
+
+        return .webRequest(WebRequestCommand(
+            sessionKey: resolvedSession,
+            domain: resolvedDomain,
+            method: method,
+            url: resolvedURL,
+            formFields: formFields,
+            formFileFields: formFileFields,
+            headers: headers,
+            rawBody: rawBody,
+            rawBodyFile: rawBodyFile,
+            reason: reason,
+            preferRemote: preferRemote,
+            allowInsecureLoopback: allowInsecureLoopback,
+            dryRun: dryRun,
+            jsonOutput: jsonOutput
+        ))
+    }
+
+    private static func parseDomain(_ raw: String) throws -> String {
+        guard let normalized = WebDomainPolicy.normalizeDomain(raw) else {
+            throw CLIParseError.invalidDomain(raw)
+        }
+        return normalized
+    }
+
+    private static func parseHTTPMethod(_ raw: String) throws -> String {
+        let upper = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+        let allowed: Set<String> = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"]
+        guard allowed.contains(upper) else {
+            throw CLIParseError.invalidHTTPMethod(raw)
+        }
+        return upper
+    }
+
+    private static func parseKeyValue(_ raw: String, option: String) throws -> WebFormField {
+        guard let eqIdx = raw.firstIndex(of: "=") else {
+            throw CLIParseError.invalidKeyValuePair(option: option, value: raw)
+        }
+        let name = String(raw[..<eqIdx])
+        let value = String(raw[raw.index(after: eqIdx)...])
+        guard !name.isEmpty else {
+            throw CLIParseError.invalidKeyValuePair(option: option, value: raw)
+        }
+        return WebFormField(name: name, value: value)
+    }
+
+    private static func parseHeader(_ raw: String, option: String) throws -> WebFormField {
+        guard let colonIdx = raw.firstIndex(of: ":") else {
+            throw CLIParseError.invalidKeyValuePair(option: option, value: raw)
+        }
+        let name = String(raw[..<colonIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+        let value = String(raw[raw.index(after: colonIdx)...]).trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty else {
+            throw CLIParseError.invalidKeyValuePair(option: option, value: raw)
+        }
+        return WebFormField(name: name, value: value)
     }
 
     private static func parsePositiveInt(_ raw: String) throws -> Int {

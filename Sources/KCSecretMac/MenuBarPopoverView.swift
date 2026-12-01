@@ -71,8 +71,27 @@ struct MenuBarPopoverView: View {
 
             ForEach(model.pendingApprovals) { item in
                 VStack(alignment: .leading, spacing: 6) {
-                    Text(item.request.keys.joined(separator: ", "))
-                        .font(.system(.callout, design: .monospaced).bold())
+                    HStack {
+                        Text(item.request.keys.joined(separator: ", "))
+                            .font(.system(.callout, design: .monospaced).bold())
+                        Spacer()
+                        if let action = item.request.action, !action.isEmpty {
+                            Text(action)
+                                .font(.caption2.bold())
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 2)
+                                .background(.blue.opacity(0.15), in: Capsule())
+                        }
+                    }
+                    if let domain = item.request.domain, !domain.isEmpty {
+                        Label("Domain: \(domain)", systemImage: "lock.shield")
+                            .font(.caption.weight(.medium))
+                    }
+                    if let reason = item.request.reason, !reason.isEmpty {
+                        Text("Reason: \(reason)")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
                     if let caller = item.request.callerProcess {
                         Text("Caller: \(caller)")
                             .font(.caption)

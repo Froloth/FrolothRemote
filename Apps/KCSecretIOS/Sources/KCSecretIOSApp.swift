@@ -53,6 +53,8 @@ final class KCSecretIOSAppModel: ObservableObject {
             guard !needle.isEmpty else { return true }
             return meta.title.lowercased().contains(needle)
                 || (meta.envKey?.lowercased().contains(needle) ?? false)
+                || (meta.domain?.lowercased().contains(needle) ?? false)
+                || (meta.username?.lowercased().contains(needle) ?? false)
                 || meta.tags.contains(where: { $0.lowercased().contains(needle) })
         }
     }
@@ -97,12 +99,19 @@ final class KCSecretIOSAppModel: ObservableObject {
         title: String,
         envKey: String,
         secretValue: String,
+        domain: String = "",
+        username: String = "",
         tagsRaw: String,
         notes: String,
         authLevel: SecretAuthLevel,
         oneTime: Bool
     ) {
         let cleanedEnv = envKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines)
+        let normalizedDomain = cleanedDomain.isEmpty
+            ? nil
+            : (WebDomainPolicy.normalizeDomain(cleanedDomain, extractFromURL: true) ?? cleanedDomain.lowercased())
+        let cleanedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let tags = tagsRaw
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
@@ -112,6 +121,8 @@ final class KCSecretIOSAppModel: ObservableObject {
                 title: title.isEmpty ? cleanedEnv : title,
                 envKey: cleanedEnv.isEmpty ? nil : cleanedEnv,
                 secret: secretValue,
+                domain: normalizedDomain,
+                username: cleanedUsername.isEmpty ? nil : cleanedUsername,
                 tags: tags,
                 notes: notes.isEmpty ? nil : notes,
                 policy: SecretPolicy(oneTime: oneTime, authLevel: authLevel)
@@ -120,6 +131,51 @@ final class KCSecretIOSAppModel: ObservableObject {
             refresh()
         } catch {
             statusBanner = "Save failed: \(error.localizedDescription)"
+        }
+    }
+
+    @discardableResult
+    func saveWebCredential(
+        domainInput: String,
+        username: String,
+        password: String,
+        keyName: String,
+        title: String,
+        authLevel: SecretAuthLevel
+    ) -> Bool {
+        guard let normalizedDomain = WebDomainPolicy.normalizeDomain(domainInput, extractFromURL: true) else {
+            statusBanner = "Invalid website domain. Enter a host such as news.hada.io."
+            return false
+        }
+        let cleanedKey = keyName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedKey = cleanedKey.isEmpty
+            ? WebDomainPolicy.suggestedPasswordKeyName(for: normalizedDomain)
+            : cleanedKey
+        guard KeyNameValidator.isValid(resolvedKey) else {
+            statusBanner = "Invalid Vault key name '\(resolvedKey)'. Use letters, digits, and underscores."
+            return false
+        }
+        let cleanedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? "\(normalizedDomain) Login"
+            : title.trimmingCharacters(in: .whitespacesAndNewlines)
+        do {
+            _ = try vault.putRecord(
+                title: resolvedTitle,
+                envKey: resolvedKey,
+                secret: password,
+                domain: normalizedDomain,
+                username: cleanedUser.isEmpty ? nil : cleanedUser,
+                tags: ["web", normalizedDomain],
+                notes: "Domain-bound web credential registered via iCloud Passwords AutoFill",
+                policy: SecretPolicy(oneTime: false, authLevel: authLevel)
+            )
+            statusBanner = "Saved '\(resolvedKey)' bound to \(normalizedDomain) in encrypted Vault."
+            refresh()
+            return true
+        } catch {
+            statusBanner = "Save failed: \(error.localizedDescription)"
+            return false
         }
     }
 

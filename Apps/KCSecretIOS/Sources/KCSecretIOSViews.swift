@@ -62,6 +62,14 @@ struct ApprovalInboxView: View {
                                     .font(.caption.bold())
                                     .foregroundStyle(.secondary)
                                 Spacer()
+                                if let action = item.request.action, !action.isEmpty {
+                                    Label(action, systemImage: Self.iconName(forAction: action))
+                                        .font(.caption2.bold())
+                                        .padding(.horizontal, 7)
+                                        .padding(.vertical, 2)
+                                        .background(.blue.opacity(0.15), in: Capsule())
+                                        .foregroundStyle(.blue)
+                                }
                                 Text(item.request.requiredAuthLevel.rawValue.uppercased())
                                     .font(.caption2.bold())
                                     .padding(.horizontal, 6)
@@ -71,6 +79,18 @@ struct ApprovalInboxView: View {
 
                             Text(item.request.keys.joined(separator: ", "))
                                 .font(.headline.monospaced())
+
+                            if let domain = item.request.domain, !domain.isEmpty {
+                                Label("Domain: \(domain)", systemImage: "lock.shield.fill")
+                                    .font(.subheadline.weight(.medium))
+                                    .foregroundStyle(.primary)
+                            }
+
+                            if let reason = item.request.reason, !reason.isEmpty {
+                                Label(reason, systemImage: "text.bubble")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
 
                             if let caller = item.request.callerProcess {
                                 Text("Caller: \(caller)").font(.caption).foregroundStyle(.secondary)
@@ -127,14 +147,30 @@ struct ApprovalInboxView: View {
             }
         }
     }
+
+    private static func iconName(forAction action: String) -> String {
+        switch action {
+        case "web-login":
+            return "person.badge.key.fill"
+        case "web-request":
+            return "globe"
+        case "run":
+            return "terminal"
+        default:
+            return "key.fill"
+        }
+    }
 }
 
 struct IOSVaultView: View {
     @ObservedObject var model: KCSecretIOSAppModel
     @State private var showingAddSheet = false
+    @State private var showingWebCredentialSheet = false
     @State private var title = ""
     @State private var envKey = ""
     @State private var secretValue = ""
+    @State private var domain = ""
+    @State private var username = ""
     @State private var tags = ""
     @State private var notes = ""
     @State private var authLevel: SecretAuthLevel = .standard
@@ -143,6 +179,31 @@ struct IOSVaultView: View {
     var body: some View {
         NavigationStack {
             List {
+                if let banner = model.statusBanner {
+                    Section {
+                        Text(banner).font(.caption).foregroundStyle(.secondary)
+                    }
+                }
+
+                Section {
+                    Button {
+                        showingWebCredentialSheet = true
+                    } label: {
+                        Label {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("웹 자격 증명 1회 등록 (iCloud 암호 AutoFill)")
+                                    .font(.subheadline.weight(.semibold))
+                                Text("Passwords.app에서 자동 완성해 도메인 바인딩으로 저장")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                            }
+                        } icon: {
+                            Image(systemName: "key.icloud.fill")
+                                .foregroundStyle(.tint)
+                        }
+                    }
+                }
+
                 if !model.allTags.isEmpty {
                     ScrollView(.horizontal, showsIndicators: false) {
                         HStack {
@@ -164,6 +225,16 @@ struct IOSVaultView: View {
                             Text("\(record.envKey ?? "-") · \(record.maskedPreview)")
                                 .font(.caption.monospaced())
                                 .foregroundStyle(.secondary)
+                            if let boundDomain = record.domain, !boundDomain.isEmpty {
+                                HStack(spacing: 6) {
+                                    Label(boundDomain, systemImage: "globe")
+                                    if let user = record.username, !user.isEmpty {
+                                        Text("· \(user)")
+                                    }
+                                }
+                                .font(.caption2)
+                                .foregroundStyle(.blue)
+                            }
                         }
                         Spacer()
                         Button {
@@ -180,14 +251,27 @@ struct IOSVaultView: View {
                     }
                 }
             }
-            .searchable(text: $model.searchText, prompt: "Search secrets or tags")
+            .searchable(text: $model.searchText, prompt: "Search secrets, domains, or tags")
             .navigationTitle("Vault")
             .toolbar {
-                Button {
-                    showingAddSheet = true
-                } label: {
-                    Image(systemName: "plus")
+                ToolbarItemGroup(placement: .primaryAction) {
+                    Button {
+                        showingWebCredentialSheet = true
+                    } label: {
+                        Image(systemName: "key.icloud")
+                    }
+                    .accessibilityLabel("Register Web Credential with iCloud Passwords")
+
+                    Button {
+                        showingAddSheet = true
+                    } label: {
+                        Image(systemName: "plus")
+                    }
+                    .accessibilityLabel("Add Secret")
                 }
+            }
+            .sheet(isPresented: $showingWebCredentialSheet) {
+                WebCredentialRegistrationSheet(model: model, isPresented: $showingWebCredentialSheet)
             }
             .sheet(isPresented: $showingAddSheet) {
                 NavigationStack {
@@ -196,6 +280,15 @@ struct IOSVaultView: View {
                         TextField("Env Key (e.g. OPENAI_API_KEY)", text: $envKey)
                             .textInputAutocapitalization(.characters)
                         SecureField("Secret Value", text: $secretValue)
+                        TextField("Bound Domain (optional, e.g. news.hada.io)", text: $domain)
+                            .textContentType(.URL)
+                            .keyboardType(.URL)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
+                        TextField("Username (optional)", text: $username)
+                            .textContentType(.username)
+                            .textInputAutocapitalization(.never)
+                            .autocorrectionDisabled()
                         TextField("Tags (comma-separated)", text: $tags)
                         TextField("Notes", text: $notes)
                         Picker("Auth Policy", selection: $authLevel) {
@@ -215,17 +308,99 @@ struct IOSVaultView: View {
                                     title: title,
                                     envKey: envKey,
                                     secretValue: secretValue,
+                                    domain: domain,
+                                    username: username,
                                     tagsRaw: tags,
                                     notes: notes,
                                     authLevel: authLevel,
                                     oneTime: oneTime
                                 )
-                                title = ""; envKey = ""; secretValue = ""; tags = ""; notes = ""
+                                title = ""; envKey = ""; secretValue = ""; domain = ""; username = ""; tags = ""; notes = ""
                                 showingAddSheet = false
                             }
                             .disabled(secretValue.isEmpty || (title.isEmpty && envKey.isEmpty))
                         }
                     }
+                }
+            }
+        }
+    }
+}
+
+struct WebCredentialRegistrationSheet: View {
+    @ObservedObject var model: KCSecretIOSAppModel
+    @Binding var isPresented: Bool
+
+    @State private var domainInput: String = ""
+    @State private var username: String = ""
+    @State private var password: String = ""
+    @State private var keyName: String = ""
+    @State private var title: String = ""
+    @State private var authLevel: SecretAuthLevel = .standard
+
+    private var suggestedKey: String {
+        WebDomainPolicy.suggestedPasswordKeyName(for: domainInput)
+    }
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    TextField("Website Domain (예: news.hada.io)", text: $domainInput)
+                        .textContentType(.URL)
+                        .keyboardType(.URL)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+                        .onChange(of: domainInput) { _, newValue in
+                            if keyName.isEmpty || keyName.hasSuffix("_PASSWORD") {
+                                keyName = WebDomainPolicy.suggestedPasswordKeyName(for: newValue)
+                            }
+                        }
+
+                    TextField("Username / ID", text: $username)
+                        .textContentType(.username)
+                        .textInputAutocapitalization(.never)
+                        .autocorrectionDisabled()
+
+                    SecureField("Password (iCloud 암호 자동 완성)", text: $password)
+                        .textContentType(.password)
+                } header: {
+                    Text("iCloud 암호 (Passwords.app) AutoFill")
+                } footer: {
+                    Text("키보드 상단의 iCloud 암호 자동 완성으로 비밀번호를 타이핑 없이 바로 채울 수 있습니다. 저장된 자격 증명은 지정한 도메인 요청에만 사용됩니다.")
+                }
+
+                Section("Vault 바인딩 설정") {
+                    TextField("Vault Key Name (예: GEEKNEWS_PASSWORD)", text: $keyName)
+                        .textInputAutocapitalization(.characters)
+                        .autocorrectionDisabled()
+                    TextField("표시 이름 (선택)", text: $title)
+                    Picker("승인 정책", selection: $authLevel) {
+                        Text("Standard (5분 캐시)").tag(SecretAuthLevel.standard)
+                        Text("Strict (매번 Face ID)").tag(SecretAuthLevel.strict)
+                    }
+                }
+            }
+            .navigationTitle("웹 자격 증명 등록")
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) {
+                    Button("취소") { isPresented = false }
+                }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Vault에 저장") {
+                        let ok = model.saveWebCredential(
+                            domainInput: domainInput,
+                            username: username,
+                            password: password,
+                            keyName: keyName.isEmpty ? suggestedKey : keyName,
+                            title: title,
+                            authLevel: authLevel
+                        )
+                        if ok {
+                            isPresented = false
+                        }
+                    }
+                    .disabled(domainInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
                 }
             }
         }

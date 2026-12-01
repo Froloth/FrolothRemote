@@ -6,6 +6,8 @@ public struct SecretRecordMetadata: Equatable, Sendable, Codable {
     public let id: UUID
     public let title: String
     public let envKey: String?
+    public let domain: String?
+    public let username: String?
     public let tags: [String]
     public let notes: String?
     public let policy: SecretPolicy
@@ -19,6 +21,8 @@ public struct SecretRecordMetadata: Equatable, Sendable, Codable {
         id: UUID = UUID(),
         title: String,
         envKey: String? = nil,
+        domain: String? = nil,
+        username: String? = nil,
         tags: [String] = [],
         notes: String? = nil,
         policy: SecretPolicy = .persistent,
@@ -31,6 +35,8 @@ public struct SecretRecordMetadata: Equatable, Sendable, Codable {
         self.id = id
         self.title = title
         self.envKey = envKey
+        self.domain = domain
+        self.username = username
         self.tags = tags
         self.notes = notes
         self.policy = policy
@@ -54,6 +60,8 @@ public struct SecretRecordMetadata: Equatable, Sendable, Codable {
             policy: policy,
             id: id,
             title: title,
+            domain: domain,
+            username: username,
             tags: tags,
             notes: notes,
             maskedPreview: maskedPreview,
@@ -71,6 +79,8 @@ public struct SecretMetadata: Equatable, Sendable {
     public let policy: SecretPolicy
     public let id: UUID?
     public let title: String?
+    public let domain: String?
+    public let username: String?
     public let tags: [String]
     public let notes: String?
     public let maskedPreview: String?
@@ -84,6 +94,8 @@ public struct SecretMetadata: Equatable, Sendable {
         policy: SecretPolicy = .persistent,
         id: UUID? = nil,
         title: String? = nil,
+        domain: String? = nil,
+        username: String? = nil,
         tags: [String] = [],
         notes: String? = nil,
         maskedPreview: String? = nil,
@@ -96,6 +108,8 @@ public struct SecretMetadata: Equatable, Sendable {
         self.policy = policy
         self.id = id
         self.title = title
+        self.domain = domain
+        self.username = username
         self.tags = tags
         self.notes = notes
         self.maskedPreview = maskedPreview

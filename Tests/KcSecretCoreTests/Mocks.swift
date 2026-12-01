@@ -7,6 +7,8 @@ final class InMemorySecretStore: SecretStore {
         var createdAt: Date
         var modifiedAt: Date
         var policy: SecretPolicy
+        var domain: String?
+        var username: String?
     }
 
     var entries: [String: Entry] = [:]
@@ -19,18 +21,27 @@ final class InMemorySecretStore: SecretStore {
     }
 
     func set(name: String, secret: String, policy: SecretPolicy) throws {
+        try set(name: name, secret: secret, policy: policy, domain: nil, username: nil)
+    }
+
+    func set(name: String, secret: String, policy: SecretPolicy, domain: String?, username: String?) throws {
         let timestamp = now()
+        let normalizedDomain = domain.flatMap { WebDomainPolicy.normalizeDomain($0, extractFromURL: true) } ?? domain
         if var existing = entries[name] {
             existing.secret = secret
             existing.modifiedAt = timestamp
             existing.policy = policy
+            if let normalizedDomain { existing.domain = normalizedDomain }
+            if let username { existing.username = username }
             entries[name] = existing
         } else {
             entries[name] = Entry(
                 secret: secret,
                 createdAt: timestamp,
                 modifiedAt: timestamp,
-                policy: policy
+                policy: policy,
+                domain: normalizedDomain,
+                username: username
             )
         }
     }
@@ -49,7 +60,9 @@ final class InMemorySecretStore: SecretStore {
             byteCount: entry.secret.utf8.count,
             modifiedAt: entry.modifiedAt,
             createdAt: entry.createdAt,
-            policy: entry.policy
+            policy: entry.policy,
+            domain: entry.domain,
+            username: entry.username
         )
     }
 
@@ -62,7 +75,9 @@ final class InMemorySecretStore: SecretStore {
                 byteCount: nil,
                 modifiedAt: entry.modifiedAt,
                 createdAt: entry.createdAt,
-                policy: entry.policy
+                policy: entry.policy,
+                domain: entry.domain,
+                username: entry.username
             )
         }
     }

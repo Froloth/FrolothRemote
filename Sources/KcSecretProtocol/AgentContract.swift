@@ -25,6 +25,11 @@ public enum AgentErrorCode: String, Codable, Equatable, Sendable {
     case daemonUnavailable = "daemon_unavailable"
     case invalidUsage = "invalid_usage"
     case internalError = "internal_error"
+    case domainMismatch = "domain_mismatch"
+    case captchaRequired = "captcha_required"
+    case loginFailed = "login_failed"
+    case sessionExpired = "session_expired"
+    case webRequestFailed = "web_request_failed"
 }
 
 /// Structured error response containing actionable `next_action` guidance for agents.
@@ -71,6 +76,8 @@ public struct ApprovalEventPayload: Codable, Equatable, Sendable {
     public let event: ApprovalEventKind
     public let requestID: UUID
     public let keys: [String]
+    public let action: String?
+    public let domain: String?
     public let commandSummary: String?
     public let authLevel: SecretAuthLevel
     public let method: ApprovalAuthMethod?
@@ -81,6 +88,8 @@ public struct ApprovalEventPayload: Codable, Equatable, Sendable {
         case event
         case requestID = "request_id"
         case keys
+        case action
+        case domain
         case commandSummary = "command_summary"
         case authLevel = "auth_level"
         case method
@@ -92,6 +101,8 @@ public struct ApprovalEventPayload: Codable, Equatable, Sendable {
         event: ApprovalEventKind,
         requestID: UUID,
         keys: [String],
+        action: String? = nil,
+        domain: String? = nil,
         commandSummary: String? = nil,
         authLevel: SecretAuthLevel,
         method: ApprovalAuthMethod? = nil,
@@ -101,6 +112,8 @@ public struct ApprovalEventPayload: Codable, Equatable, Sendable {
         self.event = event
         self.requestID = requestID
         self.keys = keys
+        self.action = action
+        self.domain = domain
         self.commandSummary = commandSummary
         self.authLevel = authLevel
         self.method = method

@@ -29,6 +29,7 @@ public final class AppRunner {
     private let securePrompt: any SecurePromptProvider
     private let remoteHandoff: any RemoteHandoffRunner
     private let executor: any ProcessExecutor
+    private let webClient: any WebHTTPClient
     private let output: any CLIOutput
     private let authorizer: (any ApprovalAuthorizer)?
     private let localAuthenticator: any LocalAuthenticator
@@ -49,6 +50,7 @@ public final class AppRunner {
         securePrompt: any SecurePromptProvider = NativeSecurePromptProvider(),
         remoteHandoff: any RemoteHandoffRunner = LoopbackRemoteHandoffRunner(),
         executor: any ProcessExecutor = RedactingProcessExecutor(),
+        webClient: any WebHTTPClient = URLSessionWebHTTPClient(),
         output: any CLIOutput = StandardCLIOutput(),
         authorizer: (any ApprovalAuthorizer)? = nil,
         localAuthenticator: any LocalAuthenticator = SystemLocalAuthenticator(),
@@ -65,6 +67,7 @@ public final class AppRunner {
         self.securePrompt = securePrompt
         self.remoteHandoff = remoteHandoff
         self.executor = executor
+        self.webClient = webClient
         self.output = output
         self.authorizer = authorizer
         self.localAuthenticator = localAuthenticator
@@ -104,34 +107,40 @@ public final class AppRunner {
             output.writeStdout(CLIParser.usageText)
             return 0
 
-        case let .importClipboard(keyName, prefix, keepClipboard, ttlSeconds, oneTime):
+        case let .importClipboard(keyName, prefix, keepClipboard, ttlSeconds, oneTime, domain, username):
             return try handleImportClipboard(
                 keyName: keyName,
                 prefix: prefix,
                 keepClipboard: keepClipboard,
                 ttlSeconds: ttlSeconds,
-                oneTime: oneTime
+                oneTime: oneTime,
+                domain: domain,
+                username: username
             )
 
-        case let .set(keyName, useGUI, ttlSeconds, oneTime):
+        case let .set(keyName, useGUI, ttlSeconds, oneTime, domain, username):
             return try handleInteractiveStore(
                 keyName: keyName,
                 reason: nil,
                 useGUI: useGUI,
                 ttlSeconds: ttlSeconds,
-                oneTime: oneTime
+                oneTime: oneTime,
+                domain: domain,
+                username: username
             )
 
-        case let .request(keyName, reason, useGUI, ttlSeconds, oneTime):
+        case let .request(keyName, reason, useGUI, ttlSeconds, oneTime, domain, username):
             return try handleInteractiveStore(
                 keyName: keyName,
                 reason: reason,
                 useGUI: useGUI,
                 ttlSeconds: ttlSeconds,
-                oneTime: oneTime
+                oneTime: oneTime,
+                domain: domain,
+                username: username
             )
 
-        case let .requestRemote(keyName, reason, ttlSeconds, oneTime, jsonOutput):
+        case let .requestRemote(keyName, reason, ttlSeconds, oneTime, jsonOutput, _, _):
             return try handleRequestRemoteV2(
                 keyName: keyName,
                 reason: reason,
@@ -149,7 +158,9 @@ public final class AppRunner {
             port,
             publicURL,
             tunnelMode,
-            jsonOutput
+            jsonOutput,
+            domain,
+            username
         ):
             return try handleRemoteRequest(
                 keyName: keyName,
@@ -160,7 +171,9 @@ public final class AppRunner {
                 port: port,
                 publicURL: publicURL,
                 tunnelMode: tunnelMode,
-                jsonOutput: jsonOutput
+                jsonOutput: jsonOutput,
+                domain: domain,
+                username: username
             )
 
         case let .auth(action):
@@ -187,6 +200,12 @@ public final class AppRunner {
                 preferRemote: true,
                 jsonOutput: jsonOutput
             )
+
+        case let .webLogin(cmd):
+            return try handleWebLogin(cmd)
+
+        case let .webRequest(cmd):
+            return try handleWebRequest(cmd)
 
         case let .status(keyName):
             return try handleStatus(keyName: keyName, jsonOutput: false)
@@ -219,7 +238,9 @@ public final class AppRunner {
         prefix: String?,
         keepClipboard: Bool,
         ttlSeconds: Int?,
-        oneTime: Bool
+        oneTime: Bool,
+        domain: String? = nil,
+        username: String? = nil
     ) throws -> Int32 {
         guard let raw = clipboard.readString() else {
             output.writeStderr("Error: Clipboard does not contain text.")
@@ -238,7 +259,7 @@ public final class AppRunner {
         }
 
         let policy = makePolicy(ttlSeconds: ttlSeconds, oneTime: oneTime)
-        try store.set(name: keyName, secret: trimmed, policy: policy)
+        try store.set(name: keyName, secret: trimmed, policy: policy, domain: domain, username: username)
 
         let clipboardNote: String
         if keepClipboard {
@@ -262,7 +283,9 @@ public final class AppRunner {
         reason: String?,
         useGUI: Bool,
         ttlSeconds: Int?,
-        oneTime: Bool
+        oneTime: Bool,
+        domain: String? = nil,
+        username: String? = nil
     ) throws -> Int32 {
         if useGUI, let daemonClient, daemonClient.isDaemonReachable() {
             let ipcReq = IPCRequestEnvelope(
@@ -271,7 +294,9 @@ public final class AppRunner {
                     keyName: keyName,
                     reason: reason,
                     ttlSeconds: ttlSeconds,
-                    oneTime: oneTime
+                    oneTime: oneTime,
+                    domain: domain,
+                    username: username
                 )
             )
             let response = try daemonClient.send(ipcReq)
@@ -306,7 +331,7 @@ public final class AppRunner {
         }
 
         let policy = makePolicy(ttlSeconds: ttlSeconds, oneTime: oneTime)
-        try store.set(name: keyName, secret: secret, policy: policy)
+        try store.set(name: keyName, secret: secret, policy: policy, domain: domain, username: username)
 
         let masked = maskSecret(secret)
         let byteCount = secret.utf8.count
@@ -377,7 +402,9 @@ public final class AppRunner {
         port: UInt16,
         publicURL: String?,
         tunnelMode: RemoteTunnelMode,
-        jsonOutput: Bool
+        jsonOutput: Bool,
+        domain: String? = nil,
+        username: String? = nil
     ) throws -> Int32 {
         guard let totpSecret = try authStore.loadTOTPSeed(), !totpSecret.isEmpty else {
             output.writeStderr("Error: \(RemoteHandoffError.authNotConfigured.description)")
@@ -410,7 +437,7 @@ public final class AppRunner {
                 }
             },
             onVerifiedSecret: { verifiedSecret in
-                try store.set(name: keyName, secret: verifiedSecret, policy: policy)
+                try store.set(name: keyName, secret: verifiedSecret, policy: policy, domain: domain, username: username)
             }
         )
 
@@ -575,6 +602,7 @@ public final class AppRunner {
                 method: .leaseSecrets,
                 lease: IPCLeaseRequest(
                     keys: uniqueKeys,
+                    action: "run",
                     commandSummary: command,
                     workingDirectory: FileManager.default.currentDirectoryPath,
                     allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
@@ -663,6 +691,7 @@ public final class AppRunner {
             let requiredLevel: SecretAuthLevel = requiresStrictAuth ? .strict : .standard
             let approvalRequest = ApprovalRequest(
                 keys: uniqueKeys,
+                action: "run",
                 commandSummary: command,
                 callerProcess: ProcessInfo.processInfo.processName,
                 workingDirectory: FileManager.default.currentDirectoryPath,
@@ -783,6 +812,648 @@ public final class AppRunner {
         )
     }
 
+    // MARK: - Domain-Bound Web Delivery (web-login / web-request)
+
+    private func handleWebLogin(_ cmd: WebLoginCommand) throws -> Int32 {
+        // 1. Validate target URL against HTTPS & exact domain binding BEFORE touching Vault or network.
+        let loginURL: URL
+        do {
+            loginURL = try WebDomainPolicy.validateTargetURL(
+                cmd.loginURL,
+                expectedDomain: cmd.domain,
+                allowInsecureLoopback: cmd.allowInsecureLoopback
+            )
+        } catch let error as WebDomainError {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .invalidUsage,
+                errorCode: .domainMismatch,
+                domain: cmd.domain,
+                message: error.description
+            )
+        }
+
+        // 2. Inspect key metadata, expiry, and bound domain BEFORE requesting approval or decrypting.
+        let currentTime = now()
+        guard let meta = try store.metadata(name: cmd.keyName) else {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .missingSecret,
+                errorCode: .missingSecret,
+                domain: cmd.domain,
+                message: "Missing key in Vault: \(cmd.keyName)"
+            )
+        }
+        if meta.policy.isExpired(asOf: currentTime) {
+            _ = try store.delete(name: cmd.keyName)
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .secretExpired,
+                errorCode: .secretExpired,
+                domain: cmd.domain,
+                message: "Key expired and purged: \(cmd.keyName)"
+            )
+        }
+        do {
+            try WebDomainPolicy.validateBoundDomain(
+                keyName: cmd.keyName,
+                boundDomain: meta.domain,
+                requestedDomain: cmd.domain
+            )
+        } catch let error as WebDomainError {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .invalidUsage,
+                errorCode: .domainMismatch,
+                domain: cmd.domain,
+                message: error.description
+            )
+        }
+
+        let resolvedUsername = cmd.username ?? meta.username
+
+        if cmd.dryRun {
+            if cmd.jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "dry_run": true,
+                    "domain": cmd.domain,
+                    "key": cmd.keyName,
+                    "session": cmd.sessionKey,
+                    "login_url": loginURL.absoluteString,
+                ]))
+            } else {
+                output.writeStdout("Dry run OK: would login to \(cmd.domain) using \(cmd.keyName) and save session '\(cmd.sessionKey)'.")
+            }
+            return 0
+        }
+
+        // 3. Authorize & decrypt password in memory only.
+        let leasedPassword: String
+        switch try authorizeAndFetchSecret(
+            keyName: cmd.keyName,
+            meta: meta,
+            action: "web-login",
+            domain: cmd.domain,
+            reason: cmd.reason,
+            commandSummary: "POST \(loginURL.path.isEmpty ? "/" : loginURL.path)",
+            preferRemote: cmd.preferRemote,
+            jsonOutput: cmd.jsonOutput
+        ) {
+        case let .success(secret):
+            leasedPassword = secret
+        case let .failure(exitCode):
+            return exitCode
+        }
+
+        // 4. Build form body and execute domain-bound login POST in memory.
+        var formFields: [(String, String)] = []
+        if let resolvedUsername, !resolvedUsername.isEmpty {
+            formFields.append((cmd.userField, resolvedUsername))
+        }
+        formFields.append((cmd.passField, leasedPassword))
+        for extra in cmd.extraFields {
+            formFields.append((extra.name, extra.value))
+        }
+        let encodedBody = WebFormEncoder.encode(formFields)
+        let passwordRedactor = SecretRedactor(secrets: [leasedPassword])
+
+        let httpResponse: WebHTTPResponse
+        do {
+            httpResponse = try webClient.perform(WebHTTPRequest(
+                method: "POST",
+                url: loginURL,
+                expectedDomain: cmd.domain,
+                allowInsecureLoopback: cmd.allowInsecureLoopback,
+                headers: [
+                    "Content-Type": "application/x-www-form-urlencoded",
+                    "Accept": "text/html,application/xhtml+xml,application/json;q=0.9,*/*;q=0.8",
+                ],
+                body: encodedBody
+            ))
+        } catch let WebHTTPClientError.domainViolation(domainErr) {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .invalidUsage,
+                errorCode: .domainMismatch,
+                domain: cmd.domain,
+                message: passwordRedactor.redact(domainErr.description)
+            )
+        } catch {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .generalError,
+                errorCode: .webRequestFailed,
+                domain: cmd.domain,
+                message: passwordRedactor.redact(String(describing: error))
+            )
+        }
+
+        let bodyText = httpResponse.bodyText
+        let allSecrets = [leasedPassword] + httpResponse.setCookies.map(\.value)
+        let redactor = SecretRedactor(secrets: allSecrets)
+
+        // 5. Never attempt to bypass CAPTCHA / anti-bot challenges.
+        if WebResponseInspector.detectCaptcha(in: bodyText, headers: httpResponse.headers) {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .generalError,
+                errorCode: .captchaRequired,
+                domain: cmd.domain,
+                message: "CAPTCHA or anti-bot challenge detected on \(cmd.domain). Aborting without bypass."
+            )
+        }
+
+        // 6. Verify login succeeded and produced session cookies.
+        guard (200..<400).contains(httpResponse.statusCode), !httpResponse.setCookies.isEmpty else {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .generalError,
+                errorCode: .loginFailed,
+                domain: cmd.domain,
+                message: redactor.redact("Login failed on \(cmd.domain) (HTTP \(httpResponse.statusCode), cookies=\(httpResponse.setCookies.count)).")
+            )
+        }
+
+        // 7. Store encrypted session cookies in Vault with exact domain binding.
+        let sessionPayload = WebSessionPayload(
+            domain: cmd.domain,
+            username: resolvedUsername,
+            cookies: httpResponse.setCookies,
+            createdAt: now()
+        )
+        let serializedSession = try sessionPayload.encodeToJSONString()
+        let sessionPolicy = makePolicy(ttlSeconds: cmd.sessionTTLSeconds, oneTime: false)
+        try store.set(
+            name: cmd.sessionKey,
+            secret: serializedSession,
+            policy: sessionPolicy,
+            domain: cmd.domain,
+            username: resolvedUsername
+        )
+
+        if cmd.jsonOutput {
+            output.writeStdout(Self.encodeJSONLine([
+                "ok": true,
+                "domain": cmd.domain,
+                "session": cmd.sessionKey,
+                "cookie_count": httpResponse.setCookies.count,
+            ]))
+        } else {
+            output.writeStdout(
+                "Logged in to \(cmd.domain). Saved encrypted session '\(cmd.sessionKey)' (\(httpResponse.setCookies.count) cookie(s))."
+            )
+        }
+        return 0
+    }
+
+    private func handleWebRequest(_ cmd: WebRequestCommand) throws -> Int32 {
+        // 1. Validate target URL against HTTPS & exact domain binding BEFORE touching Vault or network.
+        let targetURL: URL
+        do {
+            targetURL = try WebDomainPolicy.validateTargetURL(
+                cmd.url,
+                expectedDomain: cmd.domain,
+                allowInsecureLoopback: cmd.allowInsecureLoopback
+            )
+        } catch let error as WebDomainError {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .invalidUsage,
+                errorCode: .domainMismatch,
+                domain: cmd.domain,
+                message: error.description
+            )
+        }
+
+        // 2. Inspect session metadata, expiry, and bound domain BEFORE requesting approval or decrypting.
+        let currentTime = now()
+        guard let meta = try store.metadata(name: cmd.sessionKey) else {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .missingSecret,
+                errorCode: .missingSecret,
+                domain: cmd.domain,
+                message: "Missing session in Vault: \(cmd.sessionKey)"
+            )
+        }
+        if meta.policy.isExpired(asOf: currentTime) {
+            _ = try store.delete(name: cmd.sessionKey)
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .secretExpired,
+                errorCode: .secretExpired,
+                domain: cmd.domain,
+                message: "Session expired and purged: \(cmd.sessionKey)"
+            )
+        }
+        do {
+            try WebDomainPolicy.validateBoundDomain(
+                keyName: cmd.sessionKey,
+                boundDomain: meta.domain,
+                requestedDomain: cmd.domain
+            )
+        } catch let error as WebDomainError {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .invalidUsage,
+                errorCode: .domainMismatch,
+                domain: cmd.domain,
+                message: error.description
+            )
+        }
+
+        // Load form files / raw body file early so missing files fail cleanly before unlock.
+        var resolvedFormFields: [(String, String)] = cmd.formFields.map { ($0.name, $0.value) }
+        for fileField in cmd.formFileFields {
+            do {
+                let contents = try String(contentsOfFile: fileField.filePath, encoding: .utf8)
+                resolvedFormFields.append((fileField.name, contents))
+            } catch {
+                return emitWebError(
+                    jsonOutput: cmd.jsonOutput,
+                    exitCode: .generalError,
+                    errorCode: .webRequestFailed,
+                    domain: cmd.domain,
+                    message: "Unable to read --form-file '\(fileField.filePath)': \(error.localizedDescription)"
+                )
+            }
+        }
+
+        var requestHeaders: [String: String] = [:]
+        for header in cmd.headers {
+            // Never allow overriding Cookie header directly; cookies come exclusively from encrypted Vault session.
+            if header.name.caseInsensitiveCompare("Cookie") == .orderedSame {
+                continue
+            }
+            requestHeaders[header.name] = header.value
+        }
+
+        var requestBody: Data?
+        if !resolvedFormFields.isEmpty {
+            requestBody = WebFormEncoder.encode(resolvedFormFields)
+            if !requestHeaders.keys.contains(where: { $0.caseInsensitiveCompare("Content-Type") == .orderedSame }) {
+                requestHeaders["Content-Type"] = "application/x-www-form-urlencoded"
+            }
+        } else if let rawBodyFile = cmd.rawBodyFile {
+            do {
+                requestBody = try Data(contentsOf: URL(fileURLWithPath: rawBodyFile))
+            } catch {
+                return emitWebError(
+                    jsonOutput: cmd.jsonOutput,
+                    exitCode: .generalError,
+                    errorCode: .webRequestFailed,
+                    domain: cmd.domain,
+                    message: "Unable to read --body-file '\(rawBodyFile)': \(error.localizedDescription)"
+                )
+            }
+        } else if let rawBody = cmd.rawBody {
+            requestBody = Data(rawBody.utf8)
+        }
+
+        if cmd.dryRun {
+            if cmd.jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "dry_run": true,
+                    "domain": cmd.domain,
+                    "session": cmd.sessionKey,
+                    "method": cmd.method,
+                    "url": targetURL.absoluteString,
+                ]))
+            } else {
+                output.writeStdout("Dry run OK: would send \(cmd.method) \(targetURL.absoluteString) with session '\(cmd.sessionKey)'.")
+            }
+            return 0
+        }
+
+        // 3. Authorize & decrypt session payload in memory.
+        let rawSessionJSON: String
+        switch try authorizeAndFetchSecret(
+            keyName: cmd.sessionKey,
+            meta: meta,
+            action: "web-request",
+            domain: cmd.domain,
+            reason: cmd.reason,
+            commandSummary: "\(cmd.method) \(targetURL.path.isEmpty ? "/" : targetURL.path)",
+            preferRemote: cmd.preferRemote,
+            jsonOutput: cmd.jsonOutput
+        ) {
+        case let .success(secret):
+            rawSessionJSON = secret
+        case let .failure(exitCode):
+            return exitCode
+        }
+
+        let sessionPayload: WebSessionPayload
+        do {
+            sessionPayload = try WebSessionPayload.decode(from: rawSessionJSON)
+        } catch {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .generalError,
+                errorCode: .webRequestFailed,
+                domain: cmd.domain,
+                message: "Vault item '\(cmd.sessionKey)' is not a valid web session."
+            )
+        }
+
+        // Re-verify embedded session domain inside the encrypted payload as defense-in-depth.
+        do {
+            try WebDomainPolicy.validateBoundDomain(
+                keyName: cmd.sessionKey,
+                boundDomain: sessionPayload.domain,
+                requestedDomain: cmd.domain
+            )
+        } catch let error as WebDomainError {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .invalidUsage,
+                errorCode: .domainMismatch,
+                domain: cmd.domain,
+                message: error.description
+            )
+        }
+
+        let redactor = SecretRedactor(secrets: sessionPayload.secretValuesForRedaction())
+
+        // 4. Execute domain-bound HTTP request with injected session cookies.
+        let httpResponse: WebHTTPResponse
+        do {
+            httpResponse = try webClient.perform(WebHTTPRequest(
+                method: cmd.method,
+                url: targetURL,
+                expectedDomain: cmd.domain,
+                allowInsecureLoopback: cmd.allowInsecureLoopback,
+                headers: requestHeaders,
+                body: requestBody,
+                cookieHeader: sessionPayload.cookieHeaderValue()
+            ))
+        } catch let WebHTTPClientError.domainViolation(domainErr) {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .invalidUsage,
+                errorCode: .domainMismatch,
+                domain: cmd.domain,
+                message: redactor.redact(domainErr.description)
+            )
+        } catch {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .generalError,
+                errorCode: .webRequestFailed,
+                domain: cmd.domain,
+                message: redactor.redact(String(describing: error))
+            )
+        }
+
+        // Extend redactor with any newly returned Set-Cookie values too.
+        let responseRedactor = SecretRedactor(
+            secrets: sessionPayload.secretValuesForRedaction() + httpResponse.setCookies.map(\.value)
+        )
+
+        let bodyText = httpResponse.bodyText
+        if WebResponseInspector.detectCaptcha(in: bodyText, headers: httpResponse.headers) {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .generalError,
+                errorCode: .captchaRequired,
+                domain: cmd.domain,
+                message: "CAPTCHA or anti-bot challenge detected on \(cmd.domain). Aborting without bypass."
+            )
+        }
+
+        if WebResponseInspector.detectSessionExpired(
+            statusCode: httpResponse.statusCode,
+            finalURL: httpResponse.finalURL,
+            body: bodyText
+        ) {
+            return emitWebError(
+                jsonOutput: cmd.jsonOutput,
+                exitCode: .generalError,
+                errorCode: .sessionExpired,
+                domain: cmd.domain,
+                message: "Session '\(cmd.sessionKey)' appears expired or unauthorized on \(cmd.domain) (HTTP \(httpResponse.statusCode))."
+            )
+        }
+
+        let safeURL = responseRedactor.redact(httpResponse.finalURL.absoluteString)
+        let truncatedBody = bodyText.count > 2000 ? String(bodyText.prefix(2000)) + "..." : bodyText
+        let safeSummary = responseRedactor.redact(truncatedBody)
+
+        var safeHeaders: [String: String] = [:]
+        for (name, value) in httpResponse.headers {
+            if name.caseInsensitiveCompare("Set-Cookie") == .orderedSame {
+                safeHeaders[name] = "[REDACTED]"
+            } else {
+                safeHeaders[name] = responseRedactor.redact(value)
+            }
+        }
+
+        if cmd.jsonOutput {
+            output.writeStdout(Self.encodeJSONLine([
+                "ok": true,
+                "domain": cmd.domain,
+                "status": httpResponse.statusCode,
+                "final_url": safeURL,
+                "body_summary": safeSummary,
+                "headers": safeHeaders,
+            ]))
+        } else {
+            output.writeStdout("HTTP \(httpResponse.statusCode) \(safeURL)")
+            if !safeSummary.isEmpty {
+                output.writeStdout(safeSummary)
+            }
+        }
+        return 0
+    }
+
+    private enum SecretFetchResult {
+        case success(String)
+        case failure(Int32)
+    }
+
+    private func authorizeAndFetchSecret(
+        keyName: String,
+        meta: SecretMetadata,
+        action: String,
+        domain: String,
+        reason: String?,
+        commandSummary: String,
+        preferRemote: Bool,
+        jsonOutput: Bool
+    ) throws -> SecretFetchResult {
+        if let daemonClient, daemonClient.isDaemonReachable() {
+            let ipcReq = IPCRequestEnvelope(
+                method: .leaseSecrets,
+                lease: IPCLeaseRequest(
+                    keys: [keyName],
+                    action: action,
+                    domain: domain,
+                    reason: reason,
+                    commandSummary: commandSummary,
+                    workingDirectory: FileManager.default.currentDirectoryPath,
+                    allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
+                    preferRemoteUnlock: preferRemote
+                )
+            )
+            let response = try daemonClient.send(ipcReq)
+            for event in response.events {
+                approvalEventObserver?(event)
+            }
+            guard response.ok, let value = response.leaseResult?.secrets[keyName] else {
+                let code = response.error?.error ?? .approvalDenied
+                let exitCode = emitWebError(
+                    jsonOutput: jsonOutput,
+                    exitCode: response.exitCode,
+                    errorCode: code,
+                    domain: domain,
+                    message: response.error?.message ?? "Daemon denied secret lease."
+                )
+                return .failure(exitCode)
+            }
+            return .success(value)
+        }
+
+        if let authorizer {
+            let requiredLevel = meta.policy.effectiveAuthLevel
+            let approvalRequest = ApprovalRequest(
+                keys: [keyName],
+                action: action,
+                domain: domain,
+                reason: reason,
+                commandSummary: commandSummary,
+                callerProcess: ProcessInfo.processInfo.processName,
+                workingDirectory: FileManager.default.currentDirectoryPath,
+                requiredAuthLevel: requiredLevel,
+                allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
+                preferRemoteUnlock: preferRemote,
+                createdAt: now()
+            )
+            approvalEventObserver?(
+                ApprovalEventPayload(
+                    event: .pending,
+                    requestID: approvalRequest.id,
+                    keys: [keyName],
+                    action: action,
+                    domain: domain,
+                    commandSummary: commandSummary,
+                    authLevel: requiredLevel
+                )
+            )
+            let decision = try authorizer.authorize(approvalRequest)
+            switch decision {
+            case let .approved(method, _, _, deviceName):
+                approvalEventObserver?(
+                    ApprovalEventPayload(
+                        event: .granted,
+                        requestID: approvalRequest.id,
+                        keys: [keyName],
+                        action: action,
+                        domain: domain,
+                        commandSummary: commandSummary,
+                        authLevel: requiredLevel,
+                        method: method,
+                        deviceName: deviceName
+                    )
+                )
+            case let .denied(denyReason):
+                approvalEventObserver?(
+                    ApprovalEventPayload(
+                        event: .denied,
+                        requestID: approvalRequest.id,
+                        keys: [keyName],
+                        action: action,
+                        domain: domain,
+                        commandSummary: commandSummary,
+                        authLevel: requiredLevel,
+                        reason: denyReason
+                    )
+                )
+                return .failure(emitWebError(
+                    jsonOutput: jsonOutput,
+                    exitCode: .approvalDenied,
+                    errorCode: .approvalDenied,
+                    domain: domain,
+                    message: "Secret access denied (\(denyReason ?? "rejected by owner"))."
+                ))
+            case .timedOut:
+                approvalEventObserver?(
+                    ApprovalEventPayload(
+                        event: .timedOut,
+                        requestID: approvalRequest.id,
+                        keys: [keyName],
+                        action: action,
+                        domain: domain,
+                        commandSummary: commandSummary,
+                        authLevel: requiredLevel
+                    )
+                )
+                return .failure(emitWebError(
+                    jsonOutput: jsonOutput,
+                    exitCode: .approvalTimeout,
+                    errorCode: .approvalTimeout,
+                    domain: domain,
+                    message: "Secret access approval timed out."
+                ))
+            case let .unavailable(unavailReason):
+                approvalEventObserver?(
+                    ApprovalEventPayload(
+                        event: .unavailable,
+                        requestID: approvalRequest.id,
+                        keys: [keyName],
+                        action: action,
+                        domain: domain,
+                        commandSummary: commandSummary,
+                        authLevel: requiredLevel,
+                        reason: unavailReason
+                    )
+                )
+                return .failure(emitWebError(
+                    jsonOutput: jsonOutput,
+                    exitCode: .authUnavailable,
+                    errorCode: .authUnavailable,
+                    domain: domain,
+                    message: "Secret access authorization unavailable: \(unavailReason)"
+                ))
+            }
+        }
+
+        guard let secret = try store.get(name: keyName) else {
+            return .failure(emitWebError(
+                jsonOutput: jsonOutput,
+                exitCode: .missingSecret,
+                errorCode: .missingSecret,
+                domain: domain,
+                message: "Missing key in Vault: \(keyName)"
+            ))
+        }
+        if meta.policy.oneTime {
+            _ = try store.delete(name: keyName)
+        }
+        return .success(secret)
+    }
+
+    private func emitWebError(
+        jsonOutput: Bool,
+        exitCode: AgentExitCode,
+        errorCode: AgentErrorCode,
+        domain: String,
+        message: String
+    ) -> Int32 {
+        if jsonOutput {
+            output.writeStdout(Self.encodeJSONLine([
+                "ok": false,
+                "error": errorCode.rawValue,
+                "domain": domain,
+                "message": message,
+            ]))
+        } else {
+            output.writeStderr("Error: \(message)")
+        }
+        return exitCode.rawValue
+    }
+
     private func handleStatus(keyName: String, jsonOutput: Bool) throws -> Int32 {
         if let daemonClient, daemonClient.isDaemonReachable() {
             let response = try daemonClient.send(
@@ -890,6 +1561,12 @@ public final class AppRunner {
             if let expiresAt = meta.policy.expiresAt {
                 payload["expires_at"] = Self.formatDate(expiresAt)
             }
+            if let domain = meta.domain {
+                payload["domain"] = domain
+            }
+            if let username = meta.username {
+                payload["username"] = username
+            }
             output.writeStdout(Self.encodeJSONLine(payload))
             return 0
         }
@@ -898,6 +1575,12 @@ public final class AppRunner {
         output.writeStdout("Value: \(masked)")
         output.writeStdout("Length: \(byteCount) bytes")
         output.writeStdout("Modified: \(modified)")
+        if let domain = meta.domain {
+            output.writeStdout("Domain: \(domain)")
+        }
+        if let username = meta.username {
+            output.writeStdout("Username: \(username)")
+        }
         if meta.policy.authLevel == .strict {
             output.writeStdout("Auth: strict")
         }
@@ -939,6 +1622,12 @@ public final class AppRunner {
                 }
                 if let maskedPreview = item.maskedPreview {
                     entry["masked"] = maskedPreview
+                }
+                if let domain = item.domain {
+                    entry["domain"] = domain
+                }
+                if let username = item.username {
+                    entry["username"] = username
                 }
                 return entry
             }
@@ -1137,6 +1826,8 @@ public final class AppRunner {
                     "kc-secret status <KEY> --json",
                     "kc-secret request <KEY> --gui --reason \"...\"",
                     "kc-secret run -k <KEY> -- <COMMAND>",
+                    "kc-secret web-login --domain <HOST> --key <KEY> --login-url <HTTPS_URL> --session <SESSION_KEY> --json",
+                    "kc-secret web-request --session <SESSION_KEY> --domain <HOST> --url <HTTPS_URL> --json",
                 ],
                 "exit_codes": [
                     "0": "ok",

@@ -42,6 +42,10 @@ public final class MigratingSecretStore: SecretStore {
         try primary.set(name: name, secret: secret, policy: policy)
     }
 
+    public func set(name: String, secret: String, policy: SecretPolicy, domain: String?, username: String?) throws {
+        try primary.set(name: name, secret: secret, policy: policy, domain: domain, username: username)
+    }
+
     public func get(name: String) throws -> String? {
         if let value = try primary.get(name: name) {
             return value

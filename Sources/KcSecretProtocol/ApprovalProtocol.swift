@@ -35,6 +35,8 @@ public struct LocalAuthAvailability: Equatable, Sendable, Codable {
 public struct ApprovalRequest: Equatable, Sendable, Codable {
     public let id: UUID
     public let keys: [String]
+    public let action: String?
+    public let domain: String?
     public let reason: String?
     public let commandSummary: String?
     public let callerProcess: String?
@@ -48,6 +50,8 @@ public struct ApprovalRequest: Equatable, Sendable, Codable {
     public init(
         id: UUID = UUID(),
         keys: [String],
+        action: String? = nil,
+        domain: String? = nil,
         reason: String? = nil,
         commandSummary: String? = nil,
         callerProcess: String? = nil,
@@ -60,6 +64,8 @@ public struct ApprovalRequest: Equatable, Sendable, Codable {
     ) {
         self.id = id
         self.keys = keys
+        self.action = action
+        self.domain = domain
         self.reason = reason
         self.commandSummary = commandSummary
         self.callerProcess = callerProcess
@@ -73,13 +79,23 @@ public struct ApprovalRequest: Equatable, Sendable, Codable {
 
     public var displayReason: String {
         let keyList = keys.joined(separator: ", ")
+        var prefix = "Approve"
+        if let action, !action.isEmpty {
+            prefix += " \(action)"
+        } else {
+            prefix += " access"
+        }
+        prefix += " for \(keyList)"
+        if let domain, !domain.isEmpty {
+            prefix += " on \(domain)"
+        }
         if let reason, !reason.isEmpty {
-            return "Approve access to \(keyList): \(reason)"
+            return "\(prefix): \(reason)"
         }
         if let commandSummary, !commandSummary.isEmpty {
-            return "Approve access to \(keyList) for '\(commandSummary)'"
+            return "\(prefix) ('\(commandSummary)')"
         }
-        return "Approve access to \(keyList)"
+        return prefix
     }
 }
 

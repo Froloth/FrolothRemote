@@ -298,6 +298,9 @@ public final class DaemonService: @unchecked Sendable {
         let currentSettings = currentSettings()
         let approvalReq = ApprovalRequest(
             keys: lease.keys,
+            action: lease.action,
+            domain: lease.domain,
+            reason: lease.reason,
             commandSummary: lease.commandSummary,
             callerProcess: peer.processName,
             workingDirectory: lease.workingDirectory,
@@ -312,6 +315,8 @@ public final class DaemonService: @unchecked Sendable {
                 event: .pending,
                 requestID: approvalReq.id,
                 keys: lease.keys,
+                action: lease.action,
+                domain: lease.domain,
                 commandSummary: lease.commandSummary,
                 authLevel: requiredLevel
             )
@@ -567,7 +572,13 @@ public final class DaemonService: @unchecked Sendable {
         let expiresAt = entryReq.ttlSeconds.map { now().addingTimeInterval(TimeInterval($0)) }
         let policy = SecretPolicy(expiresAt: expiresAt, oneTime: entryReq.oneTime)
         do {
-            try store.set(name: entryReq.keyName, secret: secret, policy: policy)
+            try store.set(
+                name: entryReq.keyName,
+                secret: secret,
+                policy: policy,
+                domain: entryReq.domain,
+                username: entryReq.username
+            )
             auditLog.record(AuditEntry(
                 timestamp: now(),
                 action: "request_secret_entry",

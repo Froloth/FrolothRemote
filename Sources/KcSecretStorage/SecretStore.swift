@@ -27,6 +27,7 @@ public enum SecretStoreError: Error, Equatable, CustomStringConvertible {
 
 public protocol SecretStore {
     func set(name: String, secret: String, policy: SecretPolicy) throws
+    func set(name: String, secret: String, policy: SecretPolicy, domain: String?, username: String?) throws
     func get(name: String) throws -> String?
     func metadata(name: String) throws -> SecretMetadata?
     func list() throws -> [SecretMetadata]
@@ -37,6 +38,10 @@ public protocol SecretStore {
 public extension SecretStore {
     func set(name: String, secret: String) throws {
         try set(name: name, secret: secret, policy: .persistent)
+    }
+
+    func set(name: String, secret: String, policy: SecretPolicy, domain: String?, username: String?) throws {
+        try set(name: name, secret: secret, policy: policy)
     }
 }
 
