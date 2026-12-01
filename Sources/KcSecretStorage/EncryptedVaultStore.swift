@@ -30,7 +30,7 @@ struct EncryptedVaultDocument: Codable, Equatable, Sendable {
 
 /// Encrypted Vault backed by an atomic 0600 file + Keychain Master Key with per-item AES-256-GCM envelope encryption.
 /// Conforms to `SecretStore` for seamless CLI drop-in compatibility while supporting rich v2 metadata.
-public final class EncryptedVaultStore: SecretStore {
+public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
     public let vaultURL: URL
     public let masterKeyStore: any MasterKeyStore
     private let now: () -> Date

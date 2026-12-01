@@ -34,6 +34,7 @@ public final class AppRunner {
     private let localAuthenticator: any LocalAuthenticator
     private let remoteApprovalChannel: (any RemoteApprovalChannel)?
     private let remoteSettings: RemoteSecuritySettings
+    private let daemonClient: (any DaemonIPCClient)?
     private let approvalEventObserver: ((ApprovalEventPayload) -> Void)?
     private let now: () -> Date
 
@@ -53,6 +54,7 @@ public final class AppRunner {
         localAuthenticator: any LocalAuthenticator = SystemLocalAuthenticator(),
         remoteApprovalChannel: (any RemoteApprovalChannel)? = nil,
         remoteSettings: RemoteSecuritySettings = RemoteSecuritySettings(),
+        daemonClient: (any DaemonIPCClient)? = nil,
         approvalEventObserver: ((ApprovalEventPayload) -> Void)? = nil,
         now: @escaping () -> Date = { Date() }
     ) {
@@ -68,6 +70,7 @@ public final class AppRunner {
         self.localAuthenticator = localAuthenticator
         self.remoteApprovalChannel = remoteApprovalChannel
         self.remoteSettings = remoteSettings
+        self.daemonClient = daemonClient
         self.approvalEventObserver = approvalEventObserver
         self.now = now
     }
@@ -236,6 +239,28 @@ public final class AppRunner {
         ttlSeconds: Int?,
         oneTime: Bool
     ) throws -> Int32 {
+        if useGUI, let daemonClient, daemonClient.isDaemonReachable() {
+            let ipcReq = IPCRequestEnvelope(
+                method: .requestSecretEntry,
+                secretEntry: IPCSecretEntryRequest(
+                    keyName: keyName,
+                    reason: reason,
+                    ttlSeconds: ttlSeconds,
+                    oneTime: oneTime
+                )
+            )
+            let response = try daemonClient.send(ipcReq)
+            if response.ok, let result = response.entryResult {
+                let policySuffix = Self.formatPolicySuffix(result.policy)
+                output.writeStdout(
+                    "Saved \(result.keyName) to KCSecretMac Vault (\(result.maskedPreview), \(result.byteCount) bytes\(policySuffix))."
+                )
+                return 0
+            }
+            output.writeStderr("Error: \(response.error?.message ?? "Secret entry failed via KCSecretMac.")")
+            return response.exitCode.rawValue
+        }
+
         let secret: String
         if useGUI {
             secret = try securePrompt.promptSecret(keyName: keyName, reason: reason)
@@ -441,6 +466,44 @@ public final class AppRunner {
         for binding in fdBindings { registerKey(binding.keyName) }
         if let stdinKey { registerKey(stdinKey) }
 
+        if let daemonClient, daemonClient.isDaemonReachable() {
+            let ipcReq = IPCRequestEnvelope(
+                method: .leaseSecrets,
+                lease: IPCLeaseRequest(
+                    keys: uniqueKeys,
+                    commandSummary: command,
+                    workingDirectory: FileManager.default.currentDirectoryPath,
+                    allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock
+                )
+            )
+            let response = try daemonClient.send(ipcReq)
+            for event in response.events {
+                approvalEventObserver?(event)
+            }
+            guard response.ok, let leaseResult = response.leaseResult else {
+                output.writeStderr("Error: \(response.error?.message ?? "Daemon denied secret lease.")")
+                return response.exitCode.rawValue
+            }
+
+            var resolvedEnv: [String: String] = [:]
+            for binding in envBindings {
+                if let value = leaseResult.secrets[binding.keyName] {
+                    resolvedEnv[binding.envVar] = value
+                }
+            }
+            let resolvedFDs: [FileDescriptorSecret] = fdBindings.compactMap { binding in
+                guard let value = leaseResult.secrets[binding.keyName] else { return nil }
+                return FileDescriptorSecret(envVar: binding.envVar, secret: value)
+            }
+            let resolvedStdin = stdinKey.flatMap { leaseResult.secrets[$0] }
+            let delivery = SecretDelivery(
+                environment: resolvedEnv,
+                fileDescriptors: resolvedFDs,
+                stdinSecret: resolvedStdin
+            )
+            return try executor.execute(command: command, arguments: arguments, delivery: delivery)
+        }
+
         let currentTime = now()
         var metadataByKey: [String: SecretMetadata] = [:]
         var missingKeys: [String] = []
@@ -605,6 +668,33 @@ public final class AppRunner {
     }
 
     private func handleStatus(keyName: String, jsonOutput: Bool) throws -> Int32 {
+        if let daemonClient, daemonClient.isDaemonReachable() {
+            let response = try daemonClient.send(
+                IPCRequestEnvelope(method: .keyStatus, keyStatus: IPCKeyStatusRequest(keyName: keyName))
+            )
+            guard response.ok, let item = response.keyMetadata else {
+                if jsonOutput {
+                    output.writeStdout(Self.encodeJSONLine([
+                        "ok": false,
+                        "error": response.error?.error.rawValue ?? AgentErrorCode.missingSecret.rawValue,
+                        "key": keyName,
+                        "message": response.error?.message ?? "Key not found: \(keyName)",
+                        "next_action": response.error?.nextAction ?? "kc-secret request \(keyName) --gui",
+                    ]))
+                } else {
+                    output.writeStderr(response.error?.message ?? "Key not found: \(keyName)")
+                }
+                return response.exitCode.rawValue
+            }
+            let meta = item.toSecretMetadata()
+            return emitStatusOutput(
+                meta: meta,
+                masked: meta.maskedPreview ?? "***",
+                byteCount: meta.byteCount ?? 0,
+                jsonOutput: jsonOutput
+            )
+        }
+
         guard let meta = try store.metadata(name: keyName) else {
             if jsonOutput {
                 output.writeStdout(Self.encodeJSONLine([
@@ -659,6 +749,15 @@ public final class AppRunner {
             masked = maskSecret(secret)
             byteCount = meta.byteCount ?? secret.utf8.count
         }
+        return emitStatusOutput(meta: meta, masked: masked, byteCount: byteCount, jsonOutput: jsonOutput)
+    }
+
+    private func emitStatusOutput(
+        meta: SecretMetadata,
+        masked: String,
+        byteCount: Int,
+        jsonOutput: Bool
+    ) -> Int32 {
         let modified = Self.formatDate(meta.modifiedAt)
 
         if jsonOutput {
@@ -699,7 +798,14 @@ public final class AppRunner {
     }
 
     private func handleList(jsonOutput: Bool) throws -> Int32 {
-        let items = try store.list()
+        let items: [SecretMetadata]
+        if let daemonClient, daemonClient.isDaemonReachable(),
+           let response = try? daemonClient.send(IPCRequestEnvelope(method: .listKeys)),
+           response.ok, let daemonKeys = response.keys {
+            items = daemonKeys.map { $0.toSecretMetadata() }
+        } else {
+            items = try store.list()
+        }
         let currentTime = now()
 
         if jsonOutput {
@@ -787,8 +893,19 @@ public final class AppRunner {
             legacyPendingCount = 0
         }
 
-        let remoteChannelReady = remoteApprovalChannel?.isAvailable ?? false
-        let remoteChannelName = remoteApprovalChannel?.channelName ?? "not_paired"
+        let daemonStatus: IPCDaemonStatus?
+        if let daemonClient, daemonClient.isDaemonReachable(),
+           let resp = try? daemonClient.send(IPCRequestEnvelope(method: .status)),
+           resp.ok {
+            daemonStatus = resp.daemonStatus
+        } else {
+            daemonStatus = nil
+        }
+
+        let remoteChannelReady = daemonStatus?.remoteUnlockAvailable ?? (remoteApprovalChannel?.isAvailable ?? false)
+        let remoteChannelName = remoteApprovalChannel?.channelName ?? (remoteChannelReady ? "paired_remote" : "not_paired")
+        let swiftailState = daemonStatus?.swiftailState ?? SwiftailLifecycleState.stopped.rawValue
+        let swiftailFQDN = daemonStatus?.swiftailFQDN
 
         if jsonOutput {
             let nextAction: String
@@ -799,11 +916,12 @@ public final class AppRunner {
             } else {
                 nextAction = "ready"
             }
-            let payload: [String: Any] = [
+            var payload: [String: Any] = [
                 "ok": true,
                 "store_kind": storeKind,
                 "stored_keys": totalKeys,
                 "legacy_migration_pending": legacyPendingCount,
+                "daemon_running": daemonStatus != nil,
                 "local_auth_available": localAuth.canAuthenticate,
                 "local_biometry": localAuth.biometryKind,
                 "local_passcode_fallback": localAuth.passcodeFallbackAvailable,
@@ -811,17 +929,22 @@ public final class AppRunner {
                 "remote_unlock_channel_ready": remoteChannelReady,
                 "remote_unlock_channel": remoteChannelName,
                 "default_transport": TransportKind.swiftailInProcess.rawValue,
-                "remote_system_password_fallback": remoteSettings.allowRemoteSystemPasswordFallback,
+                "swiftail_state": swiftailState,
+                "remote_system_password_fallback": daemonStatus?.remoteSystemPasswordFallbackEnabled ?? remoteSettings.allowRemoteSystemPasswordFallback,
                 "standard_session_cache_seconds": Int(remoteSettings.standardSessionCacheTTL),
                 "legacy_totp_configured": hasLegacyTOTP,
                 "legacy_totp_deprecated": true,
                 "next_action": nextAction,
             ]
+            if let swiftailFQDN {
+                payload["swiftail_fqdn"] = swiftailFQDN
+            }
             output.writeStdout(Self.encodeJSONLine(payload))
             return 0
         }
 
         output.writeStdout("kc-secret v2 doctor")
+        output.writeStdout("  Daemon (KCSecretMac): \(daemonStatus != nil ? "running" : "not running (standalone fallback active)")")
         output.writeStdout("  Store: \(storeKind) (\(totalKeys) key(s))")
         if legacyPendingCount > 0 {
             output.writeStdout("  v0.1 Migration: \(legacyPendingCount) legacy Keychain key(s) pending (run 'kc-secret migrate')")
@@ -832,7 +955,7 @@ public final class AppRunner {
             "  Local Auth: \(localAuth.canAuthenticate ? "available" : "unavailable") (biometry: \(localAuth.biometryKind), passcode fallback: \(localAuth.passcodeFallbackAvailable ? "yes" : "no"))"
         )
         output.writeStdout(
-            "  Remote Transport: Swiftail in-process tailnet (default, macOS 15+ / iOS 18+; optional CloudKit E2EE sync)"
+            "  Remote Transport: Swiftail in-process tailnet (state: \(swiftailState)\(swiftailFQDN.map { ", fqdn: \($0)" } ?? ""))"
         )
         output.writeStdout(
             "  Remote iPhone Unlock: \(remoteChannelReady ? "ready (\(remoteChannelName))" : "not paired yet (Phase 2~4)") [policy: \(remoteSettings.allowRemoteIOSUnlock ? "allowed" : "disabled")]"

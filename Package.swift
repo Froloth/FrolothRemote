@@ -10,12 +10,16 @@ let package = Package(
     ],
     products: [
         .executable(name: "kc-secret", targets: ["kc-secret"]),
+        .executable(name: "KCSecretMac", targets: ["KCSecretMac"]),
         .library(name: "KcSecretDomain", targets: ["KcSecretDomain"]),
         .library(name: "KcSecretCrypto", targets: ["KcSecretCrypto"]),
         .library(name: "KcSecretStorage", targets: ["KcSecretStorage"]),
         .library(name: "KcSecretProtocol", targets: ["KcSecretProtocol"]),
         .library(name: "KcSecretMacRuntime", targets: ["KcSecretMacRuntime"]),
         .library(name: "KcSecretCore", targets: ["KcSecretCore"]),
+    ],
+    dependencies: [
+        .package(url: "https://github.com/oozoofrog/Swiftail.git", .upToNextMinor(from: "0.1.2")),
     ],
     targets: [
         .target(
@@ -35,7 +39,16 @@ let package = Package(
         ),
         .target(
             name: "KcSecretMacRuntime",
-            dependencies: ["KcSecretDomain", "KcSecretCrypto", "KcSecretStorage", "KcSecretProtocol"]
+            dependencies: [
+                "KcSecretDomain",
+                "KcSecretCrypto",
+                "KcSecretStorage",
+                "KcSecretProtocol",
+                .product(name: "Swiftail", package: "Swiftail"),
+                .product(name: "SwiftailPairing", package: "Swiftail"),
+                .product(name: "SwiftailCertificates", package: "Swiftail"),
+                .product(name: "SwiftailLoopback", package: "Swiftail"),
+            ]
         ),
         .target(
             name: "KcSecretCore",
@@ -51,6 +64,16 @@ let package = Package(
             name: "kc-secret",
             dependencies: ["KcSecretCore"]
         ),
+        .executableTarget(
+            name: "KCSecretMac",
+            dependencies: [
+                "KcSecretDomain",
+                "KcSecretCrypto",
+                "KcSecretStorage",
+                "KcSecretProtocol",
+                "KcSecretMacRuntime",
+            ]
+        ),
         .testTarget(
             name: "KcSecretCoreTests",
             dependencies: [
@@ -60,6 +83,7 @@ let package = Package(
                 "KcSecretStorage",
                 "KcSecretProtocol",
                 "KcSecretMacRuntime",
+                .product(name: "SwiftailPairing", package: "Swiftail"),
             ]
         ),
     ]

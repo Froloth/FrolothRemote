@@ -25,7 +25,7 @@ public protocol SecurePromptProvider {
 /// Native macOS secure input dialog using `NSAlert` + `NSSecureTextField`.
 /// Allows the human owner to type a secret without exposing it to stdin, stdout,
 /// shell history, or an agent context.
-public struct NativeSecurePromptProvider: SecurePromptProvider {
+public struct NativeSecurePromptProvider: SecurePromptProvider, Sendable {
     public init() {}
 
     public func promptSecret(keyName: String, reason: String?) throws -> String {
