@@ -1,0 +1,36 @@
+name: KCSecretIOS
+options:
+  bundleIdPrefix: io.kc-secret
+  deploymentTarget:
+    iOS: "18.0"
+  xcodeVersion: "16.0"
+packages:
+  kc-secret:
+    path: ../..
+targets:
+  KCSecretIOS:
+    type: application
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: Sources
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.kc-secret.ios
+        SWIFT_VERSION: "6.0"
+        GENERATE_INFOPLIST_FILE: YES
+        INFOPLIST_KEY_NSFaceIDUsageDescription: "Authenticate with Face ID to unlock your Vault and approve Mac secret requests."
+        INFOPLIST_KEY_UIApplicationSceneManifest_Generation: YES
+        INFOPLIST_KEY_UILaunchScreen_Generation: YES
+        INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone: "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight"
+        CODE_SIGN_STYLE: Automatic
+        DEVELOPMENT_TEAM: ""
+    dependencies:
+      - package: kc-secret
+        product: KcSecretDomain
+      - package: kc-secret
+        product: KcSecretCrypto
+      - package: kc-secret
+        product: KcSecretStorage
+      - package: kc-secret
+        product: KcSecretProtocol

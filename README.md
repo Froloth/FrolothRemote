@@ -1,113 +1,100 @@
 # kc-secret
 
-`kc-secret` is a macOS Keychain CLI for passing secrets to AI coding agents. It supports local entry through a TTY or native macOS dialog, remote entry through a one-time TOTP-verified web page, and real-time `[REDACTED]` output filtering.
+`kc-secret` v2 is an **Agent-First, Multi-Device Secret Vault & Secure Handoff Service** for macOS, iOS, and AI coding agents.
 
-`kc-secret` stores secrets in the macOS Keychain and injects them into child processes through environment variables, anonymous pipe file descriptors, or standard input. AI agents never read raw secret values from chat history, logs, temporary files, or process arguments.
+It combines:
+- **`kc-secret` CLI**: Injects secrets into child processes via env vars, anonymous pipe FDs, or stdin with real-time `[REDACTED]` output filtering and structured `--json` agent contracts.
+- **`KCSecretMac` (macOS Menu Bar App)**: Native SwiftUI `MenuBarExtra` vault manager, real-time Touch ID / Apple Watch / macOS system password approval cards, same-UID `0600` Unix Domain Socket IPC daemon, and in-process [`Swiftail`](https://github.com/oozoofrog/Swiftail) tailnet node.
+- **`KCSecretIOS` (iOS Native App)**: Native SwiftUI iPhone app (`Apps/KCSecretIOS`) with Face ID unlock, encrypted Vault, Secure Enclave P-256 device pairing (`SwiftailPairing` + 6-digit SAS), one-tap remote Mac approvals, and optional CloudKit Private DB E2EE sync.
 
-## Security model
+## Security Model & Invariants
 
-1. The CLI never accepts raw secrets as `argv` arguments, never writes them to disk or temporary files, and never prints them to standard output or standard error. Commands print only byte lengths and masked previews. Values up to 10 characters appear as `***`, and longer values appear as `<first4>...<last4>`.
-2. `kc-secret run` launches child processes with `posix_spawnp` and filters standard output and standard error through `StreamRedactor`. If a child process prints a secret across read buffer boundaries, `StreamRedactor` replaces it with `[REDACTED]` before the output reaches the caller.
-3. `set` and `request` reject piped non-TTY input and `--stdin` flags so agents cannot bypass owner entry. Local entry requires an interactive no-echo TTY using `readpassphrase` with `RPP_ECHO_OFF` and `memset_s` zeroization, or the native macOS dialog enabled by `--gui` using `NSAlert` and `NSSecureTextField`.
-4. Remote and mobile entry uses out-of-band TOTP verification.
-   - `kc-secret auth init` runs only in a TTY and stores a 160-bit RFC 6238 TOTP seed in a separate `<service>.auth` Keychain service. The seed works with Apple Passwords, 1Password, and standard authenticator apps.
-   - `kc-secret remote-request` binds to `127.0.0.1` instead of `0.0.0.0` and rejects external `http://` URLs. Each submission requires a 256-bit one-time URL token, a hidden CSRF token, and a 6-digit TOTP code with replay-step tracking and `Sec-Fetch-Site: cross-site` rejection. The server closes the session after 5 failed attempts or after one verified submission.
-   - The agent receives only `{ "event": "ready", "url": "...", "expires_at": "..." }` and `{ "event": "completed", "ok": true, "key": "...", "masked": "...", "verified_by": "totp" }`, never the secret value.
-5. `kc-secret` calls Apple's `Security` framework under the `io.kc-secret.cli` service, which `KC_SECRET_SERVICE` overrides, with `kSecAttrAccessibleWhenUnlockedThisDeviceOnly` to prevent iCloud sync. Pass `--ttl <SECONDS>` to expire and delete a secret after a timeout, or `--once` to delete it after a single read.
+1. **Zero Secret Exposure to Agents**: CLI never accepts raw secrets in `argv` or piped `--stdin`, never writes plaintext secrets to disk or temp files, and never prints secret values in stdout, stderr, `--json` output, or audit logs.
+2. **Real-Time `[REDACTED]` Stream Filtering**: `RedactingProcessExecutor` launches child processes via `posix_spawnp` (`POSIX_SPAWN_CLOEXEC_DEFAULT`), zeroizes injected environment buffers with `memset_s`, and streams stdout/stderr through `StreamRedactor` across arbitrary chunk boundaries.
+3. **Envelope-Encrypted Vault**: Each secret is encrypted with a per-item random 256-bit DEK (AES-256-GCM + AAD binding) wrapped by a Keychain-stored 256-bit Master Key. `list`, `status`, and `metadata()` never decrypt secret payloads.
+4. **Local + Remote Owner Approval**:
+   - **Local Mac**: `LocalAuthentication` (`LAPolicy.deviceOwnerAuthentication` — Touch ID / Apple Watch / macOS login password). Standard keys support a 5-minute session cache; `--once` and `.strict` keys always require fresh approval.
+   - **Remote iPhone / Browser**: In-process `Swiftail` (WireGuard + DERP + MagicDNS + `SwiftailCertificates` ACME `ts.net` HTTPS + `SwiftailLoopback`) with Secure Enclave P-256 device keys or WebAuthn FIDO2 Passkeys (ES256/CBOR/COSE) and URL `#pk=` fragment-pinned X25519 E2EE.
+   - **Optional Remote macOS System Password Fallback**: **OFF by default**. When opted-in via `KCSecretMac` Settings, enforces E2EE transport, OpenDirectory verification, `memset_s` zeroization, exponential backoff (2s → 5s → 15s → 30s), and a 15-minute global lockout after 5 consecutive failures (clearable early only via local Mac Touch ID).
+   - **Legacy TOTP (`kc-secret auth`)**: Deprecated in v2 in favor of Passkey, iPhone Device Key, and macOS system authentication.
 
 ## Requirements
 
-- macOS 14+
-- Swift 6.0+ toolchain
+- **macOS 15+** / **iOS 18+**
+- **Swift 6.0+** toolchain (Xcode 16+)
 
-## Build and install
+## Build & Test
 
 ```sh
+# Run full unit & integration test suite
 swift test
+
+# Build release binaries (kc-secret CLI + KCSecretMac menu bar app)
 swift build -c release
-mkdir -p ~/.local/bin
-ln -sf "$(pwd)/.build/release/kc-secret" ~/.local/bin/kc-secret
-kc-secret --help
+
+# Optional: build KCSecretIOS for iOS 18+ Simulator
+xcodebuild -project Apps/KCSecretIOS/KCSecretIOS.xcodeproj \
+  -scheme KCSecretIOS \
+  -destination 'generic/platform=iOS Simulator' \
+  CODE_SIGNING_ALLOWED=NO build
 ```
 
-Add `~/.local/bin` to your `PATH`.
+For signed iOS device builds, copy `Apps/KCSecretIOS/Config.xcconfig.example` to `Apps/KCSecretIOS/Config.xcconfig` and fill in your own Apple Developer Team ID.
 
-## Usage
+## Quick Start
 
-### 1. Local owner input
+### 1. Diagnostics & v0.1 Migration
 
 ```sh
-# Native macOS secure dialog (NSSecureTextField), usable even when triggered from an agent
+kc-secret doctor --json
+kc-secret migrate          # Migrate legacy v0.1 Keychain items into the v2 encrypted Vault
+```
+
+### 2. Local & Remote Secret Entry
+
+```sh
+# Native macOS secure prompt (or KCSecretMac menu bar app when running)
 kc-secret request OPENAI_API_KEY --gui --reason "Run local integration tests"
 
 # Ephemeral one-time secret with 5-minute TTL
 kc-secret request DEPLOY_TOKEN --gui --ttl 300 --once --reason "Single release upload"
 
-# Interactive no-echo terminal prompt
-kc-secret set GEMINI_API_KEY
+# Remote E2EE Passkey handoff over Swiftail
+kc-secret request DEPLOY_TOKEN --remote --json --reason "Approve remote deploy"
 
-# Import from macOS clipboard and immediately clear it
+# Interactive no-echo TTY prompt or clipboard import
+kc-secret set GEMINI_API_KEY
 kc-secret import-clipboard GEMINI_API_KEY --prefix AIza
 ```
 
-### 2. Remote and mobile owner verification
-
-Run the one-time setup in an interactive terminal on your Mac:
+### 3. Secret Delivery (`kc-secret run`)
 
 ```sh
-# Generates a 160-bit TOTP seed in isolated Keychain and prints the otpauth:// URI once
-kc-secret auth init --label "my-mac"
-kc-secret auth status
-```
-
-Add the printed `otpauth://` URI or Base32 key to Apple Passwords, 1Password, or your authenticator app on iPhone.
-
-Start a remote request from a mobile device or another machine:
-
-```sh
-# Option A: Via Cloudflare Quick Tunnel (temporary HTTPS tunnel, auto-terminated on completion)
-kc-secret remote-request API_TOKEN --tunnel cloudflared --once --ttl 600 --reason "Approve remote deploy" --json
-
-# Option B: Via Tailscale Serve / reverse proxy (HTTPS-only enforced for external hosts)
-# (On Mac: tailscale serve --https=443 http://127.0.0.1:8787)
-kc-secret remote-request API_TOKEN --port 8787 --public-url https://my-mac.example.ts.net --once --json
-
-# Option C: Loopback-only (for SSH port forwarding: ssh -L 8787:127.0.0.1:8787 host)
-kc-secret remote-request API_TOKEN --port 8787 --once --json
-```
-
-Open the one-time HTTPS link on your iPhone, enter your 6-digit TOTP code and the secret, and tap "Verify & Save to Mac Keychain". The server closes the link after saving.
-
-### 3. Secret delivery
-
-The `run` command filters child process standard output and standard error in real time and replaces secret values with `[REDACTED]`.
-
-```sh
-# Inject Keychain key under a different environment variable name
-kc-secret run --secret MY_API_KEY --env API_TOKEN -- your-cli --flag
+# Inject as environment variables
+kc-secret run -k OPENAI_API_KEY -- swift test
 kc-secret run --env API_TOKEN=MY_API_KEY -- your-cli --flag
 
-# Inject multiple keys directly as matching env vars
-kc-secret run -k OPENAI_API_KEY -- swift test
-kc-secret run --keys OPENAI_API_KEY,ANTHROPIC_API_KEY -- npm test
-
-# Inject via an anonymous read-only pipe FD (no temp files on disk)
+# Inject via anonymous read-only pipe FD (no temp files)
 kc-secret run --fd SECRET_FD=MY_TOKEN -- sh -c 'my-tool --token-file "/dev/fd/$SECRET_FD"'
 
-# Inject via child process stdin pipe
+# Inject via child stdin pipe
 kc-secret run --stdin-secret MY_TOKEN -- my-tool --token-stdin
+
+# Request remote iPhone Face ID / Passkey unlock
+kc-secret run --remote --json -k DEPLOY_TOKEN -- ./deploy.sh
 ```
 
-### 4. Inspect, list, and delete
+### 4. Agent-First Integration
 
+AI coding agents can self-discover the CLI contract via:
 ```sh
-kc-secret status MY_API_KEY
-kc-secret list
-kc-secret delete MY_API_KEY
+kc-secret agent-guide --json
 ```
+Or load the bundled agent skill at [skills/kc-secret/SKILL.md](skills/kc-secret/SKILL.md).
 
-- `list` omits `kSecReturnData`, so listing keys and policies such as `[once]` and `[expires=...]` never reads secret payloads.
-- Key and environment variable names must match `^[A-Za-z_][A-Za-z0-9_]*$`. Invalid names exit with status `2`.
+## Architecture
+
+See [docs/v2-architecture-design.md](docs/v2-architecture-design.md) for the full v2 architecture, SwiftPM module boundaries (`KcSecretDomain`, `KcSecretCrypto`, `KcSecretStorage`, `KcSecretProtocol`, `KcSecretMacRuntime`, `KcSecretCore`), and security model.
 
 ## License
 

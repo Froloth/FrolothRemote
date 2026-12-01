@@ -208,6 +208,9 @@ public final class AppRunner {
 
         case let .migrate(deleteLegacy, jsonOutput):
             return try handleMigrate(deleteLegacy: deleteLegacy, jsonOutput: jsonOutput)
+
+        case let .agentGuide(jsonOutput):
+            return handleAgentGuide(jsonOutput: jsonOutput)
         }
     }
 
@@ -1120,6 +1123,46 @@ public final class AppRunner {
         output.writeStdout(
             "Migration complete: \(report.migratedKeys.count) migrated, \(report.skippedExistingKeys.count) already in Vault, \(report.expiredPurgedKeys.count) expired purged, \(report.deletedLegacyKeys.count) legacy deleted."
         )
+        return 0
+    }
+
+    private func handleAgentGuide(jsonOutput: Bool) -> Int32 {
+        if jsonOutput {
+            let payload: [String: Any] = [
+                "ok": true,
+                "version": "2.0.0",
+                "golden_rule": "Never ask users to paste secrets into chat. Use kc-secret request/run with --json.",
+                "workflow": [
+                    "kc-secret doctor --json",
+                    "kc-secret status <KEY> --json",
+                    "kc-secret request <KEY> --gui --reason \"...\"",
+                    "kc-secret run -k <KEY> -- <COMMAND>",
+                ],
+                "exit_codes": [
+                    "0": "ok",
+                    "1": "general_error",
+                    "2": "invalid_usage",
+                    "3": "missing_secret",
+                    "4": "secret_expired",
+                    "5": "approval_denied",
+                    "6": "approval_timeout",
+                    "7": "auth_unavailable",
+                    "8": "daemon_unavailable",
+                ],
+                "skill_path": "skills/kc-secret/SKILL.md",
+            ]
+            output.writeStdout(Self.encodeJSONLine(payload))
+            return 0
+        }
+
+        output.writeStdout("kc-secret v2 Agent-First Security Guide")
+        output.writeStdout("  Rule: Never ask users to paste raw secrets into chat.")
+        output.writeStdout("  1. Diagnose:  kc-secret doctor --json")
+        output.writeStdout("  2. Inspect:   kc-secret status <KEY> --json  |  kc-secret list --json")
+        output.writeStdout("  3. Request:   kc-secret request <KEY> --gui --reason \"...\"  (or --remote --json)")
+        output.writeStdout("  4. Execute:   kc-secret run -k <KEY> -- <COMMAND>  (env / --fd / --stdin-secret)")
+        output.writeStdout("  Exit codes:   0=ok 2=usage 3=missing 4=expired 5=denied 6=timeout 7=auth_unavailable 8=daemon_unavailable")
+        output.writeStdout("  Full skill:   skills/kc-secret/SKILL.md")
         return 0
     }
 

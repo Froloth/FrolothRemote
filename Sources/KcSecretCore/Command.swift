@@ -65,6 +65,7 @@ public enum CLICommand: Equatable, Sendable {
     case delete(keyName: String)
     case doctor(jsonOutput: Bool)
     case migrate(deleteLegacy: Bool, jsonOutput: Bool)
+    case agentGuide(jsonOutput: Bool)
     case help
 }
 
@@ -150,6 +151,7 @@ public enum CLIParser {
       kc-secret delete <KEY_NAME>
       kc-secret doctor [--json]
       kc-secret migrate [--delete-legacy] [--json]
+      kc-secret agent-guide [--json]
       kc-secret --help | -h
 
     SUBCOMMANDS:
@@ -211,6 +213,8 @@ public enum CLIParser {
             return try parseDoctor(rest)
         case "migrate":
             return try parseMigrate(rest)
+        case "agent-guide":
+            return try parseAgentGuide(rest)
         default:
             throw CLIParseError.unknownSubcommand(subcommand)
         }
@@ -875,6 +879,24 @@ public enum CLIParser {
             }
         }
         return .migrate(deleteLegacy: deleteLegacy, jsonOutput: jsonOutput)
+    }
+
+    private static func parseAgentGuide(_ args: [String]) throws -> CLICommand {
+        var jsonOutput = false
+        for arg in args {
+            switch arg {
+            case "--help", "-h":
+                return .help
+            case "--json":
+                jsonOutput = true
+            default:
+                if arg.hasPrefix("-") {
+                    throw CLIParseError.unknownOption(arg)
+                }
+                throw CLIParseError.unexpectedArgument(arg)
+            }
+        }
+        return .agentGuide(jsonOutput: jsonOutput)
     }
 
     private static func parsePositiveInt(_ raw: String) throws -> Int {

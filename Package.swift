@@ -31,7 +31,7 @@ let package = Package(
         ),
         .target(
             name: "KcSecretStorage",
-            dependencies: ["KcSecretDomain", "KcSecretCrypto"]
+            dependencies: ["KcSecretDomain", "KcSecretCrypto", "KcSecretProtocol"]
         ),
         .target(
             name: "KcSecretProtocol",

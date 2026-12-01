@@ -1,0 +1,366 @@
+// !$*UTF8*$!
+{
+	archiveVersion = 1;
+	classes = {
+	};
+	objectVersion = 77;
+	objects = {
+
+/* Begin PBXBuildFile section */
+		0E5D46A5E4CF8A797E6B4141 /* KCSecretIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FC891B1060B44D6F632980D /* KCSecretIOSApp.swift */; };
+		59FB0AEC28AA5FCD64A310CE /* KcSecretStorage in Frameworks */ = {isa = PBXBuildFile; productRef = D57AF20B5A966D55F7D2EDF7 /* KcSecretStorage */; };
+		64C77EE6DD7DD409503DDEE2 /* KcSecretCrypto in Frameworks */ = {isa = PBXBuildFile; productRef = 7C3C9328D280C7244F051DB3 /* KcSecretCrypto */; };
+		75157593B16B72A887908465 /* KcSecretProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = A842EE86CDC541D5418B0E3D /* KcSecretProtocol */; };
+		75F6CDD62BC8AE1C400CF2DD /* KcSecretDomain in Frameworks */ = {isa = PBXBuildFile; productRef = 50CD0E0EF9003ABA50791C2C /* KcSecretDomain */; };
+		B5DE49AAB7306E7DC08764B3 /* KCSecretIOSViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87003B6CF4DB6A5F2A82A2FB /* KCSecretIOSViews.swift */; };
+/* End PBXBuildFile section */
+
+/* Begin PBXFileReference section */
+		1FC891B1060B44D6F632980D /* KCSecretIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KCSecretIOSApp.swift; sourceTree = "<group>"; };
+		87003B6CF4DB6A5F2A82A2FB /* KCSecretIOSViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KCSecretIOSViews.swift; sourceTree = "<group>"; };
+		EC7F32D9C48BC4FC0F107564 /* KCSecretIOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = KCSecretIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
+		EE97BC883AADA042591D01C1 /* pollock */ = {isa = PBXFileReference; lastKnownFileType = folder; name = pollock; path = ../..; sourceTree = SOURCE_ROOT; };
+/* End PBXFileReference section */
+
+/* Begin PBXFrameworksBuildPhase section */
+		0FD774B1ADC24B5BA769EBF2 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				75F6CDD62BC8AE1C400CF2DD /* KcSecretDomain in Frameworks */,
+				64C77EE6DD7DD409503DDEE2 /* KcSecretCrypto in Frameworks */,
+				59FB0AEC28AA5FCD64A310CE /* KcSecretStorage in Frameworks */,
+				75157593B16B72A887908465 /* KcSecretProtocol in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXFrameworksBuildPhase section */
+
+/* Begin PBXGroup section */
+		4C8F92A64FF7BD7B01919B6C = {
+			isa = PBXGroup;
+			children = (
+				8102876706A72ED9E193373B /* Packages */,
+				F44832C23CD2A0148A8FF4F2 /* Sources */,
+				9989E59502338B83468220BD /* Products */,
+			);
+			sourceTree = "<group>";
+		};
+		8102876706A72ED9E193373B /* Packages */ = {
+			isa = PBXGroup;
+			children = (
+				EE97BC883AADA042591D01C1 /* pollock */,
+			);
+			name = Packages;
+			sourceTree = "<group>";
+		};
+		9989E59502338B83468220BD /* Products */ = {
+			isa = PBXGroup;
+			children = (
+				EC7F32D9C48BC4FC0F107564 /* KCSecretIOS.app */,
+			);
+			name = Products;
+			sourceTree = "<group>";
+		};
+		F44832C23CD2A0148A8FF4F2 /* Sources */ = {
+			isa = PBXGroup;
+			children = (
+				1FC891B1060B44D6F632980D /* KCSecretIOSApp.swift */,
+				87003B6CF4DB6A5F2A82A2FB /* KCSecretIOSViews.swift */,
+			);
+			path = Sources;
+			sourceTree = "<group>";
+		};
+/* End PBXGroup section */
+
+/* Begin PBXNativeTarget section */
+		675F7A4D21C8247830351322 /* KCSecretIOS */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4D9AFC30FCFDC23540773DB0 /* Build configuration list for PBXNativeTarget "KCSecretIOS" */;
+			buildPhases = (
+				FB6A961E549F249B250FD6D1 /* Sources */,
+				0FD774B1ADC24B5BA769EBF2 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = KCSecretIOS;
+			packageProductDependencies = (
+				50CD0E0EF9003ABA50791C2C /* KcSecretDomain */,
+				7C3C9328D280C7244F051DB3 /* KcSecretCrypto */,
+				D57AF20B5A966D55F7D2EDF7 /* KcSecretStorage */,
+				A842EE86CDC541D5418B0E3D /* KcSecretProtocol */,
+			);
+			productName = KCSecretIOS;
+			productReference = EC7F32D9C48BC4FC0F107564 /* KCSecretIOS.app */;
+			productType = "com.apple.product-type.application";
+		};
+/* End PBXNativeTarget section */
+
+/* Begin PBXProject section */
+		194A7D5188EC4C7494152E39 /* Project object */ = {
+			isa = PBXProject;
+			attributes = {
+				BuildIndependentTargetsInParallel = YES;
+				LastUpgradeCheck = 1600;
+				TargetAttributes = {
+					675F7A4D21C8247830351322 = {
+						DevelopmentTeam = "";
+						ProvisioningStyle = Automatic;
+					};
+				};
+			};
+			buildConfigurationList = 33591BD5361C2E64B6329F61 /* Build configuration list for PBXProject "KCSecretIOS" */;
+			developmentRegion = en;
+			hasScannedForEncodings = 0;
+			knownRegions = (
+				Base,
+				en,
+			);
+			mainGroup = 4C8F92A64FF7BD7B01919B6C;
+			minimizedProjectReferenceProxies = 1;
+			packageReferences = (
+				73FF8F8D79E172C74880C578 /* XCLocalSwiftPackageReference "../.." */,
+			);
+			preferredProjectObjectVersion = 77;
+			productRefGroup = 9989E59502338B83468220BD /* Products */;
+			projectDirPath = "";
+			projectRoot = "";
+			targets = (
+				675F7A4D21C8247830351322 /* KCSecretIOS */,
+			);
+		};
+/* End PBXProject section */
+
+/* Begin PBXSourcesBuildPhase section */
+		FB6A961E549F249B250FD6D1 /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				0E5D46A5E4CF8A797E6B4141 /* KCSecretIOSApp.swift in Sources */,
+				B5DE49AAB7306E7DC08764B3 /* KCSecretIOSViews.swift in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXSourcesBuildPhase section */
+
+/* Begin XCBuildConfiguration section */
+		65D0AA54710D0F21FC991452 /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = dwarf;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				ENABLE_TESTABILITY = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_DYNAMIC_NO_PIC = NO;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_OPTIMIZATION_LEVEL = 0;
+				GCC_PREPROCESSOR_DEFINITIONS = (
+					"$(inherited)",
+					"DEBUG=1",
+				);
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MTL_ENABLE_DEBUG_INFO = INCLUDE_SOURCE;
+				MTL_FAST_MATH = YES;
+				ONLY_ACTIVE_ARCH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_ACTIVE_COMPILATION_CONDITIONS = DEBUG;
+				SWIFT_OPTIMIZATION_LEVEL = "-Onone";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Debug;
+		};
+		A5B8B4F0ED3132519DC9891D /* Debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authenticate with Face ID to unlock your Vault and approve Mac secret requests.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "io.kc-secret.ios";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Debug;
+		};
+		CFC679E346E3ECA4B184F535 /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
+				CODE_SIGN_IDENTITY = "iPhone Developer";
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = "";
+				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authenticate with Face ID to unlock your Vault and approve Mac secret requests.";
+				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
+				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
+				INFOPLIST_KEY_UISupportedInterfaceOrientations_iPhone = "UIInterfaceOrientationPortrait UIInterfaceOrientationLandscapeLeft UIInterfaceOrientationLandscapeRight";
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = "io.kc-secret.ios";
+				SDKROOT = iphoneos;
+				SWIFT_VERSION = 6.0;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = Release;
+		};
+		F82AF6E104679F61B3C433BC /* Release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ALWAYS_SEARCH_USER_PATHS = NO;
+				CLANG_ANALYZER_NONNULL = YES;
+				CLANG_ANALYZER_NUMBER_OBJECT_CONVERSION = YES_AGGRESSIVE;
+				CLANG_CXX_LANGUAGE_STANDARD = "gnu++14";
+				CLANG_CXX_LIBRARY = "libc++";
+				CLANG_ENABLE_MODULES = YES;
+				CLANG_ENABLE_OBJC_ARC = YES;
+				CLANG_ENABLE_OBJC_WEAK = YES;
+				CLANG_WARN_BLOCK_CAPTURE_AUTORELEASING = YES;
+				CLANG_WARN_BOOL_CONVERSION = YES;
+				CLANG_WARN_COMMA = YES;
+				CLANG_WARN_CONSTANT_CONVERSION = YES;
+				CLANG_WARN_DEPRECATED_OBJC_IMPLEMENTATIONS = YES;
+				CLANG_WARN_DIRECT_OBJC_ISA_USAGE = YES_ERROR;
+				CLANG_WARN_DOCUMENTATION_COMMENTS = YES;
+				CLANG_WARN_EMPTY_BODY = YES;
+				CLANG_WARN_ENUM_CONVERSION = YES;
+				CLANG_WARN_INFINITE_RECURSION = YES;
+				CLANG_WARN_INT_CONVERSION = YES;
+				CLANG_WARN_NON_LITERAL_NULL_CONVERSION = YES;
+				CLANG_WARN_OBJC_IMPLICIT_RETAIN_SELF = YES;
+				CLANG_WARN_OBJC_LITERAL_CONVERSION = YES;
+				CLANG_WARN_OBJC_ROOT_CLASS = YES_ERROR;
+				CLANG_WARN_QUOTED_INCLUDE_IN_FRAMEWORK_HEADER = YES;
+				CLANG_WARN_RANGE_LOOP_ANALYSIS = YES;
+				CLANG_WARN_STRICT_PROTOTYPES = YES;
+				CLANG_WARN_SUSPICIOUS_MOVE = YES;
+				CLANG_WARN_UNGUARDED_AVAILABILITY = YES_AGGRESSIVE;
+				CLANG_WARN_UNREACHABLE_CODE = YES;
+				CLANG_WARN__DUPLICATE_METHOD_MATCH = YES;
+				COPY_PHASE_STRIP = NO;
+				DEBUG_INFORMATION_FORMAT = "dwarf-with-dsym";
+				ENABLE_NS_ASSERTIONS = NO;
+				ENABLE_STRICT_OBJC_MSGSEND = YES;
+				GCC_C_LANGUAGE_STANDARD = gnu11;
+				GCC_NO_COMMON_BLOCKS = YES;
+				GCC_WARN_64_TO_32_BIT_CONVERSION = YES;
+				GCC_WARN_ABOUT_RETURN_TYPE = YES_ERROR;
+				GCC_WARN_UNDECLARED_SELECTOR = YES;
+				GCC_WARN_UNINITIALIZED_AUTOS = YES_AGGRESSIVE;
+				GCC_WARN_UNUSED_FUNCTION = YES;
+				GCC_WARN_UNUSED_VARIABLE = YES;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				MTL_ENABLE_DEBUG_INFO = NO;
+				MTL_FAST_MATH = YES;
+				PRODUCT_NAME = "$(TARGET_NAME)";
+				SDKROOT = iphoneos;
+				SWIFT_COMPILATION_MODE = wholemodule;
+				SWIFT_OPTIMIZATION_LEVEL = "-O";
+				SWIFT_VERSION = 5.0;
+			};
+			name = Release;
+		};
+/* End XCBuildConfiguration section */
+
+/* Begin XCConfigurationList section */
+		33591BD5361C2E64B6329F61 /* Build configuration list for PBXProject "KCSecretIOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				65D0AA54710D0F21FC991452 /* Debug */,
+				F82AF6E104679F61B3C433BC /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+		4D9AFC30FCFDC23540773DB0 /* Build configuration list for PBXNativeTarget "KCSecretIOS" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				A5B8B4F0ED3132519DC9891D /* Debug */,
+				CFC679E346E3ECA4B184F535 /* Release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = Debug;
+		};
+/* End XCConfigurationList section */
+
+/* Begin XCLocalSwiftPackageReference section */
+		73FF8F8D79E172C74880C578 /* XCLocalSwiftPackageReference "../.." */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = ../..;
+		};
+/* End XCLocalSwiftPackageReference section */
+
+/* Begin XCSwiftPackageProductDependency section */
+		50CD0E0EF9003ABA50791C2C /* KcSecretDomain */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KcSecretDomain;
+		};
+		7C3C9328D280C7244F051DB3 /* KcSecretCrypto */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KcSecretCrypto;
+		};
+		A842EE86CDC541D5418B0E3D /* KcSecretProtocol */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KcSecretProtocol;
+		};
+		D57AF20B5A966D55F7D2EDF7 /* KcSecretStorage */ = {
+			isa = XCSwiftPackageProductDependency;
+			productName = KcSecretStorage;
+		};
+/* End XCSwiftPackageProductDependency section */
+	};
+	rootObject = 194A7D5188EC4C7494152E39 /* Project object */;
+}
