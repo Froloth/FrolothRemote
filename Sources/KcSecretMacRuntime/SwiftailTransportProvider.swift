@@ -242,6 +242,14 @@ public final class SwiftailTransportProvider: TransportProvider, @unchecked Send
         return try CertificateManager(node: activeNode, configuration: certConfig)
     }
 
+    /// Creates a `SwiftailLoopback.LoopbackBridge` forwarding authenticated tailnet connections to a `127.0.0.1` listener.
+    public func makeLoopbackBridge() throws -> LoopbackBridge {
+        guard let activeNode = activeNode() else {
+            throw SwiftailTransportError.nodeNotRunning
+        }
+        return LoopbackBridge(node: activeNode)
+    }
+
     /// Generates a QR code `CGImage` for a `SwiftailPairing.PairingOffer` using a custom app base URL.
     public static func renderPairingQRCode(
         offer: PairingOffer,

@@ -303,6 +303,7 @@ public final class DaemonService: @unchecked Sendable {
             workingDirectory: lease.workingDirectory,
             requiredAuthLevel: requiredLevel,
             allowRemoteUnlock: lease.allowRemoteUnlock && currentSettings.allowRemoteIOSUnlock,
+            preferRemoteUnlock: lease.preferRemoteUnlock,
             createdAt: currentTime
         )
 
@@ -479,6 +480,17 @@ public final class DaemonService: @unchecked Sendable {
            request.requiredAuthLevel == .standard,
            cache.isAllApproved(keys: request.keys, asOf: currentTime) {
             return .approved(method: .cachedSession, cacheEligible: true, grantedAt: currentTime, deviceName: nil)
+        }
+
+        // 1b. If remote unlock is explicitly requested (`--remote`), route directly to remote channel.
+        if request.preferRemoteUnlock {
+            if request.allowRemoteUnlock, let remote = remoteChannel, remote.isAvailable {
+                if let decision = try? remote.requestApproval(request) {
+                    recordCacheIfEligible(decision: decision, request: request)
+                    return decision
+                }
+            }
+            return .unavailable("Remote unlock was requested (--remote), but no remote approval channel is available.")
         }
 
         // 2. If Mac screen is locked, route to remote iPhone unlock channel if available.

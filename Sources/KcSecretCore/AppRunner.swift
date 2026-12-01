@@ -131,6 +131,15 @@ public final class AppRunner {
                 oneTime: oneTime
             )
 
+        case let .requestRemote(keyName, reason, ttlSeconds, oneTime, jsonOutput):
+            return try handleRequestRemoteV2(
+                keyName: keyName,
+                reason: reason,
+                ttlSeconds: ttlSeconds,
+                oneTime: oneTime,
+                jsonOutput: jsonOutput
+            )
+
         case let .remoteRequest(
             keyName,
             reason,
@@ -163,7 +172,20 @@ public final class AppRunner {
                 fdBindings: fdBindings,
                 stdinKey: stdinKey,
                 command: executable,
-                arguments: arguments
+                arguments: arguments,
+                preferRemote: false,
+                jsonOutput: false
+            )
+
+        case let .runRemote(envBindings, fdBindings, stdinKey, executable, arguments, jsonOutput):
+            return try handleRun(
+                envBindings: envBindings,
+                fdBindings: fdBindings,
+                stdinKey: stdinKey,
+                command: executable,
+                arguments: arguments,
+                preferRemote: true,
+                jsonOutput: jsonOutput
             )
 
         case let .status(keyName):
@@ -448,12 +470,83 @@ public final class AppRunner {
         return string
     }
 
+    private func handleRequestRemoteV2(
+        keyName: String,
+        reason: String?,
+        ttlSeconds: Int?,
+        oneTime: Bool,
+        jsonOutput: Bool
+    ) throws -> Int32 {
+        // Check daemon Swiftail endpoint or remote approval channel readiness (zero secret data).
+        let daemonRunning = daemonClient?.isDaemonReachable() ?? false
+        var swiftailFQDN: String?
+        if daemonRunning,
+           let resp = try? daemonClient?.send(IPCRequestEnvelope(method: .status)),
+           resp.ok {
+            swiftailFQDN = resp.daemonStatus?.swiftailFQDN
+        }
+
+        guard let fqdn = swiftailFQDN, !fqdn.isEmpty else {
+            let nextAction = daemonRunning
+                ? "Start the Swiftail node in KCSecretMac Settings (or use 'kc-secret request \(keyName) --gui' locally)."
+                : "Launch KCSecretMac and start Swiftail, or run 'kc-secret request \(keyName) --gui'."
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": false,
+                    "event": ApprovalEventKind.unavailable.rawValue,
+                    "error": AgentErrorCode.authUnavailable.rawValue,
+                    "key": keyName,
+                    "message": "Remote Swiftail HTTPS endpoint is not ready yet.",
+                    "next_action": nextAction,
+                ]))
+            } else {
+                output.writeStderr("Error: Remote Swiftail HTTPS endpoint is not ready. \(nextAction)")
+            }
+            return AgentExitCode.authUnavailable.rawValue
+        }
+
+        let policy = makePolicy(ttlSeconds: ttlSeconds, oneTime: oneTime)
+        let session = try RemoteWebSessionV2(
+            keyName: keyName,
+            reason: reason,
+            secretPolicy: policy,
+            rpID: fqdn,
+            expectedOrigin: "https://\(fqdn)",
+            passkeyStore: PasskeyCredentialStore(),
+            passwordGuard: RemotePasswordFallbackGuard(isEnabled: { [remoteSettings] in
+                remoteSettings.allowRemoteSystemPasswordFallback
+            }),
+            now: now()
+        )
+        let url = session.sessionURL(baseURL: "https://\(fqdn)")
+
+        if jsonOutput {
+            output.writeStdout(Self.encodeJSONLine([
+                "ok": true,
+                "event": ApprovalEventKind.pending.rawValue,
+                "key": keyName,
+                "url": url,
+                "channel": TransportKind.swiftailInProcess.rawValue,
+                "rp_id": fqdn,
+                "expires_at": Self.formatDate(session.expiresAt),
+                "password_fallback_enabled": remoteSettings.allowRemoteSystemPasswordFallback,
+                "next_action": "Open the E2EE Passkey URL on your iPhone/browser to submit the secret.",
+            ]))
+        } else {
+            output.writeStdout("Remote E2EE Passkey handoff ready for \(keyName):")
+            output.writeStdout("  URL: \(url)")
+        }
+        return 0
+    }
+
     private func handleRun(
         envBindings: [EnvSecretBinding],
         fdBindings: [FDSecretBinding],
         stdinKey: String?,
         command: String,
-        arguments: [String]
+        arguments: [String],
+        preferRemote: Bool = false,
+        jsonOutput: Bool = false
     ) throws -> Int32 {
         var uniqueKeys: [String] = []
         var seen = Set<String>()
@@ -467,13 +560,22 @@ public final class AppRunner {
         if let stdinKey { registerKey(stdinKey) }
 
         if let daemonClient, daemonClient.isDaemonReachable() {
+            if preferRemote && jsonOutput {
+                output.writeStderr(Self.encodeJSONLine([
+                    "event": ApprovalEventKind.pending.rawValue,
+                    "keys": uniqueKeys,
+                    "command_summary": command,
+                    "channel": TransportKind.swiftailInProcess.rawValue,
+                ]))
+            }
             let ipcReq = IPCRequestEnvelope(
                 method: .leaseSecrets,
                 lease: IPCLeaseRequest(
                     keys: uniqueKeys,
                     commandSummary: command,
                     workingDirectory: FileManager.default.currentDirectoryPath,
-                    allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock
+                    allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
+                    preferRemoteUnlock: preferRemote
                 )
             )
             let response = try daemonClient.send(ipcReq)
@@ -481,7 +583,17 @@ public final class AppRunner {
                 approvalEventObserver?(event)
             }
             guard response.ok, let leaseResult = response.leaseResult else {
-                output.writeStderr("Error: \(response.error?.message ?? "Daemon denied secret lease.")")
+                if jsonOutput {
+                    output.writeStdout(Self.encodeJSONLine([
+                        "ok": false,
+                        "error": response.error?.error.rawValue ?? AgentErrorCode.approvalDenied.rawValue,
+                        "keys": uniqueKeys,
+                        "message": response.error?.message ?? "Daemon denied secret lease.",
+                        "next_action": response.error?.nextAction ?? "Run 'kc-secret doctor --json'.",
+                    ]))
+                } else {
+                    output.writeStderr("Error: \(response.error?.message ?? "Daemon denied secret lease.")")
+                }
                 return response.exitCode.rawValue
             }
 
@@ -553,6 +665,7 @@ public final class AppRunner {
                 workingDirectory: FileManager.default.currentDirectoryPath,
                 requiredAuthLevel: requiredLevel,
                 allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
+                preferRemoteUnlock: preferRemote,
                 createdAt: currentTime
             )
             approvalEventObserver?(

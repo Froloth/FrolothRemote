@@ -15,6 +15,7 @@ final class KCSecretMacAppModel: ObservableObject {
     @Published var records: [SecretRecordMetadata] = []
     @Published var pendingApprovals: [PendingApprovalItem] = []
     @Published var auditEntries: [AuditEntry] = []
+    @Published var passkeys: [PasskeyCredentialDescriptor] = []
     @Published var settings: RemoteSecuritySettings = RemoteSecuritySettings()
     @Published var swiftailSnapshot: SwiftailNodeSnapshot = SwiftailNodeSnapshot()
     @Published var statusBanner: String?
@@ -23,6 +24,7 @@ final class KCSecretMacAppModel: ObservableObject {
 
     let vault: EncryptedVaultStore
     let migratingStore: MigratingSecretStore
+    let passkeyStore: PasskeyCredentialStore
     let auditLog: AuditLogStore
     let localAuthenticator: SystemLocalAuthenticator
     let swiftailProvider: SwiftailTransportProvider
@@ -55,6 +57,7 @@ final class KCSecretMacAppModel: ObservableObject {
 
         self.vault = vault
         self.migratingStore = migratingStore
+        self.passkeyStore = PasskeyCredentialStore()
         self.auditLog = auditLog
         self.localAuthenticator = localAuth
         self.swiftailProvider = swiftail
@@ -116,9 +119,15 @@ final class KCSecretMacAppModel: ObservableObject {
 
     func refresh() {
         records = (try? vault.listRecords()) ?? []
+        passkeys = passkeyStore.list()
         auditEntries = auditLog.recentEntries(limit: 100)
         pendingApprovals = approvalQueue.pendingItems()
         swiftailSnapshot = swiftailProvider.currentSnapshot()
+    }
+
+    func deletePasskey(_ descriptor: PasskeyCredentialDescriptor) {
+        _ = passkeyStore.delete(credentialID: descriptor.credentialID)
+        refresh()
     }
 
     func unlock() {

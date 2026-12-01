@@ -30,6 +30,7 @@ public enum CLICommand: Equatable, Sendable {
     case importClipboard(keyName: String, prefix: String?, keepClipboard: Bool, ttlSeconds: Int?, oneTime: Bool)
     case set(keyName: String, useGUI: Bool, ttlSeconds: Int?, oneTime: Bool)
     case request(keyName: String, reason: String?, useGUI: Bool, ttlSeconds: Int?, oneTime: Bool)
+    case requestRemote(keyName: String, reason: String?, ttlSeconds: Int?, oneTime: Bool, jsonOutput: Bool)
     case remoteRequest(
         keyName: String,
         reason: String?,
@@ -48,6 +49,14 @@ public enum CLICommand: Equatable, Sendable {
         stdinKey: String?,
         command: String,
         arguments: [String]
+    )
+    case runRemote(
+        envBindings: [EnvSecretBinding],
+        fdBindings: [FDSecretBinding],
+        stdinKey: String?,
+        command: String,
+        arguments: [String],
+        jsonOutput: Bool
     )
     case status(keyName: String)
     case statusJSON(keyName: String)
@@ -472,6 +481,8 @@ public enum CLIParser {
         var keyName: String?
         var reason: String?
         var useGUI = false
+        var useRemote = false
+        var jsonOutput = false
         var ttlSeconds: Int?
         var oneTime = false
 
@@ -485,6 +496,12 @@ public enum CLIParser {
                 throw CLIParseError.stdinInputBlocked
             case "--gui":
                 useGUI = true
+                index += 1
+            case "--remote":
+                useRemote = true
+                index += 1
+            case "--json":
+                jsonOutput = true
                 index += 1
             case "--once":
                 oneTime = true
@@ -523,6 +540,15 @@ public enum CLIParser {
             throw CLIParseError.missingKeyName(subcommand: "request")
         }
         try validateKey(resolvedKey)
+        if useRemote {
+            return .requestRemote(
+                keyName: resolvedKey,
+                reason: reason,
+                ttlSeconds: ttlSeconds,
+                oneTime: oneTime,
+                jsonOutput: jsonOutput
+            )
+        }
         return .request(
             keyName: resolvedKey,
             reason: reason,
@@ -549,6 +575,8 @@ public enum CLIParser {
         var seenFDEnvVars = Set<String>()
         var stdinKey: String?
         var pendingSecretKey: String?
+        var useRemote = false
+        var jsonOutput = false
 
         func appendEnvBinding(envVar: String, keyName: String) throws {
             try validateKey(envVar)
@@ -615,6 +643,12 @@ public enum CLIParser {
             switch arg {
             case "--help", "-h":
                 return .help
+            case "--remote":
+                useRemote = true
+                index += 1
+            case "--json":
+                jsonOutput = true
+                index += 1
             case "-k", "--key":
                 try flushPendingSecret()
                 guard index + 1 < optionArgs.count else {
@@ -717,6 +751,16 @@ public enum CLIParser {
             throw CLIParseError.missingCommandAfterSeparator
         }
         let forwardedArgs = Array(commandArgs.dropFirst())
+        if useRemote {
+            return .runRemote(
+                envBindings: envBindings,
+                fdBindings: fdBindings,
+                stdinKey: stdinKey,
+                command: command,
+                arguments: forwardedArgs,
+                jsonOutput: jsonOutput
+            )
+        }
         return .run(
             envBindings: envBindings,
             fdBindings: fdBindings,

@@ -167,6 +167,32 @@ private struct SettingsTab: View {
                 }
             }
 
+            Section("Registered Passkeys (WebAuthn ES256)") {
+                if model.passkeys.isEmpty {
+                    Text("No Passkeys registered yet.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                } else {
+                    ForEach(model.passkeys, id: \.credentialID) { pk in
+                        HStack {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(pk.label).font(.callout.weight(.medium))
+                                Text("RP: \(pk.rpID) · signCount: \(pk.signCount)")
+                                    .font(.caption2.monospaced())
+                                    .foregroundStyle(.secondary)
+                            }
+                            Spacer()
+                            Button(role: .destructive) {
+                                model.deletePasskey(pk)
+                            } label: {
+                                Image(systemName: "trash")
+                            }
+                            .buttonStyle(.borderless)
+                        }
+                    }
+                }
+            }
+
             Section("iPhone Pairing (Phase 4)") {
                 if let qr = model.pairingQRImage {
                     Image(decorative: qr, scale: 1.0)

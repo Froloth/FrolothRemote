@@ -16,17 +16,20 @@ public struct IPCLeaseRequest: Codable, Equatable, Sendable {
     public let commandSummary: String
     public let workingDirectory: String?
     public let allowRemoteUnlock: Bool
+    public let preferRemoteUnlock: Bool
 
     public init(
         keys: [String],
         commandSummary: String,
         workingDirectory: String? = nil,
-        allowRemoteUnlock: Bool = true
+        allowRemoteUnlock: Bool = true,
+        preferRemoteUnlock: Bool = false
     ) {
         self.keys = keys
         self.commandSummary = commandSummary
         self.workingDirectory = workingDirectory
         self.allowRemoteUnlock = allowRemoteUnlock
+        self.preferRemoteUnlock = preferRemoteUnlock
     }
 }
 
