@@ -50,10 +50,12 @@ public enum CLICommand: Equatable, Sendable {
         arguments: [String]
     )
     case status(keyName: String)
+    case statusJSON(keyName: String)
     case list
+    case listJSON
     case delete(keyName: String)
     case doctor(jsonOutput: Bool)
-    case migrate(deleteLegacy: Bool)
+    case migrate(deleteLegacy: Bool, jsonOutput: Bool)
     case help
 }
 
@@ -134,11 +136,11 @@ public enum CLIParser {
       kc-secret set <KEY_NAME> [--gui] [--ttl <SEC>] [--once]
       kc-secret import-clipboard <KEY_NAME> [--prefix <PREFIX>] [--keep-clipboard] [--ttl <SEC>] [--once]
       kc-secret run [DELIVERY OPTIONS]... -- <COMMAND> [ARGS...]
-      kc-secret status <KEY_NAME>
-      kc-secret list
+      kc-secret status <KEY_NAME> [--json]
+      kc-secret list [--json]
       kc-secret delete <KEY_NAME>
       kc-secret doctor [--json]
-      kc-secret migrate [--delete-legacy]
+      kc-secret migrate [--delete-legacy] [--json]
       kc-secret --help | -h
 
     SUBCOMMANDS:
@@ -191,7 +193,7 @@ public enum CLIParser {
         case "run":
             return try parseRun(rest)
         case "status":
-            return try parseSingleKeyCommand(rest, subcommand: "status").map { .status(keyName: $0) } ?? .help
+            return try parseStatus(rest)
         case "list":
             return try parseList(rest)
         case "delete":
@@ -748,17 +750,48 @@ public enum CLIParser {
         return resolvedKey
     }
 
-    private static func parseList(_ args: [String]) throws -> CLICommand {
+    private static func parseStatus(_ args: [String]) throws -> CLICommand {
+        var keyName: String?
+        var jsonOutput = false
         for arg in args {
-            if arg == "--help" || arg == "-h" {
+            switch arg {
+            case "--help", "-h":
                 return .help
+            case "--json":
+                jsonOutput = true
+            default:
+                if arg.hasPrefix("-") {
+                    throw CLIParseError.unknownOption(arg)
+                } else if keyName == nil {
+                    keyName = arg
+                } else {
+                    throw CLIParseError.unexpectedArgument(arg)
+                }
             }
-            if arg.hasPrefix("-") {
-                throw CLIParseError.unknownOption(arg)
-            }
-            throw CLIParseError.unexpectedArgument(arg)
         }
-        return .list
+        guard let resolvedKey = keyName else {
+            throw CLIParseError.missingKeyName(subcommand: "status")
+        }
+        try validateKey(resolvedKey)
+        return jsonOutput ? .statusJSON(keyName: resolvedKey) : .status(keyName: resolvedKey)
+    }
+
+    private static func parseList(_ args: [String]) throws -> CLICommand {
+        var jsonOutput = false
+        for arg in args {
+            switch arg {
+            case "--help", "-h":
+                return .help
+            case "--json":
+                jsonOutput = true
+            default:
+                if arg.hasPrefix("-") {
+                    throw CLIParseError.unknownOption(arg)
+                }
+                throw CLIParseError.unexpectedArgument(arg)
+            }
+        }
+        return jsonOutput ? .listJSON : .list
     }
 
     private static func parseDoctor(_ args: [String]) throws -> CLICommand {
@@ -781,12 +814,15 @@ public enum CLIParser {
 
     private static func parseMigrate(_ args: [String]) throws -> CLICommand {
         var deleteLegacy = false
+        var jsonOutput = false
         for arg in args {
             switch arg {
             case "--help", "-h":
                 return .help
             case "--delete-legacy":
                 deleteLegacy = true
+            case "--json":
+                jsonOutput = true
             default:
                 if arg.hasPrefix("-") {
                     throw CLIParseError.unknownOption(arg)
@@ -794,7 +830,7 @@ public enum CLIParser {
                 throw CLIParseError.unexpectedArgument(arg)
             }
         }
-        return .migrate(deleteLegacy: deleteLegacy)
+        return .migrate(deleteLegacy: deleteLegacy, jsonOutput: jsonOutput)
     }
 
     private static func parsePositiveInt(_ raw: String) throws -> Int {

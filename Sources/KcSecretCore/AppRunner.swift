@@ -34,6 +34,7 @@ public final class AppRunner {
     private let localAuthenticator: any LocalAuthenticator
     private let remoteApprovalChannel: (any RemoteApprovalChannel)?
     private let remoteSettings: RemoteSecuritySettings
+    private let approvalEventObserver: ((ApprovalEventPayload) -> Void)?
     private let now: () -> Date
 
     public init(
@@ -52,6 +53,7 @@ public final class AppRunner {
         localAuthenticator: any LocalAuthenticator = SystemLocalAuthenticator(),
         remoteApprovalChannel: (any RemoteApprovalChannel)? = nil,
         remoteSettings: RemoteSecuritySettings = RemoteSecuritySettings(),
+        approvalEventObserver: ((ApprovalEventPayload) -> Void)? = nil,
         now: @escaping () -> Date = { Date() }
     ) {
         self.store = store
@@ -66,6 +68,7 @@ public final class AppRunner {
         self.localAuthenticator = localAuthenticator
         self.remoteApprovalChannel = remoteApprovalChannel
         self.remoteSettings = remoteSettings
+        self.approvalEventObserver = approvalEventObserver
         self.now = now
     }
 
@@ -161,10 +164,16 @@ public final class AppRunner {
             )
 
         case let .status(keyName):
-            return try handleStatus(keyName: keyName)
+            return try handleStatus(keyName: keyName, jsonOutput: false)
+
+        case let .statusJSON(keyName):
+            return try handleStatus(keyName: keyName, jsonOutput: true)
 
         case .list:
-            return try handleList()
+            return try handleList(jsonOutput: false)
+
+        case .listJSON:
+            return try handleList(jsonOutput: true)
 
         case let .delete(keyName):
             return try handleDelete(keyName: keyName)
@@ -172,8 +181,8 @@ public final class AppRunner {
         case let .doctor(jsonOutput):
             return try handleDoctor(jsonOutput: jsonOutput)
 
-        case let .migrate(deleteLegacy):
-            return try handleMigrate(deleteLegacy: deleteLegacy)
+        case let .migrate(deleteLegacy, jsonOutput):
+            return try handleMigrate(deleteLegacy: deleteLegacy, jsonOutput: jsonOutput)
         }
     }
 
@@ -473,27 +482,77 @@ public final class AppRunner {
 
         // Phase 2: Single batched local/remote owner approval before decrypting or consuming one-time keys.
         if let authorizer {
+            let requiredLevel: SecretAuthLevel = requiresStrictAuth ? .strict : .standard
             let approvalRequest = ApprovalRequest(
                 keys: uniqueKeys,
                 commandSummary: command,
+                callerProcess: ProcessInfo.processInfo.processName,
                 workingDirectory: FileManager.default.currentDirectoryPath,
-                requiredAuthLevel: requiresStrictAuth ? .strict : .standard,
+                requiredAuthLevel: requiredLevel,
                 allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
                 createdAt: currentTime
             )
+            approvalEventObserver?(
+                ApprovalEventPayload(
+                    event: .pending,
+                    requestID: approvalRequest.id,
+                    keys: uniqueKeys,
+                    commandSummary: command,
+                    authLevel: requiredLevel
+                )
+            )
             let decision = try authorizer.authorize(approvalRequest)
             switch decision {
-            case .approved:
-                break
+            case let .approved(method, _, _, deviceName):
+                approvalEventObserver?(
+                    ApprovalEventPayload(
+                        event: .granted,
+                        requestID: approvalRequest.id,
+                        keys: uniqueKeys,
+                        commandSummary: command,
+                        authLevel: requiredLevel,
+                        method: method,
+                        deviceName: deviceName
+                    )
+                )
             case let .denied(reason):
+                approvalEventObserver?(
+                    ApprovalEventPayload(
+                        event: .denied,
+                        requestID: approvalRequest.id,
+                        keys: uniqueKeys,
+                        commandSummary: command,
+                        authLevel: requiredLevel,
+                        reason: reason
+                    )
+                )
                 output.writeStderr("Error: Secret access denied (\(reason ?? "rejected by owner")).")
-                return 1
+                return AgentExitCode.approvalDenied.rawValue
             case .timedOut:
+                approvalEventObserver?(
+                    ApprovalEventPayload(
+                        event: .timedOut,
+                        requestID: approvalRequest.id,
+                        keys: uniqueKeys,
+                        commandSummary: command,
+                        authLevel: requiredLevel
+                    )
+                )
                 output.writeStderr("Error: Secret access approval timed out.")
-                return 1
+                return AgentExitCode.approvalTimeout.rawValue
             case let .unavailable(reason):
+                approvalEventObserver?(
+                    ApprovalEventPayload(
+                        event: .unavailable,
+                        requestID: approvalRequest.id,
+                        keys: uniqueKeys,
+                        commandSummary: command,
+                        authLevel: requiredLevel,
+                        reason: reason
+                    )
+                )
                 output.writeStderr("Error: Secret access authorization unavailable: \(reason)")
-                return 1
+                return AgentExitCode.authUnavailable.rawValue
             }
         }
 
@@ -545,13 +604,33 @@ public final class AppRunner {
         )
     }
 
-    private func handleStatus(keyName: String) throws -> Int32 {
+    private func handleStatus(keyName: String, jsonOutput: Bool) throws -> Int32 {
         guard let meta = try store.metadata(name: keyName) else {
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": false,
+                    "error": AgentErrorCode.missingSecret.rawValue,
+                    "key": keyName,
+                    "message": "Key not found: \(keyName)",
+                    "next_action": "kc-secret request \(keyName) --gui",
+                ]))
+                return AgentExitCode.missingSecret.rawValue
+            }
             output.writeStderr("Key not found in macOS Keychain: \(keyName)")
             return 1
         }
         if meta.policy.isExpired(asOf: now()) {
             _ = try store.delete(name: keyName)
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": false,
+                    "error": AgentErrorCode.secretExpired.rawValue,
+                    "key": keyName,
+                    "message": "Key expired and purged: \(keyName)",
+                    "next_action": "kc-secret request \(keyName) --gui",
+                ]))
+                return AgentExitCode.secretExpired.rawValue
+            }
             output.writeStderr("Key expired and purged from macOS Keychain: \(keyName)")
             return 1
         }
@@ -564,6 +643,16 @@ public final class AppRunner {
             byteCount = precomputedBytes
         } else {
             guard let secret = try store.get(name: keyName) else {
+                if jsonOutput {
+                    output.writeStdout(Self.encodeJSONLine([
+                        "ok": false,
+                        "error": AgentErrorCode.missingSecret.rawValue,
+                        "key": keyName,
+                        "message": "Key not found: \(keyName)",
+                        "next_action": "kc-secret request \(keyName) --gui",
+                    ]))
+                    return AgentExitCode.missingSecret.rawValue
+                }
                 output.writeStderr("Key not found in macOS Keychain: \(keyName)")
                 return 1
             }
@@ -571,6 +660,24 @@ public final class AppRunner {
             byteCount = meta.byteCount ?? secret.utf8.count
         }
         let modified = Self.formatDate(meta.modifiedAt)
+
+        if jsonOutput {
+            var payload: [String: Any] = [
+                "ok": true,
+                "key": meta.name,
+                "masked": masked,
+                "bytes": byteCount,
+                "modified_at": modified,
+                "one_time": meta.policy.oneTime,
+                "auth_level": meta.policy.effectiveAuthLevel.rawValue,
+                "tags": meta.tags,
+            ]
+            if let expiresAt = meta.policy.expiresAt {
+                payload["expires_at"] = Self.formatDate(expiresAt)
+            }
+            output.writeStdout(Self.encodeJSONLine(payload))
+            return 0
+        }
 
         output.writeStdout("Key: \(meta.name)")
         output.writeStdout("Value: \(masked)")
@@ -591,14 +698,41 @@ public final class AppRunner {
         return 0
     }
 
-    private func handleList() throws -> Int32 {
+    private func handleList(jsonOutput: Bool) throws -> Int32 {
         let items = try store.list()
+        let currentTime = now()
+
+        if jsonOutput {
+            let serializedItems: [[String: Any]] = items.map { item in
+                var entry: [String: Any] = [
+                    "key": item.name,
+                    "modified_at": Self.formatDate(item.modifiedAt),
+                    "one_time": item.policy.oneTime,
+                    "auth_level": item.policy.effectiveAuthLevel.rawValue,
+                    "expired": item.policy.isExpired(asOf: currentTime),
+                    "tags": item.tags,
+                ]
+                if let expiresAt = item.policy.expiresAt {
+                    entry["expires_at"] = Self.formatDate(expiresAt)
+                }
+                if let maskedPreview = item.maskedPreview {
+                    entry["masked"] = maskedPreview
+                }
+                return entry
+            }
+            output.writeStdout(Self.encodeJSONLine([
+                "ok": true,
+                "count": serializedItems.count,
+                "keys": serializedItems,
+            ]))
+            return 0
+        }
+
         if items.isEmpty {
             output.writeStdout("No keys stored in macOS Keychain.")
             return 0
         }
 
-        let currentTime = now()
         for item in items {
             let modified = Self.formatDate(item.modifiedAt)
             var tags: [String] = []
@@ -657,7 +791,16 @@ public final class AppRunner {
         let remoteChannelName = remoteApprovalChannel?.channelName ?? "not_paired"
 
         if jsonOutput {
+            let nextAction: String
+            if legacyPendingCount > 0 {
+                nextAction = "kc-secret migrate"
+            } else if !localAuth.canAuthenticate && !remoteChannelReady {
+                nextAction = "Configure Touch ID/system passcode or pair an iPhone for remote unlock"
+            } else {
+                nextAction = "ready"
+            }
             let payload: [String: Any] = [
+                "ok": true,
                 "store_kind": storeKind,
                 "stored_keys": totalKeys,
                 "legacy_migration_pending": legacyPendingCount,
@@ -672,6 +815,7 @@ public final class AppRunner {
                 "standard_session_cache_seconds": Int(remoteSettings.standardSessionCacheTTL),
                 "legacy_totp_configured": hasLegacyTOTP,
                 "legacy_totp_deprecated": true,
+                "next_action": nextAction,
             ]
             output.writeStdout(Self.encodeJSONLine(payload))
             return 0
@@ -709,12 +853,34 @@ public final class AppRunner {
         return 0
     }
 
-    private func handleMigrate(deleteLegacy: Bool) throws -> Int32 {
+    private func handleMigrate(deleteLegacy: Bool, jsonOutput: Bool) throws -> Int32 {
         guard let migrating = store as? MigratingSecretStore else {
-            output.writeStdout("Active store is not a migrating v2 Vault; no legacy migration needed.")
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "migrated": 0,
+                    "skipped": 0,
+                    "expired_purged": 0,
+                    "legacy_deleted": 0,
+                    "note": "Active store is not a migrating v2 Vault.",
+                ]))
+            } else {
+                output.writeStdout("Active store is not a migrating v2 Vault; no legacy migration needed.")
+            }
             return 0
         }
         let report = try migrating.migrateFromLegacy(deleteLegacy: deleteLegacy)
+        if jsonOutput {
+            output.writeStdout(Self.encodeJSONLine([
+                "ok": true,
+                "migrated": report.migratedKeys.count,
+                "migrated_keys": report.migratedKeys,
+                "skipped": report.skippedExistingKeys.count,
+                "expired_purged": report.expiredPurgedKeys.count,
+                "legacy_deleted": report.deletedLegacyKeys.count,
+            ]))
+            return 0
+        }
         output.writeStdout(
             "Migration complete: \(report.migratedKeys.count) migrated, \(report.skippedExistingKeys.count) already in Vault, \(report.expiredPurgedKeys.count) expired purged, \(report.deletedLegacyKeys.count) legacy deleted."
         )

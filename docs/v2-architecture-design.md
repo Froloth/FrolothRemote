@@ -121,7 +121,42 @@ flowchart TB
 
 ---
 
-## 5. 단계별 구현 로드맵 (Phase 1 ~ Phase 4)
+## 5. 에이전트 친화적 보안 계약 (Agent-First Security Contract)
+
+`kc-secret` v2는 **"처음부터 에이전트 친화적이면서 보안을 동시 보장"**하는 것을 1급 설계 축으로 삼습니다. AI 코딩 에이전트가 사람용 텍스트를 정규식으로 파싱하거나 사용자에게 채팅창 비밀 붙여넣기를 요구하지 않고도, 안전하고 결정적으로 상호작용할 수 있도록 아래 계약을 정의합니다.
+
+### 5.1 구조화 JSON 출력 (`--json`) 및 `next_action` 힌트
+- 모든 조회·진단·마이그레이션·원격 명령(`list --json`, `status <KEY> --json`, `doctor --json`, `migrate --json`, `remote-request --json`)은 일관된 JSON 스키마를 반환합니다.
+- 실패 시 반드시 `ok: false`, 기계 판독 가능한 `error` 코드, 그리고 에이전트가 즉시 실행하거나 사용자에게 안내할 수 있는 `next_action` 힌트를 포함합니다.
+  ```json
+  {"error":"missing_secret","key":"OPENAI_API_KEY","message":"Key not found","next_action":"kc-secret request OPENAI_API_KEY --gui","ok":false}
+  ```
+- **불변식**: 어떤 JSON 응답·오류·진단·승인 이벤트에도 비밀 원문은 **단 1바이트도 포함되지 않습니다**(키 이름, 마스킹 프리뷰, 바이트 길이, 정책, 인증 수단 메타데이터만 허용).
+
+### 5.2 결정적 종료 코드 (Deterministic Exit Codes)
+
+| Exit Code | 심볼 (`AgentExitCode`) | 의미 | 에이전트 권장 다음 행동 (`next_action`) |
+|---:|---|---|---|
+| `0` | `ok` | 정상 완료 | 결과 소비 |
+| `1` | `generalError` | 일반/하위 호환 오류 | 에러 메시지 확인 |
+| `2` | `invalidUsage` | 잘못된 인자/키 이름/`argv` 비밀 차단 | CLI 사용법 교정 |
+| `3` | `missingSecret` | 요청한 키가 없음 (`--json` 모드) | `kc-secret request <KEY> --gui` 또는 원격 요청 |
+| `4` | `secretExpired` | 키가 TTL 만료로 자동 삭제됨 (`--json` 모드) | 새 비밀 재요청 |
+| `5` | `approvalDenied` | 오너가 Touch ID/iPhone 승인을 거절함 | 작업 중단 및 오너에게 보고 |
+| `6` | `approvalTimeout` | 승인 대기 시간 초과 | 재시도 여부 확인 |
+| `7` | `authUnavailable` | 로컬/원격 승인 채널 미구성 또는 Vault 잠금 | `kc-secret doctor --json`으로 상태 진단 |
+| `8` | `daemonUnavailable` | (Phase 2+) Mac 메뉴바 IPC 데몬 미실행 | 메뉴바 앱 실행 또는 standalone 폴백 |
+
+### 5.3 비차단·투명한 승인 흐름 (Agent ↔ Mac / iPhone)
+- `run` / `request` 승인 대기 시 구조화된 메타데이터 이벤트(`approval_pending` → `approval_granted` / `approval_denied` / `approval_timeout`)를 발행합니다(비밀 원문 0바이트).
+- Mac 메뉴바 팝오버 및 iPhone 승인 카드에는 **호출자 컨텍스트(에이전트/프로세스명, 실행 명령, 작업 경로, 요청 키, `strict`/`once` 정책)**를 명시하여 오너가 안심하고 원탭 승인할 수 있게 합니다.
+
+### 5.4 에이전트 자동 발견 및 온보딩
+- 저장소에 번들 `SKILL.md`(에이전트용 `kc-secret` 사용 가이드: 채팅창 비밀 입력 금지, `doctor --json` → `status --json` → `request --gui` / `run` 표준 흐름)를 제공하고, Phase 2+에서 선택적 MCP 서버 래퍼(메타데이터 조회·승인 요청만 노출, 비밀 원문 반환 API 원천 배제)로 확장할 수 있는 구조를 유지합니다.
+
+---
+
+## 6. 단계별 구현 로드맵 (Phase 1 ~ Phase 4)
 
 - **Phase 1 (현재 구현)**: 멀티플랫폼 SwiftPM 코어 분리(`macOS 15+ / iOS 18+`, Swiftail 호환 `TransportProvider` 추상화) + 암호화 Vault(Envelope AES-256-GCM) 및 v0.1 마이그레이션 + `LocalAuthentication` & 원격 iPhone 해제 확장 가능 `UnlockCoordinator` + `kc-secret doctor` / `kc-secret migrate` + TOTP deprecation 안내.
 - **Phase 2**: `KCSecretMac` SwiftUI 메뉴바 앱 + Unix Domain Socket IPC 브리지 + Data Protection Keychain 단일 소유 + `Swiftail` 인프로세스 노드 기본 통합 + 에이전트 요청 실시간 Touch ID 원탭 승인 UX.

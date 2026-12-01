@@ -160,22 +160,26 @@ struct ApprovalCoordinatorTests {
         try store.set(name: "KEY_B", secret: "secret-b-67890")
         try store.set(name: "ONCE_KEY", secret: "one-time-secret-999", policy: SecretPolicy(oneTime: true))
 
-        // 1. Batch approval succeeds with 1 prompt for 2 keys
+        // 1. Batch approval succeeds with 1 prompt for 2 keys and emits zero-secret lifecycle events
         let localOK = MockLocalAuthenticator()
         let executor = MockProcessExecutor()
         let output = CapturedOutput()
+        var events: [ApprovalEventPayload] = []
         let runner = AppRunner(
             store: store,
             executor: executor,
             output: output,
-            authorizer: UnlockCoordinator(localAuthenticator: localOK)
+            authorizer: UnlockCoordinator(localAuthenticator: localOK),
+            approvalEventObserver: { events.append($0) }
         )
 
         #expect(runner.run(arguments: ["run", "--keys", "KEY_A,KEY_B", "--", "true"]) == 0)
         #expect(localOK.callCount == 1)
         #expect(executor.invocations.count == 1)
+        #expect(events.map(\.event) == [.pending, .granted])
+        #expect(events[1].method == .localBiometrics)
 
-        // 2. Denial must NOT decrypt or consume --once key
+        // 2. Denial returns deterministic AgentExitCode.approvalDenied (5) and must NOT decrypt or consume --once key
         let localDenied = MockLocalAuthenticator(errorToThrow: LocalAuthError.cancelled)
         let deniedOut = CapturedOutput()
         let deniedExec = MockProcessExecutor()
@@ -186,11 +190,35 @@ struct ApprovalCoordinatorTests {
             authorizer: UnlockCoordinator(localAuthenticator: localDenied)
         )
         let getBefore = store.getCallCount
-        #expect(deniedRunner.run(arguments: ["run", "-k", "ONCE_KEY", "--", "true"]) == 1)
+        #expect(deniedRunner.run(arguments: ["run", "-k", "ONCE_KEY", "--", "true"]) == AgentExitCode.approvalDenied.rawValue)
         #expect(deniedExec.invocations.isEmpty)
         #expect(store.getCallCount == getBefore)
         #expect(store.entries["ONCE_KEY"] != nil)
         #expect(deniedOut.stderr.contains("Secret access denied"))
+
+        // 3. Remote timeout returns deterministic AgentExitCode.approvalTimeout (6)
+        let lockedMac = MockLocalAuthenticator(available: false)
+        let timedOutRemote = MockRemoteApprovalChannel(isAvailable: true, decisionToReturn: .timedOut)
+        let timeoutRunner = AppRunner(
+            store: store,
+            executor: MockProcessExecutor(),
+            output: CapturedOutput(),
+            authorizer: UnlockCoordinator(localAuthenticator: lockedMac, remoteChannel: timedOutRemote)
+        )
+        #expect(timeoutRunner.run(arguments: ["run", "-k", "KEY_A", "--", "true"]) == AgentExitCode.approvalTimeout.rawValue)
+
+        // 4. Structured --json for list and status with deterministic exit codes + next_action
+        let listOut = CapturedOutput()
+        let listRunner = AppRunner(store: store, output: listOut)
+        #expect(listRunner.run(arguments: ["list", "--json"]) == 0)
+        #expect(listOut.stdout.contains("\"count\":3"))
+        #expect(!listOut.stdout.contains("secret-a-12345"))
+
+        let missingOut = CapturedOutput()
+        let missingRunner = AppRunner(store: store, output: missingOut)
+        #expect(missingRunner.run(arguments: ["status", "NO_SUCH_KEY", "--json"]) == AgentExitCode.missingSecret.rawValue)
+        #expect(missingOut.stdout.contains("\"error\":\"missing_secret\""))
+        #expect(missingOut.stdout.contains("\"next_action\":\"kc-secret request NO_SUCH_KEY --gui\""))
     }
 
     @Test("doctor reports health, finalized defaults, and TOTP deprecation in text and JSON")
