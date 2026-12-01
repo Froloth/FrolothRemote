@@ -1,5 +1,6 @@
 import CryptoKit
 import Foundation
+import KcSecretDomain
 import Security
 
 public enum TOTPAuthError: Error, Equatable, CustomStringConvertible {
@@ -212,7 +213,9 @@ public enum TOTPAuth {
     }
 }
 
-/// Isolated storage for the owner's remote TOTP verification seed.
+/// Isolated storage for the owner's legacy remote TOTP verification seed.
+/// Deprecated in kc-secret v2 (scheduled for removal in favor of Passkey,
+/// iPhone Device Key, and macOS system authentication).
 /// Stored under a separate Keychain service (`<service>.auth`) so normal secret
 /// listing and `run` injection can never read or expose the TOTP seed.
 public protocol OwnerAuthStore {
@@ -230,7 +233,7 @@ public final class KeychainOwnerAuthStore: OwnerAuthStore {
     public let account: String
 
     public init(
-        service: String = "\(KeychainSecretStore.resolvedDefaultService()).auth",
+        service: String = "\(KcSecretServiceDefaults.resolvedService()).auth",
         account: String = KeychainOwnerAuthStore.defaultAccount
     ) {
         self.service = service

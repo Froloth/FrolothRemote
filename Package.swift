@@ -6,14 +6,46 @@ let package = Package(
     name: "kc-secret",
     platforms: [
         .macOS(.v14),
+        .iOS(.v17),
     ],
     products: [
         .executable(name: "kc-secret", targets: ["kc-secret"]),
+        .library(name: "KcSecretDomain", targets: ["KcSecretDomain"]),
+        .library(name: "KcSecretCrypto", targets: ["KcSecretCrypto"]),
+        .library(name: "KcSecretStorage", targets: ["KcSecretStorage"]),
+        .library(name: "KcSecretProtocol", targets: ["KcSecretProtocol"]),
+        .library(name: "KcSecretMacRuntime", targets: ["KcSecretMacRuntime"]),
         .library(name: "KcSecretCore", targets: ["KcSecretCore"]),
     ],
     targets: [
         .target(
-            name: "KcSecretCore"
+            name: "KcSecretDomain"
+        ),
+        .target(
+            name: "KcSecretCrypto",
+            dependencies: ["KcSecretDomain"]
+        ),
+        .target(
+            name: "KcSecretStorage",
+            dependencies: ["KcSecretDomain", "KcSecretCrypto"]
+        ),
+        .target(
+            name: "KcSecretProtocol",
+            dependencies: ["KcSecretDomain", "KcSecretCrypto"]
+        ),
+        .target(
+            name: "KcSecretMacRuntime",
+            dependencies: ["KcSecretDomain", "KcSecretCrypto", "KcSecretStorage", "KcSecretProtocol"]
+        ),
+        .target(
+            name: "KcSecretCore",
+            dependencies: [
+                "KcSecretDomain",
+                "KcSecretCrypto",
+                "KcSecretStorage",
+                "KcSecretProtocol",
+                "KcSecretMacRuntime",
+            ]
         ),
         .executableTarget(
             name: "kc-secret",
@@ -21,7 +53,14 @@ let package = Package(
         ),
         .testTarget(
             name: "KcSecretCoreTests",
-            dependencies: ["KcSecretCore"]
+            dependencies: [
+                "KcSecretCore",
+                "KcSecretDomain",
+                "KcSecretCrypto",
+                "KcSecretStorage",
+                "KcSecretProtocol",
+                "KcSecretMacRuntime",
+            ]
         ),
     ]
 )

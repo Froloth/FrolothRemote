@@ -52,6 +52,8 @@ public enum CLICommand: Equatable, Sendable {
     case status(keyName: String)
     case list
     case delete(keyName: String)
+    case doctor(jsonOutput: Bool)
+    case migrate(deleteLegacy: Bool)
     case help
 }
 
@@ -135,18 +137,22 @@ public enum CLIParser {
       kc-secret status <KEY_NAME>
       kc-secret list
       kc-secret delete <KEY_NAME>
+      kc-secret doctor [--json]
+      kc-secret migrate [--delete-legacy]
       kc-secret --help | -h
 
     SUBCOMMANDS:
-      auth              Configure or inspect owner TOTP verification for remote handoffs (TTY-only init).
+      auth              [Deprecated in v2] Configure or inspect legacy TOTP verification (TTY-only init).
       request           Prompt the human owner locally (interactive no-echo TTY or --gui native dialog).
-      remote-request    Start a loopback one-time TOTP-verified web handoff for remote/mobile browsers.
+      remote-request    Start a loopback one-time verified web handoff for remote/mobile browsers.
       set               Store a secret from interactive no-echo TTY or --gui native dialog (non-TTY piped stdin is blocked).
-      import-clipboard  Read secret from macOS clipboard, store in Keychain, and clear clipboard.
-      run               Inject Keychain secrets via env/FD/stdin into a child process with real-time [REDACTED] output filtering.
+      import-clipboard  Read secret from macOS clipboard, store in Keychain/Vault, and clear clipboard.
+      run               Inject secrets via env/FD/stdin into a child process with real-time [REDACTED] output filtering.
       status            Show masked preview, byte length, policy, and modification timestamp for a key.
       list              List stored key names and metadata (never reads secret data).
-      delete            Delete a stored key from macOS Keychain.
+      delete            Delete a stored key.
+      doctor            Check Vault/Keychain health, Touch ID/system auth, v0.1 migration status, and remote unlock readiness.
+      migrate           Migrate v0.1 legacy Keychain items into the v2 encrypted Vault.
 
     RUN DELIVERY OPTIONS:
       -k, --key <KEY>              Inject Keychain <KEY> as env var <KEY>.
@@ -190,6 +196,10 @@ public enum CLIParser {
             return try parseList(rest)
         case "delete":
             return try parseSingleKeyCommand(rest, subcommand: "delete").map { .delete(keyName: $0) } ?? .help
+        case "doctor":
+            return try parseDoctor(rest)
+        case "migrate":
+            return try parseMigrate(rest)
         default:
             throw CLIParseError.unknownSubcommand(subcommand)
         }
@@ -749,6 +759,42 @@ public enum CLIParser {
             throw CLIParseError.unexpectedArgument(arg)
         }
         return .list
+    }
+
+    private static func parseDoctor(_ args: [String]) throws -> CLICommand {
+        var jsonOutput = false
+        for arg in args {
+            switch arg {
+            case "--help", "-h":
+                return .help
+            case "--json":
+                jsonOutput = true
+            default:
+                if arg.hasPrefix("-") {
+                    throw CLIParseError.unknownOption(arg)
+                }
+                throw CLIParseError.unexpectedArgument(arg)
+            }
+        }
+        return .doctor(jsonOutput: jsonOutput)
+    }
+
+    private static func parseMigrate(_ args: [String]) throws -> CLICommand {
+        var deleteLegacy = false
+        for arg in args {
+            switch arg {
+            case "--help", "-h":
+                return .help
+            case "--delete-legacy":
+                deleteLegacy = true
+            default:
+                if arg.hasPrefix("-") {
+                    throw CLIParseError.unknownOption(arg)
+                }
+                throw CLIParseError.unexpectedArgument(arg)
+            }
+        }
+        return .migrate(deleteLegacy: deleteLegacy)
     }
 
     private static func parsePositiveInt(_ raw: String) throws -> Int {

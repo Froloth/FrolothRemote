@@ -30,10 +30,17 @@ public final class AppRunner {
     private let remoteHandoff: any RemoteHandoffRunner
     private let executor: any ProcessExecutor
     private let output: any CLIOutput
+    private let authorizer: (any ApprovalAuthorizer)?
+    private let localAuthenticator: any LocalAuthenticator
+    private let remoteApprovalChannel: (any RemoteApprovalChannel)?
+    private let remoteSettings: RemoteSecuritySettings
     private let now: () -> Date
 
     public init(
-        store: any SecretStore = KeychainSecretStore(),
+        store: any SecretStore = MigratingSecretStore(
+            primary: EncryptedVaultStore(),
+            legacy: KeychainSecretStore()
+        ),
         authStore: any OwnerAuthStore = KeychainOwnerAuthStore(),
         clipboard: any ClipboardProvider = PasteboardClipboard(),
         input: any SecretInputProvider = StandardSecretInputProvider(),
@@ -41,6 +48,10 @@ public final class AppRunner {
         remoteHandoff: any RemoteHandoffRunner = LoopbackRemoteHandoffRunner(),
         executor: any ProcessExecutor = RedactingProcessExecutor(),
         output: any CLIOutput = StandardCLIOutput(),
+        authorizer: (any ApprovalAuthorizer)? = nil,
+        localAuthenticator: any LocalAuthenticator = SystemLocalAuthenticator(),
+        remoteApprovalChannel: (any RemoteApprovalChannel)? = nil,
+        remoteSettings: RemoteSecuritySettings = RemoteSecuritySettings(),
         now: @escaping () -> Date = { Date() }
     ) {
         self.store = store
@@ -51,6 +62,10 @@ public final class AppRunner {
         self.remoteHandoff = remoteHandoff
         self.executor = executor
         self.output = output
+        self.authorizer = authorizer
+        self.localAuthenticator = localAuthenticator
+        self.remoteApprovalChannel = remoteApprovalChannel
+        self.remoteSettings = remoteSettings
         self.now = now
     }
 
@@ -153,6 +168,12 @@ public final class AppRunner {
 
         case let .delete(keyName):
             return try handleDelete(keyName: keyName)
+
+        case let .doctor(jsonOutput):
+            return try handleDoctor(jsonOutput: jsonOutput)
+
+        case let .migrate(deleteLegacy):
+            return try handleMigrate(deleteLegacy: deleteLegacy)
         }
     }
 
@@ -238,6 +259,9 @@ public final class AppRunner {
     }
 
     private func handleAuth(_ action: AuthAction) throws -> Int32 {
+        output.writeStderr(
+            "Warning: TOTP authentication ('kc-secret auth') is deprecated in v2 and will be removed in a future release in favor of Passkey, iPhone Device Key, and macOS system authentication."
+        )
         switch action {
         case let .initTOTP(label, force):
             guard input.isStdinTTY else {
@@ -409,11 +433,13 @@ public final class AppRunner {
         if let stdinKey { registerKey(stdinKey) }
 
         let currentTime = now()
-        var resolvedValues: [String: String] = [:]
+        var metadataByKey: [String: SecretMetadata] = [:]
         var missingKeys: [String] = []
         var expiredKeys: [String] = []
         var oneTimeKeys: [String] = []
+        var requiresStrictAuth = false
 
+        // Phase 1: Inspect metadata and enforce expiry BEFORE requesting approval or decrypting payloads.
         for key in uniqueKeys {
             guard let meta = try store.metadata(name: key) else {
                 missingKeys.append(key)
@@ -424,13 +450,12 @@ public final class AppRunner {
                 expiredKeys.append(key)
                 continue
             }
-            guard let value = try store.get(name: key) else {
-                missingKeys.append(key)
-                continue
-            }
-            resolvedValues[key] = value
+            metadataByKey[key] = meta
             if meta.policy.oneTime {
                 oneTimeKeys.append(key)
+            }
+            if meta.policy.effectiveAuthLevel == .strict {
+                requiresStrictAuth = true
             }
         }
 
@@ -438,6 +463,48 @@ public final class AppRunner {
             let joined = expiredKeys.joined(separator: ", ")
             output.writeStderr("Error: Expired key(s) purged from macOS Keychain: \(joined)")
             return 1
+        }
+
+        if !missingKeys.isEmpty {
+            let joined = missingKeys.joined(separator: ", ")
+            output.writeStderr("Error: Missing key(s) in macOS Keychain: \(joined)")
+            return 1
+        }
+
+        // Phase 2: Single batched local/remote owner approval before decrypting or consuming one-time keys.
+        if let authorizer {
+            let approvalRequest = ApprovalRequest(
+                keys: uniqueKeys,
+                commandSummary: command,
+                workingDirectory: FileManager.default.currentDirectoryPath,
+                requiredAuthLevel: requiresStrictAuth ? .strict : .standard,
+                allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
+                createdAt: currentTime
+            )
+            let decision = try authorizer.authorize(approvalRequest)
+            switch decision {
+            case .approved:
+                break
+            case let .denied(reason):
+                output.writeStderr("Error: Secret access denied (\(reason ?? "rejected by owner")).")
+                return 1
+            case .timedOut:
+                output.writeStderr("Error: Secret access approval timed out.")
+                return 1
+            case let .unavailable(reason):
+                output.writeStderr("Error: Secret access authorization unavailable: \(reason)")
+                return 1
+            }
+        }
+
+        // Phase 3: Decrypt/fetch secrets only after metadata checks and approval succeed.
+        var resolvedValues: [String: String] = [:]
+        for key in uniqueKeys {
+            guard let value = try store.get(name: key) else {
+                missingKeys.append(key)
+                continue
+            }
+            resolvedValues[key] = value
         }
 
         if !missingKeys.isEmpty {
@@ -488,19 +555,33 @@ public final class AppRunner {
             output.writeStderr("Key expired and purged from macOS Keychain: \(keyName)")
             return 1
         }
-        guard let secret = try store.get(name: keyName) else {
-            output.writeStderr("Key not found in macOS Keychain: \(keyName)")
-            return 1
-        }
 
-        let masked = maskSecret(secret)
-        let byteCount = meta.byteCount ?? secret.utf8.count
+        let masked: String
+        let byteCount: Int
+        if let precomputedMask = meta.maskedPreview, let precomputedBytes = meta.byteCount {
+            // Encrypted Vault metadata includes masked preview and byte count, so status never decrypts payloads.
+            masked = precomputedMask
+            byteCount = precomputedBytes
+        } else {
+            guard let secret = try store.get(name: keyName) else {
+                output.writeStderr("Key not found in macOS Keychain: \(keyName)")
+                return 1
+            }
+            masked = maskSecret(secret)
+            byteCount = meta.byteCount ?? secret.utf8.count
+        }
         let modified = Self.formatDate(meta.modifiedAt)
 
         output.writeStdout("Key: \(meta.name)")
         output.writeStdout("Value: \(masked)")
         output.writeStdout("Length: \(byteCount) bytes")
         output.writeStdout("Modified: \(modified)")
+        if meta.policy.authLevel == .strict {
+            output.writeStdout("Auth: strict")
+        }
+        if !meta.tags.isEmpty {
+            output.writeStdout("Tags: \(meta.tags.joined(separator: ", "))")
+        }
         if meta.policy.oneTime {
             output.writeStdout("One-Time: yes")
         }
@@ -549,6 +630,91 @@ public final class AppRunner {
             output.writeStderr("Key not found in macOS Keychain: \(keyName)")
             return 1
         }
+    }
+
+    private func handleDoctor(jsonOutput: Bool) throws -> Int32 {
+        let localAuth = localAuthenticator.availability()
+        let totalKeys = try store.list().count
+        let hasLegacyTOTP = try authStore.hasTOTPSeed()
+
+        let storeKind: String
+        let legacyPendingCount: Int
+        if let migrating = store as? MigratingSecretStore {
+            storeKind = "encrypted_vault_with_legacy_fallback"
+            legacyPendingCount = try migrating.legacyPendingKeys().count
+        } else if store is EncryptedVaultStore {
+            storeKind = "encrypted_vault"
+            legacyPendingCount = 0
+        } else if store is KeychainSecretStore {
+            storeKind = "legacy_keychain"
+            legacyPendingCount = totalKeys
+        } else {
+            storeKind = "custom"
+            legacyPendingCount = 0
+        }
+
+        let remoteChannelReady = remoteApprovalChannel?.isAvailable ?? false
+        let remoteChannelName = remoteApprovalChannel?.channelName ?? "not_paired"
+
+        if jsonOutput {
+            let payload: [String: Any] = [
+                "store_kind": storeKind,
+                "stored_keys": totalKeys,
+                "legacy_migration_pending": legacyPendingCount,
+                "local_auth_available": localAuth.canAuthenticate,
+                "local_biometry": localAuth.biometryKind,
+                "local_passcode_fallback": localAuth.passcodeFallbackAvailable,
+                "remote_ios_unlock_enabled": remoteSettings.allowRemoteIOSUnlock,
+                "remote_unlock_channel_ready": remoteChannelReady,
+                "remote_unlock_channel": remoteChannelName,
+                "remote_system_password_fallback": remoteSettings.allowRemoteSystemPasswordFallback,
+                "standard_session_cache_seconds": Int(remoteSettings.standardSessionCacheTTL),
+                "legacy_totp_configured": hasLegacyTOTP,
+                "legacy_totp_deprecated": true,
+            ]
+            output.writeStdout(Self.encodeJSONLine(payload))
+            return 0
+        }
+
+        output.writeStdout("kc-secret v2 doctor")
+        output.writeStdout("  Store: \(storeKind) (\(totalKeys) key(s))")
+        if legacyPendingCount > 0 {
+            output.writeStdout("  v0.1 Migration: \(legacyPendingCount) legacy Keychain key(s) pending (run 'kc-secret migrate')")
+        } else {
+            output.writeStdout("  v0.1 Migration: up to date")
+        }
+        output.writeStdout(
+            "  Local Auth: \(localAuth.canAuthenticate ? "available" : "unavailable") (biometry: \(localAuth.biometryKind), passcode fallback: \(localAuth.passcodeFallbackAvailable ? "yes" : "no"))"
+        )
+        output.writeStdout(
+            "  Remote iPhone Unlock: \(remoteChannelReady ? "ready (\(remoteChannelName))" : "not paired yet (Phase 2~4)") [policy: \(remoteSettings.allowRemoteIOSUnlock ? "allowed" : "disabled")]"
+        )
+        output.writeStdout(
+            "  Remote System Password Fallback: \(remoteSettings.allowRemoteSystemPasswordFallback ? "ON" : "OFF (default)")"
+        )
+        output.writeStdout(
+            "  Approval Session Cache: \(Int(remoteSettings.standardSessionCacheTTL))s for standard keys (strict/--once always prompt)"
+        )
+        if hasLegacyTOTP {
+            output.writeStdout(
+                "  Legacy TOTP: configured (DEPRECATED in v2; scheduled for removal in favor of Passkey / iPhone Device Key)"
+            )
+        } else {
+            output.writeStdout("  Legacy TOTP: not configured (deprecated in v2)")
+        }
+        return 0
+    }
+
+    private func handleMigrate(deleteLegacy: Bool) throws -> Int32 {
+        guard let migrating = store as? MigratingSecretStore else {
+            output.writeStdout("Active store is not a migrating v2 Vault; no legacy migration needed.")
+            return 0
+        }
+        let report = try migrating.migrateFromLegacy(deleteLegacy: deleteLegacy)
+        output.writeStdout(
+            "Migration complete: \(report.migratedKeys.count) migrated, \(report.skippedExistingKeys.count) already in Vault, \(report.expiredPurgedKeys.count) expired purged, \(report.deletedLegacyKeys.count) legacy deleted."
+        )
+        return 0
     }
 
     private func makePolicy(ttlSeconds: Int?, oneTime: Bool) -> SecretPolicy {

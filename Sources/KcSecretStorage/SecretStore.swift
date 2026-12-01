@@ -1,31 +1,13 @@
 import Foundation
+import KcSecretDomain
 import Security
-
-public struct SecretMetadata: Equatable, Sendable {
-    public let name: String
-    public let byteCount: Int?
-    public let modifiedAt: Date?
-    public let createdAt: Date?
-    public let policy: SecretPolicy
-
-    public init(
-        name: String,
-        byteCount: Int? = nil,
-        modifiedAt: Date? = nil,
-        createdAt: Date? = nil,
-        policy: SecretPolicy = .persistent
-    ) {
-        self.name = name
-        self.byteCount = byteCount
-        self.modifiedAt = modifiedAt
-        self.createdAt = createdAt
-        self.policy = policy
-    }
-}
 
 public enum SecretStoreError: Error, Equatable, CustomStringConvertible {
     case keychainError(operation: String, status: Int32, message: String)
     case invalidUTF8(name: String)
+    case vaultIOError(String)
+    case vaultCorrupted(String)
+    case cryptoError(String)
 
     public var description: String {
         switch self {
@@ -33,6 +15,12 @@ public enum SecretStoreError: Error, Equatable, CustomStringConvertible {
             return "Keychain \(operation) failed (OSStatus \(status)): \(message)"
         case let .invalidUTF8(name):
             return "Stored secret for '\(name)' is not valid UTF-8 data."
+        case let .vaultIOError(reason):
+            return "Vault storage I/O error: \(reason)"
+        case let .vaultCorrupted(reason):
+            return "Vault storage appears corrupted: \(reason)"
+        case let .cryptoError(reason):
+            return "Vault cryptography error: \(reason)"
         }
     }
 }
@@ -52,17 +40,15 @@ public extension SecretStore {
     }
 }
 
+/// Legacy v0.1.0 macOS/iOS Keychain-backed store (`io.kc-secret.cli`).
+/// Kept for backward compatibility and v0.1 -> v2 Vault migration.
 public final class KeychainSecretStore: SecretStore {
-    public static let defaultService = "io.kc-secret.cli"
+    public static let defaultService = KcSecretServiceDefaults.defaultService
 
     public static func resolvedDefaultService(
         environment: [String: String] = ProcessInfo.processInfo.environment
     ) -> String {
-        if let override = environment["KC_SECRET_SERVICE"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !override.isEmpty {
-            return override
-        }
-        return defaultService
+        KcSecretServiceDefaults.resolvedService(environment: environment)
     }
 
     public let service: String
@@ -133,12 +119,12 @@ public final class KeychainSecretStore: SecretStore {
     }
 
     public func metadata(name: String) throws -> SecretMetadata? {
+        // Deliberately omits kSecReturnData so metadata lookup never touches secret payloads.
         let query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
             kSecAttrService as String: service,
             kSecAttrAccount as String: name,
             kSecReturnAttributes as String: true,
-            kSecReturnData as String: true,
             kSecMatchLimit as String: kSecMatchLimitOne,
         ]
 
@@ -154,14 +140,13 @@ public final class KeychainSecretStore: SecretStore {
             return nil
         }
         let account = (attributes[kSecAttrAccount as String] as? String) ?? name
-        let data = attributes[kSecValueData as String] as? Data
         let modifiedAt = attributes[kSecAttrModificationDate as String] as? Date
         let createdAt = attributes[kSecAttrCreationDate as String] as? Date
         let policy = SecretPolicy.decodeMetadataComment(attributes[kSecAttrComment as String] as? String)
 
         return SecretMetadata(
             name: account,
-            byteCount: data?.count,
+            byteCount: nil,
             modifiedAt: modifiedAt,
             createdAt: createdAt,
             policy: policy

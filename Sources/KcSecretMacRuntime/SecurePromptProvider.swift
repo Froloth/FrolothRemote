@@ -1,4 +1,6 @@
+#if os(macOS)
 import AppKit
+#endif
 import Foundation
 
 public enum SecurePromptError: Error, Equatable, CustomStringConvertible {
@@ -19,6 +21,7 @@ public protocol SecurePromptProvider {
     func promptSecret(keyName: String, reason: String?) throws -> String
 }
 
+#if os(macOS)
 /// Native macOS secure input dialog using `NSAlert` + `NSSecureTextField`.
 /// Allows the human owner to type a secret without exposing it to stdin, stdout,
 /// shell history, or an agent context.
@@ -71,3 +74,4 @@ public struct NativeSecurePromptProvider: SecurePromptProvider {
         return value
     }
 }
+#endif

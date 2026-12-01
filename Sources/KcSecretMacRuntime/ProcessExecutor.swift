@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import KcSecretDomain
 
 public struct FileDescriptorSecret: Equatable, Sendable {
     public let envVar: String

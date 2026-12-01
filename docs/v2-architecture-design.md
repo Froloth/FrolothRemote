@@ -1,0 +1,128 @@
+# kc-secret v2 UX 병목 분석 및 아키텍처·보안 설계안
+
+> **문서 상태**: Approved v1 (오너 확정 정책 반영 완료 — Phase 1 구현 기준)
+> **대상 저장소**: `kc-secret` (`v0.1.0` → `v2.0.0`, MIT OSS)
+> **비전**: *"내 시스템 암호만 알면 뭐든 — 로컬이든 원격이든, 터미널이든 Mac이든 iPhone이든 쉽고 빠르고 편하고 안전한 보안 정보 전달·보관 서비스"*
+
+---
+
+## 1. 현재 `kc-secret` v0.1.0 코드베이스 및 UX 병목 감사
+
+### 1.1 저장소 구조 및 모듈 현황
+
+v0.1.0은 외부 의존성이 전혀 없는 순수 Apple SDK 기반 Swift 6.0 패키지(`Package.swift`: `.macOS(.v14)` 전용)로 구성되어 있습니다.
+
+| 구성 요소 | 경로 | LOC | 역할 |
+|---|---|---:|---|
+| 진입점 | `Sources/kc-secret/main.swift` | 6 | `AppRunner().run(arguments:)` 실행 |
+| CLI 파서 | `Sources/KcSecretCore/Command.swift` | 787 | 10개 서브커맨드 파싱, `argv` 비밀 및 `--stdin` 차단 |
+| 실행 오케스트레이터 | `Sources/KcSecretCore/AppRunner.swift` | 577 | 프로토콜 DI 기반 명령 라우팅 및 정책 집행 |
+| Keychain 저장소 | `Sources/KcSecretCore/SecretStore.swift` | 233 | `SecItem*` 기반 일반 비밀 CRUD (`io.kc-secret.cli`) |
+| 보존 정책 | `Sources/KcSecretCore/SecretPolicy.swift` | 41 | `expiresAt` / `oneTime` 정책을 `kSecAttrComment` JSON으로 인코딩 |
+| 프로세스 실행기 | `Sources/KcSecretCore/ProcessExecutor.swift` | 328 | `posix_spawnp` + env/FD/stdin 주입 + `memset_s` 제로화 |
+| 출력 마스킹 | `Sources/KcSecretCore/SecretRedactor.swift` | 139 | 바이트 단위 스트리밍 `[REDACTED]` 필터 (`StreamRedactor`) |
+| 원격 핸드오프 서버 | `Sources/KcSecretCore/RemoteHandoffServer.swift` | 394 | `127.0.0.1` HTTP/1.1 소켓 서버 + `cloudflared` 터널 래퍼 |
+| 원격 세션 상태머신 | `Sources/KcSecretCore/RemoteHandoffSession.swift` | 498 | 1회성 URL 토큰, CSRF, TOTP 검증, 5회 실패 burn, HTML 폼 |
+| TOTP 인증 | `Sources/KcSecretCore/TOTPAuth.swift` | 331 | RFC 6238 TOTP + `<service>.auth` 분리 Keychain 저장소 |
+| 로컬 입력/프롬프트 | `SecretInputProvider.swift`, `SecurePromptProvider.swift`, `ClipboardProvider.swift`, `Validation.swift` | 205 | `readpassphrase` TTY, `NSAlert`+`NSSecureTextField`, 클립보드, 키 검증 |
+| 테스트 | `Tests/KcSecretCoreTests/*.swift` (7개 파일) | 1,416 | 파서, 러너, 리댁터, 프로세스 실행기, 원격 핸드오프 단위 테스트 |
+
+### 1.2 반드시 계승해야 할 v0.1.0 보안 불변식
+
+1. **에이전트 컨텍스트 비밀 비노출**: `argv` 비밀 전달 차단, 비대화형 파이프 입력 차단, stdout/stderr 원문 미출력(10자 이하 `***`, 초과 시 `prefix(4)...suffix(4)` 마스킹).
+2. **실시간 출력 필터링**: `RedactingProcessExecutor`의 `posix_spawnp` + `POSIX_SPAWN_CLOEXEC_DEFAULT` + `StreamRedactor`로 청크 경계를 가로지르는 비밀 유출도 `[REDACTED]` 치환.
+3. **디스크 미기록·메모리 제로화**: 비밀을 임시 파일에 쓰지 않고 익명 파이프 FD(`--fd`)·stdin·env로만 주입하며, `cEnv`와 `readpassphrase` 버퍼를 `memset_s`로 즉시 소거.
+4. **TTL 및 1회성 정책 집행**: `handleRun`에서 만료 키 자동 삭제, `--once` 키는 자식 프로세스 `spawn` 직전에 선삭제.
+5. **인증 시드/마스터키 격리**: 인증 자료는 일반 비밀 저장소와 분리되어 `list`나 `run` 경로에서 절대 읽히지 않음.
+6. **원격 엔드포인트 방어선**: `127.0.0.1` 바인딩 강제, 외부 `http://` 거부, `Sec-Fetch-Site: cross-site` 차단, `Cache-Control: no-store`·`CSP`·`X-Frame-Options: DENY`, 5회 실패 시 세션 영구 폐기(`burned`).
+
+### 1.3 핵심 UX 병목 요약
+
+1. **TOTP 별도 설정 및 매번 6자리 코드 입력**: 초기 등록과 매 요청 입력 마찰.
+2. **수동 터널 구성 및 일회성 URL 전달**: `--tunnel tailscale` 미구현, `cloudflared` 외부 의존성 및 링크 복사 마찰.
+3. **실시간 승인 UX 부재 & 거친 로컬 모달**: `kc-secret run` 승인 게이트 부재, CLI 프로세스 내 `NSAlert` 포커스 탈취.
+4. **보관소 탐색·검색 UI 부재 & 키 이름 제약**: 텍스트 목록만 존재, 태그/메모/감사로그 부재.
+5. **모바일(iPhone) 경험 단절**: macOS 전용 패키지, iOS 네이티브 앱 부재.
+6. **Legacy Keychain ACL 팝업 & 메타데이터 과다 접근**: CLI 재빌드 시 팝업 반복, `metadata()`의 `kSecReturnData: true` 포함.
+
+---
+
+## 2. 오너 확정 정책 (최종)
+
+Phase 1~4 구현의 기준이 되는 4가지 확정 정책입니다.
+
+| # | 항목 | 확정 정책 | Phase 1 반영 사항 |
+|---|---|---|---|
+| **1** | **Mac ↔ iPhone 원격 연결 & 동기화** | **하이브리드**: Tailscale/LAN/터널 OSS 기본 + CloudKit E2EE·푸시 선택 모듈 | `KcSecretProtocol`에 `TransportProvider` / `SyncProvider` 프로토콜 분리 |
+| **2** | **원격 macOS 시스템 암호 폴백** | **기본 OFF / 설정에서 원클릭 ON** (Passkey·iPhone 기기 키 우선) | `RemoteSecuritySettings.allowRemoteSystemPasswordFallback = false` 기본값 확정 |
+| **3** | **기존 TOTP 인증 (`auth init`)** | **v2에서 Deprecated 후 제거 방향** (Passkey·iPhone 기기 키·macOS 시스템 암호로 일원화) | Phase 1에서는 v0.1 회귀를 유지하면서 `auth` 명령에 deprecation 안내 및 `doctor` 경고 추가 |
+| **4** | **로컬 Mac `kc-secret run` 승인 정책** | **키별 정책 + 단기 세션 캐시(일반 키 5분, `--once`/`.strict` 매번 승인) + 원격(iPhone Face ID/Passkey) 잠금 해제·실행 승인 지원** | `ApprovalAuthorizer` / `UnlockCoordinator` / `SessionApprovalCache` / `RemoteApprovalChannel` 양방향 플러그인 구조 구현 |
+
+---
+
+## 3. 목표 아키텍처 (Monorepo & SwiftPM 코어 공유)
+
+### 3.1 전체 시스템 토폴로지
+
+```mermaid
+flowchart TB
+    subgraph Mac["macOS (사용자 Mac)"]
+        Agent["AI Agent / Terminal"] -->|"kc-secret run / request / list"| CLI["kc-secret CLI"]
+        CLI <-->|"Unix Domain Socket (0600, LOCAL_PEERPID 검증)"| Daemon["KCSecretMac App (메뉴바 UI + 로컬 IPC 브리지)"]
+        Daemon -->|"Touch ID / Watch / 시스템 암호"| LA["LocalAuthentication / OpenDirectory"]
+        Daemon -->|"마스터키 (Data Protection Keychain)"| DPKeychain["macOS Data Protection Keychain"]
+        Daemon -->|"암호화 Vault + 감사 로그"| Vault["Encrypted Vault (Envelope AES-256-GCM)"]
+        CLI -->|"posix_spawnp + StreamRedactor [REDACTED]"| Child["Child Process (env / FD / stdin)"]
+    end
+
+    subgraph Transport["원격 연결 & 동기화 계층 (Pluggable)"]
+        Tunnel["Direct / Tailscale Serve / Cloudflare Named Tunnel (HTTPS + E2EE)"]
+        CloudKit["(선택) CloudKit Private DB (E2EE Blob) + Push"]
+    end
+
+    subgraph Mobile["iPhone / 원격 클라이언트"]
+        iOSApp["KCSecretIOS 네이티브 앱 (Face ID + Secure Enclave Key)"]
+        Web["원격 브라우저 (WebAuthn Passkey + 시스템 암호 폴백)"]
+    end
+
+    Daemon <--> Tunnel
+    Daemon <--> CloudKit
+    Tunnel <--> iOSApp
+    Tunnel <--> Web
+    CloudKit <--> iOSApp
+```
+
+### 3.2 SwiftPM 멀티플랫폼 모듈 구조
+
+`Package.swift`는 `.macOS(.v14)` 및 `.iOS(.v17)`을 선언하며 공유 코어 4개 모듈은 UIKit/AppKit 무의존으로 유지합니다.
+
+- **`KcSecretDomain`** (macOS + iOS): `SecretPolicy(expiresAt, oneTime, authLevel)`, `SecretRecordMetadata`, `SecretMetadata`, `KeyNameValidator`, `maskSecret`, `SecretRedactor`, `StreamRedactor`.
+- **`KcSecretCrypto`** (macOS + iOS): `EnvelopeCrypto` (항목별 랜덤 256-bit DEK + AES-256-GCM + AAD 바인딩), `E2EEChannelCrypto` (X25519 + HKDF-SHA256 + AES-256-GCM), `MemoryZeroizer` (`memset_s`), 원격 인증 프리미티브, `TOTPAuth` (Deprecated).
+- **`KcSecretStorage`** (macOS + iOS): `MasterKeyStore` / `KeychainMasterKeyStore`, `EncryptedVaultStore` (메타데이터/암호문 완전 분리 — `metadata()`/`list`/`status` 비복호화 보장), `KeychainSecretStore` (v0.1 호환, `metadata()` `kSecReturnData` 제거), `MigratingSecretStore` (v0.1 읽기 폴백 + 마이그레이션).
+- **`KcSecretProtocol`** (macOS + iOS): `ApprovalRequest`, `ApprovalDecision`, `LocalAuthenticator`, `RemoteApprovalChannel`, `SessionApprovalCache`, `UnlockCoordinator`, `TransportProvider`, `SyncProvider`, `RemoteSecuritySettings`, IPC JSON-RPC 스키마.
+- **`KcSecretMacRuntime`** (macOS): `RedactingProcessExecutor`, `SystemLocalAuthenticator` (`LAPolicy.deviceOwnerAuthentication`), `StandardSecretInputProvider`, `NativeSecurePromptProvider`, `PasteboardClipboard`.
+- **`KcSecretCore`** (macOS CLI 호환 우산 모듈): 공유 모듈 re-export + `CLIParser`, `AppRunner`, `RemoteHandoffSession`, `RemoteHandoffServer`.
+
+---
+
+## 4. 인증·보안 모델 요약
+
+### 4.1 로컬 + 원격 양방향 승인/해제 (`UnlockCoordinator`)
+- **로컬 Mac**: `LAPolicy.deviceOwnerAuthentication` (Touch ID → Apple Watch → macOS 시스템 암호 자동 폴백).
+- **원격 iPhone 해제**: 로컬 Mac이 잠겨 있거나 원격 승인이 요청된 경우 `RemoteApprovalChannel`을 통해 iPhone Face ID(Secure Enclave P-256 기기 키) 또는 WebAuthn Passkey로 잠금 해제 및 실행 승인.
+- **세션 캐시 & 배치 승인**: 다중 키 `run` 요청은 단일 `ApprovalRequest`로 묶어 1회 인증. `.standard` 키는 5분(`300s`) 세션 캐시 허용, `--once` 및 `.strict` 키는 캐시를 우회하고 매번 재인증 강제.
+
+### 4.2 원격 Passkey + iPhone Secure Enclave 기기 키 + 시스템 암호 폴백
+- **iPhone 네이티브 앱 (Track 1)**: Secure Enclave P-256 기기 키 페어링(도메인·AASA 불필요, Face ID 원탭).
+- **원격 브라우저 (Track 2)**: Tailscale MagicDNS / 고정 HTTPS 도메인 기반 WebAuthn Passkey.
+- **원격 macOS 시스템 암호 폴백**: **기본 OFF** (설정에서 원클릭 ON). 활성화 시 URL `#fragment` 공개키 핀닝 E2EE + `OpenDirectory`(`ODRecord.verifyPassword`) + 지수 백오프 + 5회 연속 실패 15분 전역 잠금 + 감사 로그 강제.
+- **TOTP (`kc-secret auth init`)**: Deprecated → v2.x에서 완전 제거 예정.
+
+---
+
+## 5. 단계별 구현 로드맵 (Phase 1 ~ Phase 4)
+
+- **Phase 1 (현재 구현)**: 멀티플랫폼 SwiftPM 코어 분리 + 암호화 Vault(Envelope AES-256-GCM) 및 v0.1 마이그레이션 + `LocalAuthentication` & 원격 iPhone 해제 확장 가능 `UnlockCoordinator` + `kc-secret doctor` / `kc-secret migrate` + TOTP deprecation 안내.
+- **Phase 2**: `KCSecretMac` SwiftUI 메뉴바 앱 + Unix Domain Socket IPC 브리지 + Data Protection Keychain 단일 소유 + 에이전트 요청 실시간 Touch ID 원탭 승인 UX.
+- **Phase 3**: WebAuthn Passkey 등록/검증 + `#fragment` E2EE 원격 웹 UI + `OpenDirectory` 원격 시스템 암호 폴백(기본 OFF, 브루트포스 방어) + Tailscale Serve 자동화.
+- **Phase 4**: `KCSecretIOS` 네이티브 앱 + QR 기반 Secure Enclave 기기 페어링 + 선택적 `CloudKitSyncProvider`(E2EE Blob 동기화 + 푸시 알림) + OSS 클린 빌드 점검.
