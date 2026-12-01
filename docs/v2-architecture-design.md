@@ -53,7 +53,7 @@ Phase 1~4 구현의 기준이 되는 4가지 확정 정책입니다.
 
 | # | 항목 | 확정 정책 | Phase 1 반영 사항 |
 |---|---|---|---|
-| **1** | **Mac ↔ iPhone 원격 연결 & 동기화** | **하이브리드**: Tailscale/LAN/터널 OSS 기본 + CloudKit E2EE·푸시 선택 모듈 | `KcSecretProtocol`에 `TransportProvider` / `SyncProvider` 프로토콜 분리 |
+| **1** | **Mac ↔ iPhone 원격 연결 & 동기화** | **하이브리드 (Swiftail 기본 + CloudKit 선택)**: 인프로세스 `oozoofrog/Swiftail` (WireGuard+DERP+MagicDNS, `SwiftailPairing`, `SwiftailCertificates`, `SwiftailLoopback`)을 OSS 기본 Transport로 채택(외부 `tailscale` CLI / `cloudflared` 불필요) + CloudKit E2EE·푸시 선택 Sync 모듈 | `Package.swift` 최소 플랫폼 `macOS 15+ / iOS 18+` 정렬, `KcSecretProtocol`에 `TransportProvider`(`swiftailInProcess`), `TailnetPeerIdentity`, `SwiftailTransportConfiguration`, `SyncProvider` 분리 |
 | **2** | **원격 macOS 시스템 암호 폴백** | **기본 OFF / 설정에서 원클릭 ON** (Passkey·iPhone 기기 키 우선) | `RemoteSecuritySettings.allowRemoteSystemPasswordFallback = false` 기본값 확정 |
 | **3** | **기존 TOTP 인증 (`auth init`)** | **v2에서 Deprecated 후 제거 방향** (Passkey·iPhone 기기 키·macOS 시스템 암호로 일원화) | Phase 1에서는 v0.1 회귀를 유지하면서 `auth` 명령에 deprecation 안내 및 `doctor` 경고 추가 |
 | **4** | **로컬 Mac `kc-secret run` 승인 정책** | **키별 정책 + 단기 세션 캐시(일반 키 5분, `--once`/`.strict` 매번 승인) + 원격(iPhone Face ID/Passkey) 잠금 해제·실행 승인 지원** | `ApprovalAuthorizer` / `UnlockCoordinator` / `SessionApprovalCache` / `RemoteApprovalChannel` 양방향 플러그인 구조 구현 |
@@ -76,25 +76,25 @@ flowchart TB
     end
 
     subgraph Transport["원격 연결 & 동기화 계층 (Pluggable)"]
-        Tunnel["Direct / Tailscale Serve / Cloudflare Named Tunnel (HTTPS + E2EE)"]
+        Swiftail["기본: Swiftail 인프로세스 Tailnet (WireGuard+DERP+MagicDNS, SwiftailPairing, SwiftailCertificates ts.net TLS, SwiftailLoopback)"]
         CloudKit["(선택) CloudKit Private DB (E2EE Blob) + Push"]
     end
 
     subgraph Mobile["iPhone / 원격 클라이언트"]
-        iOSApp["KCSecretIOS 네이티브 앱 (Face ID + Secure Enclave Key)"]
-        Web["원격 브라우저 (WebAuthn Passkey + 시스템 암호 폴백)"]
+        iOSApp["KCSecretIOS 네이티브 앱 (Face ID + Secure Enclave Key + Swiftail)"]
+        Web["원격 브라우저 (WebAuthn Passkey on ts.net HTTPS + 시스템 암호 폴백)"]
     end
 
-    Daemon <--> Tunnel
+    Daemon <--> Swiftail
     Daemon <--> CloudKit
-    Tunnel <--> iOSApp
-    Tunnel <--> Web
+    Swiftail <--> iOSApp
+    Swiftail <--> Web
     CloudKit <--> iOSApp
 ```
 
 ### 3.2 SwiftPM 멀티플랫폼 모듈 구조
 
-`Package.swift`는 `.macOS(.v14)` 및 `.iOS(.v17)`을 선언하며 공유 코어 4개 모듈은 UIKit/AppKit 무의존으로 유지합니다.
+`Package.swift`는 Swiftail(`https://github.com/oozoofrog/Swiftail`, `.upToNextMinor(from: "0.1.2")`) 연동에 맞춰 `.macOS(.v15)` 및 `.iOS(.v18)`을 선언하며 공유 코어 4개 모듈은 UIKit/AppKit 무의존으로 유지합니다.
 
 - **`KcSecretDomain`** (macOS + iOS): `SecretPolicy(expiresAt, oneTime, authLevel)`, `SecretRecordMetadata`, `SecretMetadata`, `KeyNameValidator`, `maskSecret`, `SecretRedactor`, `StreamRedactor`.
 - **`KcSecretCrypto`** (macOS + iOS): `EnvelopeCrypto` (항목별 랜덤 256-bit DEK + AES-256-GCM + AAD 바인딩), `E2EEChannelCrypto` (X25519 + HKDF-SHA256 + AES-256-GCM), `MemoryZeroizer` (`memset_s`), 원격 인증 프리미티브, `TOTPAuth` (Deprecated).
@@ -112,9 +112,10 @@ flowchart TB
 - **원격 iPhone 해제**: 로컬 Mac이 잠겨 있거나 원격 승인이 요청된 경우 `RemoteApprovalChannel`을 통해 iPhone Face ID(Secure Enclave P-256 기기 키) 또는 WebAuthn Passkey로 잠금 해제 및 실행 승인.
 - **세션 캐시 & 배치 승인**: 다중 키 `run` 요청은 단일 `ApprovalRequest`로 묶어 1회 인증. `.standard` 키는 5분(`300s`) 세션 캐시 허용, `--once` 및 `.strict` 키는 캐시를 우회하고 매번 재인증 강제.
 
-### 4.2 원격 Passkey + iPhone Secure Enclave 기기 키 + 시스템 암호 폴백
-- **iPhone 네이티브 앱 (Track 1)**: Secure Enclave P-256 기기 키 페어링(도메인·AASA 불필요, Face ID 원탭).
-- **원격 브라우저 (Track 2)**: Tailscale MagicDNS / 고정 HTTPS 도메인 기반 WebAuthn Passkey.
+### 4.2 원격 Passkey + iPhone Secure Enclave 기기 키 + 시스템 암호 폴백 (Swiftail 기반)
+- **인프로세스 Tailnet 전송 (`Swiftail`)**: 외부 `tailscale` CLI, Go 데몬, `cloudflared` 설치 없이 `KCSecretMac`과 `KCSecretIOS` 앱 내부에서 `TailnetNode`로 직접 WireGuard+DERP+MagicDNS 연결을 수립하고, `whoIs`로 상대 tailnet 피어 신원을 검증합니다. 기존 루프백 핸드오프 서버는 `SwiftailLoopback`으로 브리지할 수 있습니다.
+- **iPhone 네이티브 앱 (Track 1)**: `SwiftailPairing`의 QR/링크 페어링(1회용 auth key 발급)과 Secure Enclave P-256 기기 키 페어링을 결합해 도메인·AASA 없이 Face ID 원탭 승인을 제공합니다.
+- **원격 브라우저 (Track 2)**: `SwiftailCertificates`가 `ts.net` 도메인에 대한 ACME DNS-01 TLS 인증서를 자동 발급·갱신하므로, 원격 Safari/브라우저에서 WebAuthn Passkey에 필요한 고정 HTTPS 도메인 요건을 외부 설정 없이 충족합니다.
 - **원격 macOS 시스템 암호 폴백**: **기본 OFF** (설정에서 원클릭 ON). 활성화 시 URL `#fragment` 공개키 핀닝 E2EE + `OpenDirectory`(`ODRecord.verifyPassword`) + 지수 백오프 + 5회 연속 실패 15분 전역 잠금 + 감사 로그 강제.
 - **TOTP (`kc-secret auth init`)**: Deprecated → v2.x에서 완전 제거 예정.
 
@@ -122,7 +123,7 @@ flowchart TB
 
 ## 5. 단계별 구현 로드맵 (Phase 1 ~ Phase 4)
 
-- **Phase 1 (현재 구현)**: 멀티플랫폼 SwiftPM 코어 분리 + 암호화 Vault(Envelope AES-256-GCM) 및 v0.1 마이그레이션 + `LocalAuthentication` & 원격 iPhone 해제 확장 가능 `UnlockCoordinator` + `kc-secret doctor` / `kc-secret migrate` + TOTP deprecation 안내.
-- **Phase 2**: `KCSecretMac` SwiftUI 메뉴바 앱 + Unix Domain Socket IPC 브리지 + Data Protection Keychain 단일 소유 + 에이전트 요청 실시간 Touch ID 원탭 승인 UX.
-- **Phase 3**: WebAuthn Passkey 등록/검증 + `#fragment` E2EE 원격 웹 UI + `OpenDirectory` 원격 시스템 암호 폴백(기본 OFF, 브루트포스 방어) + Tailscale Serve 자동화.
-- **Phase 4**: `KCSecretIOS` 네이티브 앱 + QR 기반 Secure Enclave 기기 페어링 + 선택적 `CloudKitSyncProvider`(E2EE Blob 동기화 + 푸시 알림) + OSS 클린 빌드 점검.
+- **Phase 1 (현재 구현)**: 멀티플랫폼 SwiftPM 코어 분리(`macOS 15+ / iOS 18+`, Swiftail 호환 `TransportProvider` 추상화) + 암호화 Vault(Envelope AES-256-GCM) 및 v0.1 마이그레이션 + `LocalAuthentication` & 원격 iPhone 해제 확장 가능 `UnlockCoordinator` + `kc-secret doctor` / `kc-secret migrate` + TOTP deprecation 안내.
+- **Phase 2**: `KCSecretMac` SwiftUI 메뉴바 앱 + Unix Domain Socket IPC 브리지 + Data Protection Keychain 단일 소유 + `Swiftail` 인프로세스 노드 기본 통합 + 에이전트 요청 실시간 Touch ID 원탭 승인 UX.
+- **Phase 3**: `SwiftailCertificates` (`ts.net` ACME DNS-01 TLS) + `SwiftailLoopback` 기반 WebAuthn Passkey 등록/검증 + `#fragment` E2EE 원격 웹 UI + `OpenDirectory` 원격 시스템 암호 폴백(기본 OFF, 브루트포스 방어).
+- **Phase 4**: `KCSecretIOS` 네이티브 앱 + `SwiftailPairing` QR/링크 & Secure Enclave 기기 페어링 + 선택적 `CloudKitSyncProvider`(E2EE Blob 동기화 + 푸시 알림) + OSS 클린 빌드 점검.

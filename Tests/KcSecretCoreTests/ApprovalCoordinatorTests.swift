@@ -233,8 +233,14 @@ struct ApprovalCoordinatorTests {
         #expect(parsed["remote_system_password_fallback"] as? Bool == false)
         #expect(parsed["remote_ios_unlock_enabled"] as? Bool == true)
         #expect(parsed["remote_unlock_channel_ready"] as? Bool == true)
+        #expect(parsed["default_transport"] as? String == "swiftail_in_process")
         #expect(parsed["legacy_totp_deprecated"] as? Bool == true)
         #expect(parsed["standard_session_cache_seconds"] as? Int == 300)
+
+        let swiftailCfg = SwiftailTransportConfiguration()
+        #expect(swiftailCfg.enableAutomaticACMETLS)
+        #expect(swiftailCfg.enableLoopbackBridge)
+        #expect(swiftailCfg.requireWhoIsVerification)
 
         // Legacy auth status emits deprecation notice on stderr while remaining exit 0
         let authOut = CapturedOutput()

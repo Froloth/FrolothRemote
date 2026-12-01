@@ -667,6 +667,7 @@ public final class AppRunner {
                 "remote_ios_unlock_enabled": remoteSettings.allowRemoteIOSUnlock,
                 "remote_unlock_channel_ready": remoteChannelReady,
                 "remote_unlock_channel": remoteChannelName,
+                "default_transport": TransportKind.swiftailInProcess.rawValue,
                 "remote_system_password_fallback": remoteSettings.allowRemoteSystemPasswordFallback,
                 "standard_session_cache_seconds": Int(remoteSettings.standardSessionCacheTTL),
                 "legacy_totp_configured": hasLegacyTOTP,
@@ -685,6 +686,9 @@ public final class AppRunner {
         }
         output.writeStdout(
             "  Local Auth: \(localAuth.canAuthenticate ? "available" : "unavailable") (biometry: \(localAuth.biometryKind), passcode fallback: \(localAuth.passcodeFallbackAvailable ? "yes" : "no"))"
+        )
+        output.writeStdout(
+            "  Remote Transport: Swiftail in-process tailnet (default, macOS 15+ / iOS 18+; optional CloudKit E2EE sync)"
         )
         output.writeStdout(
             "  Remote iPhone Unlock: \(remoteChannelReady ? "ready (\(remoteChannelName))" : "not paired yet (Phase 2~4)") [policy: \(remoteSettings.allowRemoteIOSUnlock ? "allowed" : "disabled")]"
