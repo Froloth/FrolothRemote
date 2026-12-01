@@ -7,6 +7,48 @@ import LocalAuthentication
 import SwiftUI
 import UIKit
 
+enum IOSAppTab: Int, Hashable {
+    case vault = 0
+    case approvals = 1
+    case pairing = 2
+}
+
+enum StatusBannerKind: Equatable {
+    case info
+    case success
+    case error
+
+    var systemImage: String {
+        switch self {
+        case .info: return "info.circle.fill"
+        case .success: return "checkmark.circle.fill"
+        case .error: return "exclamationmark.triangle.fill"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .info: return .indigo
+        case .success: return .green
+        case .error: return .red
+        }
+    }
+
+    var accessibilityPrefix: String {
+        switch self {
+        case .info: return "안내"
+        case .success: return "완료"
+        case .error: return "오류"
+        }
+    }
+}
+
+struct StatusBannerMessage: Equatable, Identifiable {
+    let id = UUID()
+    let kind: StatusBannerKind
+    let text: String
+}
+
 struct IncomingMacApproval: Identifiable, Equatable {
     let id: UUID
     let macName: String
@@ -17,7 +59,15 @@ struct IncomingMacApproval: Identifiable, Equatable {
 
 @MainActor
 final class KCSecretIOSAppModel: ObservableObject {
+    private enum DefaultsKey {
+        static let deviceID = "kc_secret.ios.device_id"
+        static let pairedMacName = "kc_secret.ios.paired_mac_name"
+        static let pairedHostDNS = "kc_secret.ios.paired_host_dns"
+        static let pairedAt = "kc_secret.ios.paired_at"
+    }
+
     @Published var isUnlocked: Bool = false
+    @Published var selectedTab: IOSAppTab = .vault
     @Published var searchText: String = ""
     @Published var selectedTag: String? = nil
     @Published var records: [SecretRecordMetadata] = []
@@ -25,18 +75,42 @@ final class KCSecretIOSAppModel: ObservableObject {
     @Published var pairedDeviceName: String = UIDevice.current.name
     @Published var pairingLinkInput: String = ""
     @Published var pairingSASCode: String?
-    @Published var swiftailStatusText: String = "Ready (in-process tailnet)"
-    @Published var cloudKitSyncEnabled: Bool = false
-    @Published var statusBanner: String?
+    @Published var parsedInvite: PairingInvitePayload?
+    @Published var pairingErrorMessage: String?
+    @Published var isDevicePaired: Bool = false
+    @Published var pairedMacName: String?
+    @Published var pairedHostDNS: String?
+    @Published var pairedAt: Date?
+    @Published var statusBanner: StatusBannerMessage?
+    @Published var lastCopiedRecordID: UUID?
 
     let vault: EncryptedVaultStore
     let deviceKeyProvider: SecureEnclaveDeviceKeyProvider
-    let deviceID: UUID = UUID()
+    let deviceID: UUID
+    private let defaults: UserDefaults
     private var clipboardClearTask: Task<Void, Never>?
 
-    init() {
+    init(defaults: UserDefaults = .standard) {
+        self.defaults = defaults
         self.vault = EncryptedVaultStore()
         self.deviceKeyProvider = SecureEnclaveDeviceKeyProvider()
+
+        if let storedID = defaults.string(forKey: DefaultsKey.deviceID),
+           let parsedUUID = UUID(uuidString: storedID) {
+            self.deviceID = parsedUUID
+        } else {
+            let newID = UUID()
+            defaults.set(newID.uuidString, forKey: DefaultsKey.deviceID)
+            self.deviceID = newID
+        }
+
+        if let savedMac = defaults.string(forKey: DefaultsKey.pairedMacName), !savedMac.isEmpty {
+            self.isDevicePaired = true
+            self.pairedMacName = savedMac
+            self.pairedHostDNS = defaults.string(forKey: DefaultsKey.pairedHostDNS)
+            self.pairedAt = defaults.object(forKey: DefaultsKey.pairedAt) as? Date
+        }
+
         refresh()
     }
 
@@ -59,6 +133,14 @@ final class KCSecretIOSAppModel: ObservableObject {
         }
     }
 
+    func setBanner(_ kind: StatusBannerKind, _ text: String) {
+        statusBanner = StatusBannerMessage(kind: kind, text: text)
+    }
+
+    func dismissBanner() {
+        statusBanner = nil
+    }
+
     func refresh() {
         records = (try? vault.listRecords()) ?? []
     }
@@ -76,14 +158,14 @@ final class KCSecretIOSAppModel: ObservableObject {
                 if ok {
                     onSuccess()
                 } else {
-                    self.statusBanner = err?.localizedDescription ?? "Authentication cancelled."
+                    self.setBanner(.error, err?.localizedDescription ?? "인증이 취소되었습니다. 다시 시도해 주세요.")
                 }
             }
         }
     }
 
     func unlock() {
-        authenticateWithFaceID(reason: "Unlock kc-secret Vault") {
+        authenticateWithFaceID(reason: "kc-secret 보관함 잠금 해제") {
             self.isUnlocked = true
             self.statusBanner = nil
             self.refresh()
@@ -92,9 +174,11 @@ final class KCSecretIOSAppModel: ObservableObject {
 
     func lock() {
         isUnlocked = false
+        lastCopiedRecordID = nil
         UIPasteboard.general.items = []
     }
 
+    @discardableResult
     func saveSecret(
         title: String,
         envKey: String,
@@ -104,8 +188,10 @@ final class KCSecretIOSAppModel: ObservableObject {
         tagsRaw: String,
         notes: String,
         authLevel: SecretAuthLevel,
-        oneTime: Bool
-    ) {
+        oneTime: Bool,
+        preservingID: UUID? = nil
+    ) -> Result<SecretRecordMetadata, Error> {
+        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedEnv = envKey.trimmingCharacters(in: .whitespacesAndNewlines)
         let cleanedDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines)
         let normalizedDomain = cleanedDomain.isEmpty
@@ -116,25 +202,69 @@ final class KCSecretIOSAppModel: ObservableObject {
             .split(separator: ",")
             .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
             .filter { !$0.isEmpty }
+        let resolvedTitle = cleanedTitle.isEmpty ? cleanedEnv : cleanedTitle
         do {
-            _ = try vault.putRecord(
-                title: title.isEmpty ? cleanedEnv : title,
+            let saved = try vault.putRecord(
+                title: resolvedTitle,
                 envKey: cleanedEnv.isEmpty ? nil : cleanedEnv,
                 secret: secretValue,
                 domain: normalizedDomain,
                 username: cleanedUsername.isEmpty ? nil : cleanedUsername,
                 tags: tags,
-                notes: notes.isEmpty ? nil : notes,
-                policy: SecretPolicy(oneTime: oneTime, authLevel: authLevel)
+                notes: notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : notes,
+                policy: SecretPolicy(oneTime: oneTime, authLevel: authLevel),
+                preservingID: preservingID
             )
-            statusBanner = "Saved '\(title.isEmpty ? cleanedEnv : title)' to encrypted Vault."
+            setBanner(.success, "'\(resolvedTitle)' 항목을 보관함에 저장했습니다.")
             refresh()
+            return .success(saved)
         } catch {
-            statusBanner = "Save failed: \(error.localizedDescription)"
+            return .failure(error)
         }
     }
 
-    @discardableResult
+    func updateRecordMetadata(
+        existing: SecretRecordMetadata,
+        title: String,
+        envKey: String,
+        newSecretValue: String,
+        domain: String,
+        username: String,
+        tagsRaw: String,
+        notes: String,
+        authLevel: SecretAuthLevel,
+        oneTime: Bool
+    ) -> String? {
+        let secretToStore: String
+        if !newSecretValue.isEmpty {
+            secretToStore = newSecretValue
+        } else if let currentSecret = try? vault.get(name: existing.primaryLookupName) {
+            secretToStore = currentSecret
+        } else {
+            return "기존 시크릿 값을 불러오지 못했습니다. 새 값을 입력해 저장해 주세요."
+        }
+
+        let result = saveSecret(
+            title: title,
+            envKey: envKey,
+            secretValue: secretToStore,
+            domain: domain,
+            username: username,
+            tagsRaw: tagsRaw,
+            notes: notes,
+            authLevel: authLevel,
+            oneTime: oneTime,
+            preservingID: existing.id
+        )
+        switch result {
+        case .success:
+            return nil
+        case .failure(let error):
+            return "저장하지 못했습니다: \(error.localizedDescription)"
+        }
+    }
+
+    /// Saves a domain-bound web credential. Returns `nil` on success or an inline Korean error string on failure.
     func saveWebCredential(
         domainInput: String,
         username: String,
@@ -142,22 +272,20 @@ final class KCSecretIOSAppModel: ObservableObject {
         keyName: String,
         title: String,
         authLevel: SecretAuthLevel
-    ) -> Bool {
+    ) -> String? {
         guard let normalizedDomain = WebDomainPolicy.normalizeDomain(domainInput, extractFromURL: true) else {
-            statusBanner = "Invalid website domain. Enter a host such as news.hada.io."
-            return false
+            return "올바른 웹사이트 주소를 입력해 주세요. (예: news.hada.io)"
         }
         let cleanedKey = keyName.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedKey = cleanedKey.isEmpty
             ? WebDomainPolicy.suggestedPasswordKeyName(for: normalizedDomain)
             : cleanedKey
         guard KeyNameValidator.isValid(resolvedKey) else {
-            statusBanner = "Invalid Vault key name '\(resolvedKey)'. Use letters, digits, and underscores."
-            return false
+            return "키 이름 '\(resolvedKey)' 형식이 올바르지 않습니다. 영문, 숫자, 밑줄(_)만 사용할 수 있습니다."
         }
         let cleanedUser = username.trimmingCharacters(in: .whitespacesAndNewlines)
         let resolvedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-            ? "\(normalizedDomain) Login"
+            ? "\(normalizedDomain) 로그인"
             : title.trimmingCharacters(in: .whitespacesAndNewlines)
         do {
             _ = try vault.putRecord(
@@ -167,34 +295,46 @@ final class KCSecretIOSAppModel: ObservableObject {
                 domain: normalizedDomain,
                 username: cleanedUser.isEmpty ? nil : cleanedUser,
                 tags: ["web", normalizedDomain],
-                notes: "Domain-bound web credential registered via iCloud Passwords AutoFill",
+                notes: "iCloud 암호 자동 완성으로 등록된 웹 로그인",
                 policy: SecretPolicy(oneTime: false, authLevel: authLevel)
             )
-            statusBanner = "Saved '\(resolvedKey)' bound to \(normalizedDomain) in encrypted Vault."
+            setBanner(.success, "'\(normalizedDomain)' 웹 로그인을 보관함에 저장했습니다.")
             refresh()
-            return true
+            return nil
         } catch {
-            statusBanner = "Save failed: \(error.localizedDescription)"
-            return false
+            return "저장하지 못했습니다: \(error.localizedDescription)"
         }
     }
 
     func deleteRecord(_ record: SecretRecordMetadata) {
-        _ = try? vault.delete(name: record.primaryLookupName)
-        refresh()
+        do {
+            _ = try vault.delete(name: record.primaryLookupName)
+            setBanner(.info, "'\(record.title)' 항목을 삭제했습니다.")
+            refresh()
+        } catch {
+            setBanner(.error, "삭제하지 못했습니다: \(error.localizedDescription)")
+        }
     }
 
-    func copySecretWithAutoClear(_ record: SecretRecordMetadata) {
-        authenticateWithFaceID(reason: "Copy '\(record.title)' to clipboard") {
-            guard let secret = try? self.vault.get(name: record.primaryLookupName) else { return }
+    func copySecretWithAutoClear(_ record: SecretRecordMetadata, onCopied: (@MainActor () -> Void)? = nil) {
+        authenticateWithFaceID(reason: "'\(record.title)' 값을 클립보드에 복사") {
+            guard let secret = try? self.vault.get(name: record.primaryLookupName) else {
+                self.setBanner(.error, "항목 값을 불러오지 못했습니다.")
+                return
+            }
             UIPasteboard.general.string = secret
-            self.statusBanner = "Copied '\(record.title)' — auto-clears in 30s."
+            self.lastCopiedRecordID = record.id
+            self.setBanner(.success, "'\(record.title)' 복사됨 (30초 후 클립보드 자동 삭제)")
+            onCopied?()
             self.clipboardClearTask?.cancel()
             self.clipboardClearTask = Task {
                 try? await Task.sleep(for: .seconds(30))
                 if !Task.isCancelled {
                     await MainActor.run {
                         UIPasteboard.general.items = []
+                        if self.lastCopiedRecordID == record.id {
+                            self.lastCopiedRecordID = nil
+                        }
                     }
                 }
             }
@@ -226,27 +366,110 @@ final class KCSecretIOSAppModel: ObservableObject {
                     using: self.deviceKeyProvider
                 )
                 self.incomingApprovals.removeAll { $0.id == item.id }
-                self.statusBanner = "Signed & sent '\(action.rawValue)' to \(item.macName)."
+                let actionLabel: String
+                switch action {
+                case .approve: actionLabel = "승인"
+                case .approveForSession: actionLabel = "5분간 허용"
+                case .deny: actionLabel = "거절"
+                case .submitSecret: actionLabel = "새 값 전송"
+                }
+                self.setBanner(.success, "\(item.macName)에 '\(actionLabel)' 응답을 서명해 보냈습니다.")
             } catch {
-                self.statusBanner = "Signing failed: \(error.localizedDescription)"
+                self.setBanner(.error, "서명 처리에 실패했습니다: \(error.localizedDescription)")
             }
         }
     }
 
+    func handleIncomingURL(_ url: URL) {
+        guard url.scheme?.lowercased() == PairingInviteCodec.scheme else { return }
+        selectedTab = .pairing
+        applyPairingLink(url.absoluteString)
+    }
+
     func previewPairingSAS() {
-        guard !pairingLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        applyPairingLink(pairingLinkInput)
+    }
+
+    func applyPairingLink(_ rawLink: String) {
+        pairingLinkInput = rawLink.trimmingCharacters(in: .whitespacesAndNewlines)
+        pairingErrorMessage = nil
         do {
-            let iosPK = try deviceKeyProvider.publicKeyX963()
-            let macFingerprint = Data(pairingLinkInput.utf8)
-            pairingSASCode = PairingSASGenerator.compute6DigitSAS(
-                macPublicKey: macFingerprint,
-                iosPublicKey: iosPK,
-                pairingID: deviceID
-            )
-            statusBanner = "Verify 6-digit SAS code on your Mac to complete pairing."
+            let invite = try PairingInviteCodec.decode(pairingLinkInput)
+            parsedInvite = invite
+            pairingSASCode = invite.formattedSASCode
+            setBanner(.info, "Mac 화면의 6자리 코드(\(invite.formattedSASCode))와 같은지 확인해 주세요.")
+        } catch let error as PairingInviteParseError {
+            parsedInvite = nil
+            pairingSASCode = nil
+            pairingErrorMessage = error.userMessage
         } catch {
-            statusBanner = "Pairing key error: \(error.localizedDescription)"
+            parsedInvite = nil
+            pairingSASCode = nil
+            pairingErrorMessage = "초대 링크를 처리하는 중 오류가 발생했습니다: \(error.localizedDescription)"
         }
+    }
+
+    func pastePairingLinkFromClipboard() {
+        guard let text = UIPasteboard.general.string?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !text.isEmpty
+        else {
+            pairingErrorMessage = "클립보드에 복사된 초대 링크가 없습니다. Mac에서 [초대 링크 복사]를 누른 뒤 다시 시도해 주세요."
+            return
+        }
+        applyPairingLink(text)
+    }
+
+    func confirmPairingWithFaceID() {
+        guard let invite = parsedInvite else {
+            pairingErrorMessage = "먼저 QR 코드를 스캔하거나 초대 링크를 입력해 주세요."
+            return
+        }
+        if invite.isExpired() {
+            parsedInvite = nil
+            pairingSASCode = nil
+            pairingErrorMessage = PairingInviteParseError.expired(expiredAt: invite.expiresAt).userMessage
+            return
+        }
+        authenticateWithFaceID(reason: "\(invite.hostDisplayName)와(과) 기기 연결 완료") {
+            do {
+                _ = try self.deviceKeyProvider.publicKeyX963()
+                let now = Date()
+                self.isDevicePaired = true
+                self.pairedMacName = invite.hostDisplayName
+                self.pairedHostDNS = invite.hostDNSName
+                self.pairedAt = now
+                self.defaults.set(invite.hostDisplayName, forKey: DefaultsKey.pairedMacName)
+                self.defaults.set(invite.hostDNSName, forKey: DefaultsKey.pairedHostDNS)
+                self.defaults.set(now, forKey: DefaultsKey.pairedAt)
+                self.pairingErrorMessage = nil
+                self.parsedInvite = nil
+                self.pairingSASCode = nil
+                self.pairingLinkInput = ""
+                self.setBanner(.success, "'\(invite.hostDisplayName)' 등록이 완료되었습니다.")
+            } catch {
+                self.pairingErrorMessage = "기기 보안 키 등록 실패: \(error.localizedDescription)"
+            }
+        }
+    }
+
+    func disconnectPairedMac() {
+        let previousName = pairedMacName ?? "Mac"
+        isDevicePaired = false
+        pairedMacName = nil
+        pairedHostDNS = nil
+        pairedAt = nil
+        defaults.removeObject(forKey: DefaultsKey.pairedMacName)
+        defaults.removeObject(forKey: DefaultsKey.pairedHostDNS)
+        defaults.removeObject(forKey: DefaultsKey.pairedAt)
+        clearPairingDraft()
+        setBanner(.info, "'\(previousName)' 연결을 해제했습니다.")
+    }
+
+    func clearPairingDraft() {
+        pairingLinkInput = ""
+        parsedInvite = nil
+        pairingSASCode = nil
+        pairingErrorMessage = nil
     }
 }
 
@@ -256,20 +479,28 @@ struct KCSecretIOSApp: App {
 
     var body: some Scene {
         WindowGroup {
-            if !model.isUnlocked {
-                LockScreenView(model: model)
-            } else {
-                TabView {
-                    ApprovalInboxView(model: model)
-                        .tabItem { Label("Approvals", systemImage: "checkmark.shield.fill") }
-                        .badge(model.incomingApprovals.count)
+            Group {
+                if !model.isUnlocked {
+                    LockScreenView(model: model)
+                } else {
+                    TabView(selection: $model.selectedTab) {
+                        IOSVaultView(model: model)
+                            .tabItem { Label("보관함", systemImage: "key.fill") }
+                            .tag(IOSAppTab.vault)
 
-                    IOSVaultView(model: model)
-                        .tabItem { Label("Vault", systemImage: "key.fill") }
+                        ApprovalInboxView(model: model)
+                            .tabItem { Label("승인", systemImage: "checkmark.shield.fill") }
+                            .badge(model.incomingApprovals.count)
+                            .tag(IOSAppTab.approvals)
 
-                    PairingSettingsView(model: model)
-                        .tabItem { Label("Pairing", systemImage: "qrcode") }
+                        PairingSettingsView(model: model)
+                            .tabItem { Label("Mac 연결", systemImage: "qrcode") }
+                            .tag(IOSAppTab.pairing)
+                    }
                 }
+            }
+            .onOpenURL { url in
+                model.handleIncomingURL(url)
             }
         }
     }

@@ -72,6 +72,9 @@ let package = Package(
                 "KcSecretStorage",
                 "KcSecretProtocol",
                 "KcSecretMacRuntime",
+            ],
+            resources: [
+                .process("Resources"),
             ]
         ),
         .testTarget(

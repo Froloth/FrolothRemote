@@ -12,12 +12,9 @@ struct MenuBarPopoverView: View {
             headerBar
 
             if let banner = model.statusBanner {
-                Text(banner)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(8)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .background(.quaternary, in: RoundedRectangle(cornerRadius: 8))
+                MacStatusBannerView(banner: banner) {
+                    model.dismissBanner()
+                }
             }
 
             if !model.pendingApprovals.isEmpty {
@@ -39,24 +36,57 @@ struct MenuBarPopoverView: View {
         .onAppear { model.refresh() }
     }
 
+    private var remoteStatusText: String {
+        switch model.swiftailSnapshot.state {
+        case .running:
+            return "원격 연결 켜짐"
+        case .starting:
+            return "원격 연결 시작 중..."
+        case .needsLogin, .needsMachineAuth:
+            return "원격 연결 인증 필요"
+        case .stopped:
+            return "원격 연결 꺼짐"
+        case .failed:
+            return "원격 연결 오류"
+        }
+    }
+
     private var headerBar: some View {
-        HStack {
-            Image(systemName: model.isUnlocked ? "lock.open.fill" : "lock.fill")
-                .foregroundStyle(model.isUnlocked ? .green : .orange)
+        HStack(spacing: 10) {
+            if let icon = KCSecretMacBrandIcon.nsImage {
+                Image(nsImage: icon)
+                    .resizable()
+                    .frame(width: 30, height: 30)
+                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+            } else {
+                Image(systemName: model.isUnlocked ? "lock.open.fill" : "lock.fill")
+                    .foregroundStyle(model.isUnlocked ? .green : .orange)
+            }
+
             VStack(alignment: .leading, spacing: 2) {
-                Text("kc-secret")
-                    .font(.headline)
-                Text(model.swiftailSnapshot.state == .running ? "Swiftail: \(model.swiftailSnapshot.fqdn ?? "connected")" : "Swiftail: \(model.swiftailSnapshot.state.rawValue)")
+                HStack(spacing: 5) {
+                    Text("kc-secret")
+                        .font(.headline)
+                    Label(
+                        model.isUnlocked ? "잠금 해제됨" : "잠김",
+                        systemImage: model.isUnlocked ? "lock.open.fill" : "lock.fill"
+                    )
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(model.isUnlocked ? .green : .orange)
+                }
+                Text(remoteStatusText)
                     .font(.caption2)
                     .foregroundStyle(.secondary)
             }
+
             Spacer()
+
             if model.isUnlocked {
-                Button("Lock") { model.lock() }
+                Button("잠금") { model.lock() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             } else {
-                Button("Unlock") { model.unlock() }
+                Button("잠금 해제") { model.unlock() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
             }
@@ -65,7 +95,7 @@ struct MenuBarPopoverView: View {
 
     private var approvalSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("Pending Agent Approvals (\(model.pendingApprovals.count))", systemImage: "hand.raised.fill")
+            Label("대기 중인 승인 요청 (\(model.pendingApprovals.count))", systemImage: "hand.raised.fill")
                 .font(.subheadline.bold())
                 .foregroundStyle(.orange)
 
@@ -84,27 +114,27 @@ struct MenuBarPopoverView: View {
                         }
                     }
                     if let domain = item.request.domain, !domain.isEmpty {
-                        Label("Domain: \(domain)", systemImage: "lock.shield")
+                        Label("도메인: \(domain)", systemImage: "lock.shield")
                             .font(.caption.weight(.medium))
                     }
                     if let reason = item.request.reason, !reason.isEmpty {
-                        Text("Reason: \(reason)")
+                        Text("사유: \(reason)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     if let caller = item.request.callerProcess {
-                        Text("Caller: \(caller)")
+                        Text("요청 앱: \(caller)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
                     if let cmd = item.request.commandSummary {
-                        Text("Command: \(cmd)")
+                        Text("명령: \(cmd)")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
                     }
                     if let cwd = item.request.workingDirectory {
-                        Text("Directory: \(cwd)")
+                        Text("경로: \(cwd)")
                             .font(.caption2)
                             .foregroundStyle(.tertiary)
                             .lineLimit(1)
@@ -145,13 +175,13 @@ struct MenuBarPopoverView: View {
             Image(systemName: "touchid")
                 .font(.system(size: 36))
                 .foregroundStyle(.secondary)
-            Text("Vault Locked")
+            Text("보관함이 잠겨 있습니다")
                 .font(.headline)
-            Text("Unlock with Touch ID, Apple Watch, or your macOS system password.")
+            Text("Touch ID, Apple Watch 또는 Mac 암호로 잠금을 해제하세요.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("Unlock Vault") { model.unlock() }
+            Button("보관함 잠금 해제") { model.unlock() }
                 .buttonStyle(.borderedProminent)
             Spacer()
         }
@@ -160,14 +190,44 @@ struct MenuBarPopoverView: View {
 
     private var vaultQuickList: some View {
         VStack(alignment: .leading, spacing: 8) {
-            TextField("Search secrets, env keys, or tags...", text: $model.searchText)
+            TextField("이름, 도메인, 키 또는 태그 검색...", text: $model.searchText)
                 .textFieldStyle(.roundedBorder)
 
-            if model.filteredRecords.isEmpty {
-                Text("No matching secrets.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .padding(.vertical, 12)
+            if model.records.isEmpty {
+                VStack(spacing: 10) {
+                    Spacer(minLength: 16)
+                    Image(systemName: "key.horizontal")
+                        .font(.system(size: 28))
+                        .foregroundStyle(.secondary)
+                    Text("저장된 시크릿이 없습니다")
+                        .font(.subheadline.weight(.semibold))
+                    Text("자주 쓰는 API 키나 웹사이트 로그인을 보관함에 추가해 보세요.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .multilineTextAlignment(.center)
+                    Button {
+                        openWindowTab(0)
+                    } label: {
+                        Label("시크릿 추가하기", systemImage: "plus")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    Spacer(minLength: 16)
+                }
+                .frame(maxWidth: .infinity)
+            } else if model.filteredRecords.isEmpty {
+                VStack(spacing: 8) {
+                    Text("검색 결과가 없습니다.")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                    Button("검색 초기화") {
+                        model.searchText = ""
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 16)
             } else {
                 ScrollView {
                     LazyVStack(spacing: 6) {
@@ -176,9 +236,16 @@ struct MenuBarPopoverView: View {
                                 VStack(alignment: .leading, spacing: 2) {
                                     Text(record.title)
                                         .font(.callout.weight(.medium))
-                                    Text("\(record.maskedPreview) · \(record.policy.effectiveAuthLevel.rawValue)")
-                                        .font(.caption2.monospaced())
-                                        .foregroundStyle(.secondary)
+                                    HStack(spacing: 4) {
+                                        Text(record.maskedPreview)
+                                            .font(.caption2.monospaced())
+                                            .foregroundStyle(.secondary)
+                                        if let domain = record.domain, !domain.isEmpty {
+                                            Text("· \(domain)")
+                                                .font(.caption2)
+                                                .foregroundStyle(Color.accentColor)
+                                        }
+                                    }
                                 }
                                 Spacer()
                                 Button {
@@ -187,7 +254,7 @@ struct MenuBarPopoverView: View {
                                     Image(systemName: "doc.on.doc")
                                 }
                                 .buttonStyle(.borderless)
-                                .help("Copy (auto-clears in 30s)")
+                                .help("복사 (30초 후 자동 삭제)")
                             }
                             .padding(8)
                             .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
@@ -199,14 +266,23 @@ struct MenuBarPopoverView: View {
     }
 
     private var footerBar: some View {
-        HStack {
-            Button("Open Vault & Settings") {
-                openWindow(id: "vault-window")
-                NSApp.activate(ignoringOtherApps: true)
+        HStack(spacing: 10) {
+            Button("보관함 및 설정 열기") {
+                openWindowTab(0)
             }
             .buttonStyle(.link)
+
+            Button {
+                openWindowTab(2)
+            } label: {
+                Label("iPhone 연결", systemImage: "qrcode")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+
             Spacer()
-            Button("Quit") {
+
+            Button("종료") {
                 model.ipcServer.stop()
                 model.swiftailProvider.stop()
                 NSApp.terminate(nil)
@@ -215,5 +291,11 @@ struct MenuBarPopoverView: View {
             .foregroundStyle(.secondary)
         }
         .font(.caption)
+    }
+
+    private func openWindowTab(_ tab: Int) {
+        model.selectedWindowTab = tab
+        openWindow(id: "vault-window")
+        NSApp.activate(ignoringOtherApps: true)
     }
 }

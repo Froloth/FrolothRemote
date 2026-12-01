@@ -8,18 +8,25 @@
 
 /* Begin PBXBuildFile section */
 		0E5D46A5E4CF8A797E6B4141 /* KCSecretIOSApp.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1FC891B1060B44D6F632980D /* KCSecretIOSApp.swift */; };
+		130800627DA6DFC45DABC279 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = B571842D09152FF5ECAF2883 /* Assets.xcassets */; };
 		59FB0AEC28AA5FCD64A310CE /* KcSecretStorage in Frameworks */ = {isa = PBXBuildFile; productRef = D57AF20B5A966D55F7D2EDF7 /* KcSecretStorage */; };
 		64C77EE6DD7DD409503DDEE2 /* KcSecretCrypto in Frameworks */ = {isa = PBXBuildFile; productRef = 7C3C9328D280C7244F051DB3 /* KcSecretCrypto */; };
 		75157593B16B72A887908465 /* KcSecretProtocol in Frameworks */ = {isa = PBXBuildFile; productRef = A842EE86CDC541D5418B0E3D /* KcSecretProtocol */; };
 		75F6CDD62BC8AE1C400CF2DD /* KcSecretDomain in Frameworks */ = {isa = PBXBuildFile; productRef = 50CD0E0EF9003ABA50791C2C /* KcSecretDomain */; };
+		89E7FD24446E571B6697FEDE /* QRCodeScannerView.swift in Sources */ = {isa = PBXBuildFile; fileRef = FDA534FE62BB7EAA850D302B /* QRCodeScannerView.swift */; };
 		B5DE49AAB7306E7DC08764B3 /* KCSecretIOSViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = 87003B6CF4DB6A5F2A82A2FB /* KCSecretIOSViews.swift */; };
+		E1431E99AEF12C743B010774 /* IOSPairingHelpView.swift in Sources */ = {isa = PBXBuildFile; fileRef = ED9D7AAED150DDE95974FB55 /* IOSPairingHelpView.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		1FC891B1060B44D6F632980D /* KCSecretIOSApp.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KCSecretIOSApp.swift; sourceTree = "<group>"; };
+		207D4A42BB7F37C5F0577F5D /* Config.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; path = Config.xcconfig; sourceTree = "<group>"; };
 		87003B6CF4DB6A5F2A82A2FB /* KCSecretIOSViews.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = KCSecretIOSViews.swift; sourceTree = "<group>"; };
+		B571842D09152FF5ECAF2883 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
+		DB10E2E6BA0740FF265C7C82 /* kc-secret */ = {isa = PBXFileReference; lastKnownFileType = folder; name = "kc-secret"; path = ../..; sourceTree = SOURCE_ROOT; };
 		EC7F32D9C48BC4FC0F107564 /* KCSecretIOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = KCSecretIOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
-		EE97BC883AADA042591D01C1 /* pollock */ = {isa = PBXFileReference; lastKnownFileType = folder; name = pollock; path = ../..; sourceTree = SOURCE_ROOT; };
+		ED9D7AAED150DDE95974FB55 /* IOSPairingHelpView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = IOSPairingHelpView.swift; sourceTree = "<group>"; };
+		FDA534FE62BB7EAA850D302B /* QRCodeScannerView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = QRCodeScannerView.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -40,6 +47,8 @@
 		4C8F92A64FF7BD7B01919B6C = {
 			isa = PBXGroup;
 			children = (
+				B571842D09152FF5ECAF2883 /* Assets.xcassets */,
+				8511149E501983375DC8C0A4 /* KCSecretIOS */,
 				8102876706A72ED9E193373B /* Packages */,
 				F44832C23CD2A0148A8FF4F2 /* Sources */,
 				9989E59502338B83468220BD /* Products */,
@@ -49,9 +58,18 @@
 		8102876706A72ED9E193373B /* Packages */ = {
 			isa = PBXGroup;
 			children = (
-				EE97BC883AADA042591D01C1 /* pollock */,
+				DB10E2E6BA0740FF265C7C82 /* kc-secret */,
 			);
 			name = Packages;
+			sourceTree = "<group>";
+		};
+		8511149E501983375DC8C0A4 /* KCSecretIOS */ = {
+			isa = PBXGroup;
+			children = (
+				207D4A42BB7F37C5F0577F5D /* Config.xcconfig */,
+			);
+			name = KCSecretIOS;
+			path = .;
 			sourceTree = "<group>";
 		};
 		9989E59502338B83468220BD /* Products */ = {
@@ -65,8 +83,10 @@
 		F44832C23CD2A0148A8FF4F2 /* Sources */ = {
 			isa = PBXGroup;
 			children = (
+				ED9D7AAED150DDE95974FB55 /* IOSPairingHelpView.swift */,
 				1FC891B1060B44D6F632980D /* KCSecretIOSApp.swift */,
 				87003B6CF4DB6A5F2A82A2FB /* KCSecretIOSViews.swift */,
+				FDA534FE62BB7EAA850D302B /* QRCodeScannerView.swift */,
 			);
 			path = Sources;
 			sourceTree = "<group>";
@@ -79,6 +99,7 @@
 			buildConfigurationList = 4D9AFC30FCFDC23540773DB0 /* Build configuration list for PBXNativeTarget "KCSecretIOS" */;
 			buildPhases = (
 				FB6A961E549F249B250FD6D1 /* Sources */,
+				BCE5A8FAED1B771669C279B3 /* Resources */,
 				0FD774B1ADC24B5BA769EBF2 /* Frameworks */,
 			);
 			buildRules = (
@@ -133,13 +154,26 @@
 		};
 /* End PBXProject section */
 
+/* Begin PBXResourcesBuildPhase section */
+		BCE5A8FAED1B771669C279B3 /* Resources */ = {
+			isa = PBXResourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				130800627DA6DFC45DABC279 /* Assets.xcassets in Resources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXResourcesBuildPhase section */
+
 /* Begin PBXSourcesBuildPhase section */
 		FB6A961E549F249B250FD6D1 /* Sources */ = {
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				E1431E99AEF12C743B010774 /* IOSPairingHelpView.swift in Sources */,
 				0E5D46A5E4CF8A797E6B4141 /* KCSecretIOSApp.swift in Sources */,
 				B5DE49AAB7306E7DC08764B3 /* KCSecretIOSViews.swift in Sources */,
+				89E7FD24446E571B6697FEDE /* QRCodeScannerView.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -211,13 +245,15 @@
 		};
 		A5B8B4F0ED3132519DC9891D /* Debug */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 207D4A42BB7F37C5F0577F5D /* Config.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
-				DEVELOPMENT_TEAM = "";
+				CURRENT_PROJECT_VERSION = 4;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Scan the pairing QR code displayed on your Mac to securely link kc-secret.";
 				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authenticate with Face ID to unlock your Vault and approve Mac secret requests.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -227,8 +263,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.3.0;
-				PRODUCT_BUNDLE_IDENTIFIER = "io.kc-secret.ios";
+				MARKETING_VERSION = 0.3.1;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";
@@ -237,13 +272,15 @@
 		};
 		CFC679E346E3ECA4B184F535 /* Release */ = {
 			isa = XCBuildConfiguration;
+			baseConfigurationReference = 207D4A42BB7F37C5F0577F5D /* Config.xcconfig */;
 			buildSettings = {
 				ASSETCATALOG_COMPILER_APPICON_NAME = AppIcon;
 				CODE_SIGN_IDENTITY = "iPhone Developer";
 				CODE_SIGN_STYLE = Automatic;
-				CURRENT_PROJECT_VERSION = 3;
-				DEVELOPMENT_TEAM = "";
+				CURRENT_PROJECT_VERSION = 4;
 				GENERATE_INFOPLIST_FILE = YES;
+				INFOPLIST_FILE = Info.plist;
+				INFOPLIST_KEY_NSCameraUsageDescription = "Scan the pairing QR code displayed on your Mac to securely link kc-secret.";
 				INFOPLIST_KEY_NSFaceIDUsageDescription = "Authenticate with Face ID to unlock your Vault and approve Mac secret requests.";
 				INFOPLIST_KEY_UIApplicationSceneManifest_Generation = YES;
 				INFOPLIST_KEY_UILaunchScreen_Generation = YES;
@@ -253,8 +290,7 @@
 					"$(inherited)",
 					"@executable_path/Frameworks",
 				);
-				MARKETING_VERSION = 0.3.0;
-				PRODUCT_BUNDLE_IDENTIFIER = "io.kc-secret.ios";
+				MARKETING_VERSION = 0.3.1;
 				SDKROOT = iphoneos;
 				SWIFT_VERSION = 6.0;
 				TARGETED_DEVICE_FAMILY = "1,2";

@@ -202,4 +202,61 @@ struct Phase4IOSAndSyncTests {
         #expect(parsed["ok"] as? Bool == true)
         #expect(parsed["skill_path"] as? String == "skills/kc-secret/SKILL.md")
     }
+
+    @Test("PairingInviteCodec round-trips invite links, matches 6-digit SAS, and rejects expired or malformed links")
+    func pairingInviteCodecAndValidation() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let macKey = E2EEChannelCrypto.generateKeyPair().publicKey.rawRepresentation
+        let invite = PairingInvitePayload(
+            hostDisplayName: "Studio Mac",
+            hostDNSName: "kc-secret-mac.tailnet.ts.net",
+            hostE2EEPublicKey: macKey,
+            issuedAt: now,
+            expiresAt: now.addingTimeInterval(300)
+        )
+
+        let link = try PairingInviteCodec.encode(invite)
+        #expect(link.hasPrefix("kc-secret://pair#"))
+
+        // Round-trip with surrounding whitespace (clipboard copy/paste)
+        let decoded = try PairingInviteCodec.decode("  \n\(link)\n  ", now: now.addingTimeInterval(60))
+        #expect(decoded.pairingID == invite.pairingID)
+        #expect(decoded.hostDisplayName == "Studio Mac")
+        #expect(decoded.hostDNSName == "kc-secret-mac.tailnet.ts.net")
+        #expect(decoded.hostE2EEPublicKey == macKey)
+        #expect(decoded.sasCode == invite.sasCode)
+        #expect(decoded.sasCode.count == 6)
+        #expect(decoded.formattedSASCode.count == 7)
+        #expect(decoded.formattedSASCode.contains(" "))
+
+        // Expired link rejected with user-friendly message
+        #expect(throws: PairingInviteParseError.expired(expiredAt: invite.expiresAt)) {
+            _ = try PairingInviteCodec.decode(link, now: now.addingTimeInterval(301))
+        }
+
+        // Empty, wrong scheme, missing payload, corrupted payload
+        #expect(throws: PairingInviteParseError.emptyInput) {
+            _ = try PairingInviteCodec.decode("   ", now: now)
+        }
+        #expect(throws: PairingInviteParseError.unsupportedScheme("https")) {
+            _ = try PairingInviteCodec.decode("https://example.com#abc", now: now)
+        }
+        #expect(throws: PairingInviteParseError.missingPayload) {
+            _ = try PairingInviteCodec.decode("kc-secret://pair", now: now)
+        }
+        #expect(throws: PairingInviteParseError.corruptedPayload) {
+            _ = try PairingInviteCodec.decode("kc-secret://pair#not-valid-json", now: now)
+        }
+    }
+
+    @Test("PairingHelpGuide provides 4-step checklist and troubleshooting FAQs")
+    func pairingHelpGuideCompleteness() {
+        #expect(PairingHelpGuide.steps.count == 4)
+        #expect(PairingHelpGuide.steps.map(\.number) == [1, 2, 3, 4])
+        #expect(PairingHelpGuide.faqs.count == 3)
+        let combinedFAQ = PairingHelpGuide.faqs.map { "\($0.question) \($0.answer)" }.joined(separator: " ")
+        #expect(combinedFAQ.contains("Tailscale"))
+        #expect(combinedFAQ.contains("카메라"))
+        #expect(combinedFAQ.contains("만료"))
+    }
 }

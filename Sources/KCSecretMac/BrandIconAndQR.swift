@@ -1,0 +1,74 @@
+import AppKit
+import CoreGraphics
+import CoreImage
+import Foundation
+
+enum KCSecretMacBrandIcon {
+    static var nsImage: NSImage? {
+        if let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        if let url = Bundle.module.url(forResource: "AppIcon", withExtension: "icns"),
+           let img = NSImage(contentsOf: url) {
+            return img
+        }
+        return nil
+    }
+
+    @MainActor
+    static func applyApplicationIcon() {
+        if let icon = nsImage {
+            NSApp.applicationIconImage = icon
+        }
+    }
+}
+
+enum PairingQRCodeRenderer {
+    /// Renders a high-contrast QR code with a generous white quiet zone for reliable iPhone scanning.
+    static func render(text: String, pixelSize: Int = 512, quietZoneModules: Int = 4) -> CGImage? {
+        guard let data = text.data(using: .utf8),
+              let filter = CIFilter(name: "CIQRCodeGenerator")
+        else {
+            return nil
+        }
+        filter.setValue(data, forKey: "inputMessage")
+        filter.setValue("M", forKey: "inputCorrectionLevel")
+
+        guard let outputImage = filter.outputImage else { return nil }
+        let rawExtent = outputImage.extent.integral
+        guard rawExtent.width > 0, rawExtent.height > 0 else { return nil }
+
+        let ciContext = CIContext(options: [.useSoftwareRenderer: false])
+        guard let rawCG = ciContext.createCGImage(outputImage, from: rawExtent) else {
+            return nil
+        }
+
+        let modules = Int(rawExtent.width)
+        let totalModules = modules + quietZoneModules * 2
+        let scale = max(1, pixelSize / max(1, totalModules))
+        let canvasSize = totalModules * scale
+        let qrSize = modules * scale
+        let offset = quietZoneModules * scale
+
+        let cs = CGColorSpaceCreateDeviceRGB()
+        guard let ctx = CGContext(
+            data: nil,
+            width: canvasSize,
+            height: canvasSize,
+            bitsPerComponent: 8,
+            bytesPerRow: 0,
+            space: cs,
+            bitmapInfo: CGImageAlphaInfo.noneSkipLast.rawValue
+        ) else {
+            return nil
+        }
+
+        ctx.setFillColor(CGColor(red: 1, green: 1, blue: 1, alpha: 1))
+        ctx.fill(CGRect(x: 0, y: 0, width: canvasSize, height: canvasSize))
+
+        ctx.interpolationQuality = .none
+        ctx.draw(rawCG, in: CGRect(x: offset, y: offset, width: qrSize, height: qrSize))
+        return ctx.makeImage()
+    }
+}
