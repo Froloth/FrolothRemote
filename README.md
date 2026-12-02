@@ -1,100 +1,62 @@
 # kc-secret
 
-`kc-secret` v2 is an **Agent-First, Multi-Device Secret Vault & Secure Handoff Service** for macOS, iOS, and AI coding agents.
+`kc-secret` v3 is an **Any-One-Device-Wins, Zero-Plaintext Secret Broker & Multi-Device Vault** across macOS, iPhone/iPad, Apple Watch, WebAuthn Passkeys, AI coding agents (CLI & MCP), and human recipients.
 
-It combines:
-- **`kc-secret` CLI**: Injects secrets into child processes via env vars, anonymous pipe FDs, or stdin with real-time `[REDACTED]` output filtering and structured `--json` agent contracts.
-- **`KCSecretMac` (macOS Menu Bar App)**: Native SwiftUI `MenuBarExtra` vault manager, real-time Touch ID / Apple Watch / macOS system password approval cards, same-UID `0600` Unix Domain Socket IPC daemon, and in-process [`Swiftail`](https://github.com/oozoofrog/Swiftail) tailnet node.
-- **`KCSecretIOS` (iOS Native App)**: Native SwiftUI iPhone app (`Apps/KCSecretIOS`) with Face ID unlock, encrypted Vault, Secure Enclave P-256 device pairing (`SwiftailPairing` + 6-digit SAS), one-tap remote Mac approvals, and optional CloudKit Private DB E2EE sync.
+## Core Architecture
 
-## Security Model & Invariants
+1. **Any-One-Device-Wins Multi-Device Approval (`ApprovalArbiter` + `HybridApprovalOrchestrator`)**:
+   - Broadcasts simultaneous approval prompts across same-Apple-Account devices (`KCSecretMac`, `KCSecretIOS`, multi-Mac, standalone `KCSecretWatch`, and live WebAuthn Passkey sessions) over **CloudKit Private DB** (`VaultZone` + `ApprovalRelayZone`, `.ifServerRecordUnchanged` atomic CAS, APNs/NSE) and **Swiftail** P2P.
+   - The first cryptographically valid P-256 hardware-signed terminal decision (`approve` / `deny`) wins immediately, dismisses all losing devices, and ignores late arrivals.
+   - Short-lived session caching is scoped by `(callerIdentityDigest, action, domain, command)` and enabled ONLY by explicit approval-card opt-in (disabled automatically for `.strict`, `--once`, `Sealed Drop`, and shell/interpreter invocations).
 
-1. **Zero Secret Exposure to Agents**: CLI never accepts raw secrets in `argv` or piped `--stdin`, never writes plaintext secrets to disk or temp files, and never prints secret values in stdout, stderr, `--json` output, or audit logs.
-2. **Real-Time `[REDACTED]` Stream Filtering**: `RedactingProcessExecutor` launches child processes via `posix_spawnp` (`POSIX_SPAWN_CLOEXEC_DEFAULT`), zeroizes injected environment buffers with `memset_s`, and streams stdout/stderr through `StreamRedactor` across arbitrary chunk boundaries.
-3. **Envelope-Encrypted Vault**: Each secret is encrypted with a per-item random 256-bit DEK (AES-256-GCM + AAD binding) wrapped by a Keychain-stored 256-bit Master Key. `list`, `status`, and `metadata()` never decrypt secret payloads.
-4. **Local + Remote Owner Approval**:
-   - **Local Mac**: `LocalAuthentication` (`LAPolicy.deviceOwnerAuthentication` — Touch ID / Apple Watch / macOS login password). Standard keys support a 5-minute session cache; `--once` and `.strict` keys always require fresh approval.
-   - **Remote iPhone / Browser**: In-process `Swiftail` (WireGuard + DERP + MagicDNS + `SwiftailCertificates` ACME `ts.net` HTTPS + `SwiftailLoopback`) with Secure Enclave P-256 device keys or WebAuthn FIDO2 Passkeys (ES256/CBOR/COSE) and URL `#pk=` fragment-pinned X25519 E2EE.
-   - **Optional Remote macOS System Password Fallback**: **OFF by default**. When opted-in via `KCSecretMac` Settings, enforces E2EE transport, OpenDirectory verification, `memset_s` zeroization, exponential backoff (2s → 5s → 15s → 30s), and a 15-minute global lockout after 5 consecutive failures (clearable early only via local Mac Touch ID).
-   - **Legacy TOTP (`kc-secret auth`)**: Deprecated in v2 in favor of Passkey, iPhone Device Key, and macOS system authentication.
+2. **Zero-Key-When-Locked (`HPKEDEKCrypto` + UUID Keyring)**:
+   - Master keys sync via iCloud Keychain (`kSecAttrSynchronizable`) using an append-only UUID keyring (`vault-mk.<keyID>`).
+   - While a Mac is locked, cached master keys are evicted (`evictCachedKeys()`) and active leases are revoked.
+   - When approved remotely while locked, the authenticating iPhone/iPad/Watch unwraps **only** the requested item's 32-byte DEK, seals it with **RFC 9180 HPKE** (`Curve25519_HKDF_SHA256`, `HKDF_SHA256`, `AES_GCM_256`) to the Mac's per-request ephemeral X25519 public key, and binds the WYSIWYS canonical request transcript.
 
-## Requirements
+3. **Zero-Plaintext Agent Delivery (`DaemonService` Broker + Capability Leases + MCP)**:
+   - CLI ↔ Daemon IPC uses `0700`/`0600` Unix Domain Sockets with `lstat` symlink protection and bidirectional **`LOCAL_PEERTOKEN` (`audit_token_t`) + `SecCodeCopyGuestWithAttributes` + process lineage** mutual authentication.
+   - **`kc-secret run`** executes subprocesses inside the broker daemon and returns only `[REDACTED]` stdout/stderr. Plaintext secrets never cross `ipc.sock`.
+   - **Capability Leases** (`issue`, `delegate`, `revoke`, `exec`, `http`) issue opaque `lease_id` handles with monotonic `ContinuousClock` TTLs, atomic parent-budget debiting on delegation, and cascading subtree revocation.
+   - **`kc-secret mcp`** runs a JSON-RPC 2.0 stdio MCP server exposing 9 zero-plaintext tools (`list_secrets`, `secret_status`, `request_secret_from_owner`, `request_lease`, `delegate_lease`, `revoke_lease`, `http_request_with_lease`, `exec_with_lease`, `create_sealed_drop`).
+   - **Fail-Closed CLI**: Refuses unbrokered execution when `KCSecretMac` is unreachable (`exit 8`) unless explicitly opted in with `--standalone-local` + mandatory `LocalAuthentication`.
 
-- **macOS 15+** / **iOS 18+**
-- **Swift 6.0+** toolchain (Xcode 16+)
+4. **`login.keychain-db` Bridge & E2EE Sealed Drops**:
+   - Allowlisted `login.keychain-db` items mirror into the E2EE Vault while unlocked (`kSecReturnAttributes` zero-popup drift detection; completely blocked when Mac is locked).
+   - 1-time E2EE Sealed Drops (`external_human_link` preview-safe `GET` + atomic single-consume `POST /drop/<id>/claim` with URL `#k=` fragment keys, and `known_peer_hpke`) allow sharing outside the local broker—including standalone from iPhone while Mac is offline.
 
-## Build & Test
+5. **Cross-Platform Targets (`Packages/KcSecretShared` + `Apps/`)**:
+   - **`Packages/KcSecretShared`**: Zero-dependency shared Swift package targeting **macOS 15+**, **iOS 18+**, and **watchOS 11+** (`KcSecretDomain`, `KcSecretCrypto`, `KcSecretStorage`, `KcSecretProtocol`).
+   - **`Apps/KCSecret/KCSecret.xcodeproj`** (unified Xcode JSON project, `project.xcproj`) contains all app targets:
+     - **`KCSecretMac`**: Signed macOS menu-bar `.app` bundle (Multi-Mac cross-approval, Vault manager, `login.keychain-db` bridge, Capability Lease controls, Swiftail & live WebAuthn HTTP server).
+     - **`KCSecretIOS`**: iPhone/iPad app (`TARGETED_DEVICE_FAMILY = 1,2`) bundling `KCSecretNSE` (`UNNotificationServiceExtension` with locked-keychain `-25308` fallback), embedded standalone-capable `KCSecretWatch` (`watchOS 11+`, `WKRunsIndependentlyOfCompanionApp = true`, `CloudKit` + bidirectional `WCSession`), and offline Sealed Drop creation.
 
-```sh
-# Run full unit & integration test suite
-swift test
+## Requirements & OSS Clean Build
 
-# Build release binaries (kc-secret CLI + KCSecretMac menu bar app)
-swift build -c release
+- **macOS 15+** / **iOS 18+** / **watchOS 11+**
+- **Swift 6.0+** toolchain (Xcode with JSON `project.xcproj` support)
 
-# Optional: build KCSecretIOS for iOS 18+ Simulator
-xcodebuild -project Apps/KCSecretIOS/KCSecretIOS.xcodeproj \
-  -scheme KCSecretIOS \
-  -destination 'generic/platform=iOS Simulator' \
-  CODE_SIGNING_ALLOWED=NO build
-```
-
-For signed iOS device builds, copy `Apps/KCSecretIOS/Config.xcconfig.example` to `Apps/KCSecretIOS/Config.xcconfig` and fill in your own Apple Developer Team ID.
-
-## Quick Start
-
-### 1. Diagnostics & v0.1 Migration
+Every OSS build works out of the box with zero personal Apple Developer Team IDs via `Base.xcconfig` (`Apps/KCSecret/Config.xcconfig` is gitignored):
 
 ```sh
-kc-secret doctor --json
-kc-secret migrate          # Migrate legacy v0.1 Keychain items into the v2 encrypted Vault
+# 1. Build cross-platform shared package (macOS / iOS / watchOS)
+swift build --package-path Packages/KcSecretShared
+
+# 2. Run full SwiftPM test suite & build CLI + KCSecretMac targets
+swift build && swift test
+
+# 3. Build unified Xcode project targets (no personal Team ID required on Simulator/unsigned macOS)
+xcodebuild -project Apps/KCSecret/KCSecret.xcodeproj -scheme KCSecretMac -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
+
+xcodebuild -project Apps/KCSecret/KCSecret.xcodeproj -scheme KCSecretIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+xcodebuild -project Apps/KCSecret/KCSecret.xcodeproj -scheme KCSecretWatch -destination 'generic/platform=watchOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
-### 2. Local & Remote Secret Entry
+For signed hardware deployment with personal iCloud Keychain & CloudKit entitlements, copy `Apps/KCSecret/Config.xcconfig.example` to `Apps/KCSecret/Config.xcconfig` (gitignored) and set `DEVELOPMENT_TEAM` and the bundle IDs.
 
-```sh
-# Native macOS secure prompt (or KCSecretMac menu bar app when running)
-kc-secret request OPENAI_API_KEY --gui --reason "Run local integration tests"
+## Agent Discovery
 
-# Ephemeral one-time secret with 5-minute TTL
-kc-secret request DEPLOY_TOKEN --gui --ttl 300 --once --reason "Single release upload"
-
-# Remote E2EE Passkey handoff over Swiftail
-kc-secret request DEPLOY_TOKEN --remote --json --reason "Approve remote deploy"
-
-# Interactive no-echo TTY prompt or clipboard import
-kc-secret set GEMINI_API_KEY
-kc-secret import-clipboard GEMINI_API_KEY --prefix AIza
-```
-
-### 3. Secret Delivery (`kc-secret run`)
-
-```sh
-# Inject as environment variables
-kc-secret run -k OPENAI_API_KEY -- swift test
-kc-secret run --env API_TOKEN=MY_API_KEY -- your-cli --flag
-
-# Inject via anonymous read-only pipe FD (no temp files)
-kc-secret run --fd SECRET_FD=MY_TOKEN -- sh -c 'my-tool --token-file "/dev/fd/$SECRET_FD"'
-
-# Inject via child stdin pipe
-kc-secret run --stdin-secret MY_TOKEN -- my-tool --token-stdin
-
-# Request remote iPhone Face ID / Passkey unlock
-kc-secret run --remote --json -k DEPLOY_TOKEN -- ./deploy.sh
-```
-
-### 4. Agent-First Integration
-
-AI coding agents can self-discover the CLI contract via:
-```sh
-kc-secret agent-guide --json
-```
-Or load the bundled agent skill at [skills/kc-secret/SKILL.md](skills/kc-secret/SKILL.md).
-
-## Architecture
-
-See [docs/v2-architecture-design.md](docs/v2-architecture-design.md) for the full v2 architecture, SwiftPM module boundaries (`KcSecretDomain`, `KcSecretCrypto`, `KcSecretStorage`, `KcSecretProtocol`, `KcSecretMacRuntime`, `KcSecretCore`), and security model.
+Run `kc-secret agent-guide --json` or load [skills/kc-secret/SKILL.md](skills/kc-secret/SKILL.md).
 
 ## License
 

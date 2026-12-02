@@ -519,7 +519,7 @@ struct WebDeliveryTests {
             username: "tester"
         )
         let output = CapturedOutput()
-        let runner = AppRunner(store: store, output: output)
+        let runner = AppRunner(store: store, output: output, authorizer: RecordingAuthorizer())
 
         let code = runner.run(arguments: [
             "web-login",
@@ -576,7 +576,7 @@ struct WebDeliveryTests {
 
         // 1. Cross-domain redirect blocked with exit 2
         let redirectOut = CapturedOutput()
-        let runner1 = AppRunner(store: store, output: redirectOut)
+        let runner1 = AppRunner(store: store, output: redirectOut, authorizer: RecordingAuthorizer())
         let redirectCode = runner1.run(arguments: [
             "web-login",
             "--domain", "127.0.0.1",
@@ -591,7 +591,7 @@ struct WebDeliveryTests {
 
         // 2. Expired session returns session_expired
         let expiredOut = CapturedOutput()
-        let runner2 = AppRunner(store: store, output: expiredOut)
+        let runner2 = AppRunner(store: store, output: expiredOut, authorizer: RecordingAuthorizer())
         let expiredCode = runner2.run(arguments: [
             "web-request",
             "--session", "SITE_SESS",

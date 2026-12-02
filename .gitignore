@@ -1,5 +1,9 @@
 .build/
+.swiftpm/
 .DS_Store
-Apps/KCSecretIOS/Config.xcconfig
-Apps/KCSecretIOS/Build/
+Apps/*/Config.xcconfig
+Apps/*/Build/
+Apps/*/*.xcodeproj/xcuserdata/
+Apps/*/*.xcodeproj/project.xcworkspace/xcuserdata/
+Apps/*/*.xcodeproj/project.xcworkspace/xcshareddata/swiftpm/
 

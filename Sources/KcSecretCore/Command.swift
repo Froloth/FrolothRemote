@@ -1,4 +1,6 @@
 import Foundation
+import KcSecretDomain
+import KcSecretProtocol
 
 public struct EnvSecretBinding: Equatable, Sendable {
     public let envVar: String
@@ -61,6 +63,7 @@ public struct WebLoginCommand: Equatable, Sendable {
     public let allowInsecureLoopback: Bool
     public let dryRun: Bool
     public let jsonOutput: Bool
+    public let standaloneLocal: Bool
 
     public init(
         domain: String,
@@ -76,7 +79,8 @@ public struct WebLoginCommand: Equatable, Sendable {
         preferRemote: Bool = false,
         allowInsecureLoopback: Bool = false,
         dryRun: Bool = false,
-        jsonOutput: Bool = false
+        jsonOutput: Bool = false,
+        standaloneLocal: Bool = false
     ) {
         self.domain = domain
         self.keyName = keyName
@@ -92,6 +96,7 @@ public struct WebLoginCommand: Equatable, Sendable {
         self.allowInsecureLoopback = allowInsecureLoopback
         self.dryRun = dryRun
         self.jsonOutput = jsonOutput
+        self.standaloneLocal = standaloneLocal
     }
 }
 
@@ -110,6 +115,7 @@ public struct WebRequestCommand: Equatable, Sendable {
     public let allowInsecureLoopback: Bool
     public let dryRun: Bool
     public let jsonOutput: Bool
+    public let standaloneLocal: Bool
 
     public init(
         sessionKey: String,
@@ -125,7 +131,8 @@ public struct WebRequestCommand: Equatable, Sendable {
         preferRemote: Bool = false,
         allowInsecureLoopback: Bool = false,
         dryRun: Bool = false,
-        jsonOutput: Bool = false
+        jsonOutput: Bool = false,
+        standaloneLocal: Bool = false
     ) {
         self.sessionKey = sessionKey
         self.domain = domain
@@ -141,7 +148,73 @@ public struct WebRequestCommand: Equatable, Sendable {
         self.allowInsecureLoopback = allowInsecureLoopback
         self.dryRun = dryRun
         self.jsonOutput = jsonOutput
+        self.standaloneLocal = standaloneLocal
     }
+}
+
+public enum LeaseSubcommand: Equatable, Sendable {
+    case issue(
+        keys: [String],
+        actions: [CapabilityActionKind],
+        maxUses: Int,
+        ttlSeconds: Int,
+        maxDepth: Int,
+        recipientDigest: String?,
+        reason: String?,
+        preferRemote: Bool,
+        jsonOutput: Bool
+    )
+    case delegate(
+        parentLeaseID: UUID,
+        keys: [String],
+        actions: [CapabilityActionKind],
+        uses: Int,
+        ttlSeconds: Int?,
+        toHolderDigest: String?,
+        jsonOutput: Bool
+    )
+    case revoke(leaseID: UUID, jsonOutput: Bool)
+    case exec(
+        leaseID: UUID,
+        envBindings: [EnvSecretBinding],
+        fdBindings: [FDSecretBinding],
+        stdinKey: String?,
+        command: String,
+        arguments: [String],
+        jsonOutput: Bool
+    )
+    case http(
+        leaseID: UUID,
+        keyName: String,
+        domain: String,
+        method: String,
+        url: String,
+        headerName: String?,
+        bearer: Bool,
+        body: String?,
+        allowInsecureLoopback: Bool,
+        jsonOutput: Bool
+    )
+}
+
+public enum DropSubcommand: Equatable, Sendable {
+    case create(
+        keyName: String,
+        mode: SealedDropMode,
+        recipientPublicKeyBase64: String?,
+        recipientHint: String?,
+        ttlSeconds: Int,
+        reason: String?,
+        preferRemote: Bool,
+        jsonOutput: Bool
+    )
+}
+
+public enum BridgeSubcommand: Equatable, Sendable {
+    case list(jsonOutput: Bool)
+    case enroll(vaultKeyName: String, service: String, account: String, itemClass: String, jsonOutput: Bool)
+    case remove(vaultKeyName: String, jsonOutput: Bool)
+    case syncDrift(jsonOutput: Bool)
 }
 
 public enum CLICommand: Equatable, Sendable {
@@ -209,6 +282,19 @@ public enum CLICommand: Equatable, Sendable {
         arguments: [String],
         jsonOutput: Bool
     )
+    case runStandaloneLocal(
+        envBindings: [EnvSecretBinding],
+        fdBindings: [FDSecretBinding],
+        stdinKey: String?,
+        command: String,
+        arguments: [String],
+        preferRemote: Bool,
+        jsonOutput: Bool
+    )
+    case mcp
+    case lease(LeaseSubcommand)
+    case drop(DropSubcommand)
+    case bridge(BridgeSubcommand)
     case webLogin(WebLoginCommand)
     case webRequest(WebRequestCommand)
     case status(keyName: String)
@@ -310,9 +396,17 @@ public enum CLIParser {
       kc-secret remote-request <KEY_NAME> [--reason <TEXT>] [--domain <HOST>] [--username <USER>] [--ttl <SEC>] [--once] [--timeout <SEC>] [--port <PORT>] [--public-url <HTTPS_URL>] [--tunnel none|cloudflared|tailscale] [--json]
       kc-secret set <KEY_NAME> [--gui] [--domain <HOST>] [--username <USER>] [--ttl <SEC>] [--once]
       kc-secret import-clipboard <KEY_NAME> [--prefix <PREFIX>] [--keep-clipboard] [--domain <HOST>] [--username <USER>] [--ttl <SEC>] [--once]
-      kc-secret run [DELIVERY OPTIONS]... -- <COMMAND> [ARGS...]
-      kc-secret web-login --domain <HOST> --key <KEY> --login-url <URL> --session <SESSION_KEY> [--user-field <F>] [--pass-field <F>] [--username <U>] [--extra <K=V>]... [--ttl <SEC>] [--remote] [--reason <TEXT>] [--dry-run] [--json]
-      kc-secret web-request --session <SESSION_KEY> --domain <HOST> --url <URL> [--method <METHOD>] [--form <K=V>]... [--form-file <K=PATH>]... [--header <K:V>]... [--remote] [--reason <TEXT>] [--dry-run] [--json]
+      kc-secret run [DELIVERY OPTIONS]... [--standalone-local] -- <COMMAND> [ARGS...]
+      kc-secret lease issue --keys <K1,K2> (--exec <PATH>... | --http-domain <HOST>...) [--allow-shell] [--uses <N>] [--ttl <SEC>] [--max-depth <N>] [--reason <TEXT>] [--json]
+      kc-secret lease delegate <PARENT_UUID> --keys <K1,...> (--exec <PATH>... | --http-domain <HOST>...) [--uses <N>] [--ttl <SEC>] [--to <DIGEST>] [--json]
+      kc-secret lease revoke <UUID> [--json]
+      kc-secret lease exec <UUID> [DELIVERY OPTIONS]... -- <COMMAND> [ARGS...]
+      kc-secret lease http <UUID> --key <KEY> --domain <HOST> --url <URL> [--method <METHOD>] [--header-name <H>] [--raw-header] [--body <DATA>] [--json]
+      kc-secret drop create <KEY_NAME> [--mode link|peer] [--recipient-key <B64>] [--hint <TEXT>] [--ttl <SEC>] [--reason <TEXT>] [--json]
+      kc-secret bridge (list | enroll --key <VAULT_KEY> --service <SVC> --account <ACCT> [--class genp|inet] | remove --key <VAULT_KEY> | sync-drift) [--json]
+      kc-secret mcp
+      kc-secret web-login --domain <HOST> --key <KEY> --login-url <URL> --session <SESSION_KEY> [--user-field <F>] [--pass-field <F>] [--username <U>] [--extra <K=V>]... [--ttl <SEC>] [--remote] [--standalone-local] [--reason <TEXT>] [--dry-run] [--json]
+      kc-secret web-request --session <SESSION_KEY> --domain <HOST> --url <URL> [--method <METHOD>] [--form <K=V>]... [--form-file <K=PATH>]... [--header <K:V>]... [--remote] [--standalone-local] [--reason <TEXT>] [--dry-run] [--json]
       kc-secret status <KEY_NAME> [--json]
       kc-secret list [--json]
       kc-secret delete <KEY_NAME>
@@ -372,6 +466,14 @@ public enum CLIParser {
             return try parseRemoteRequest(rest)
         case "run":
             return try parseRun(rest)
+        case "mcp":
+            return .mcp
+        case "lease":
+            return try parseLease(rest)
+        case "drop":
+            return try parseDrop(rest)
+        case "bridge":
+            return try parseBridge(rest)
         case "web-login":
             return try parseWebLogin(rest)
         case "web-request":
@@ -844,6 +946,7 @@ public enum CLIParser {
         var stdinKey: String?
         var pendingSecretKey: String?
         var useRemote = false
+        var standaloneLocal = false
         var jsonOutput = false
 
         func appendEnvBinding(envVar: String, keyName: String) throws {
@@ -913,6 +1016,9 @@ public enum CLIParser {
                 return .help
             case "--remote":
                 useRemote = true
+                index += 1
+            case "--standalone-local":
+                standaloneLocal = true
                 index += 1
             case "--json":
                 jsonOutput = true
@@ -1019,6 +1125,17 @@ public enum CLIParser {
             throw CLIParseError.missingCommandAfterSeparator
         }
         let forwardedArgs = Array(commandArgs.dropFirst())
+        if standaloneLocal {
+            return .runStandaloneLocal(
+                envBindings: envBindings,
+                fdBindings: fdBindings,
+                stdinKey: stdinKey,
+                command: command,
+                arguments: forwardedArgs,
+                preferRemote: useRemote,
+                jsonOutput: jsonOutput
+            )
+        }
         if useRemote {
             return .runRemote(
                 envBindings: envBindings,
@@ -1178,6 +1295,7 @@ public enum CLIParser {
         var allowInsecureLoopback = false
         var dryRun = false
         var jsonOutput = false
+        var standaloneLocal = false
 
         var index = 0
         while index < args.count {
@@ -1187,6 +1305,9 @@ public enum CLIParser {
                 return .help
             case "--remote":
                 preferRemote = true
+                index += 1
+            case "--standalone-local":
+                standaloneLocal = true
                 index += 1
             case "--allow-insecure-loopback":
                 allowInsecureLoopback = true
@@ -1305,7 +1426,8 @@ public enum CLIParser {
             preferRemote: preferRemote,
             allowInsecureLoopback: allowInsecureLoopback,
             dryRun: dryRun,
-            jsonOutput: jsonOutput
+            jsonOutput: jsonOutput,
+            standaloneLocal: standaloneLocal
         ))
     }
 
@@ -1324,6 +1446,7 @@ public enum CLIParser {
         var allowInsecureLoopback = false
         var dryRun = false
         var jsonOutput = false
+        var standaloneLocal = false
 
         var index = 0
         while index < args.count {
@@ -1333,6 +1456,9 @@ public enum CLIParser {
                 return .help
             case "--remote":
                 preferRemote = true
+                index += 1
+            case "--standalone-local":
+                standaloneLocal = true
                 index += 1
             case "--allow-insecure-loopback":
                 allowInsecureLoopback = true
@@ -1449,8 +1575,407 @@ public enum CLIParser {
             preferRemote: preferRemote,
             allowInsecureLoopback: allowInsecureLoopback,
             dryRun: dryRun,
+            jsonOutput: jsonOutput,
+            standaloneLocal: standaloneLocal
+        ))
+    }
+
+    private static func parseLease(_ args: [String]) throws -> CLICommand {
+        guard let sub = args.first else { throw CLIParseError.missingSubcommand }
+        if sub == "--help" || sub == "-h" { return .help }
+        let rest = Array(args.dropFirst())
+
+        switch sub {
+        case "issue":
+            var keys: [String] = []
+            var execBins: [String] = []
+            var allowShell = false
+            var httpDomains: [String] = []
+            var httpMethods: [String] = []
+            var httpPaths: [String] = []
+            var maxUses = 1
+            var ttlSeconds = 300
+            var maxDepth = 0
+            var recipientDigest: String?
+            var reason: String?
+            var preferRemote = false
+            var jsonOutput = false
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                switch arg {
+                case "--help", "-h": return .help
+                case "--allow-shell": allowShell = true; idx += 1
+                case "--remote": preferRemote = true; idx += 1
+                case "--json": jsonOutput = true; idx += 1
+                case "--keys":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    for k in rest[idx + 1].split(separator: ",").map(String.init) {
+                        try validateKey(k)
+                        keys.append(k)
+                    }
+                    idx += 2
+                case "--exec":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    execBins.append(rest[idx + 1]); idx += 2
+                case "--http-domain":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    httpDomains.append(try parseDomain(rest[idx + 1])); idx += 2
+                case "--http-method":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    httpMethods.append(try parseHTTPMethod(rest[idx + 1])); idx += 2
+                case "--http-path":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    httpPaths.append(rest[idx + 1]); idx += 2
+                case "--uses":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    maxUses = try parsePositiveInt(rest[idx + 1]); idx += 2
+                case "--ttl":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    ttlSeconds = try parsePositiveInt(rest[idx + 1]); idx += 2
+                case "--max-depth":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    guard let val = Int(rest[idx + 1]), val >= 0 else { throw CLIParseError.unexpectedArgument(rest[idx + 1]) }
+                    maxDepth = val; idx += 2
+                case "--to":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    recipientDigest = rest[idx + 1]; idx += 2
+                case "--reason":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    reason = rest[idx + 1]; idx += 2
+                default:
+                    throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
+                }
+            }
+            guard !keys.isEmpty else { throw CLIParseError.missingRequiredOption("--keys", subcommand: "lease issue") }
+            var actions: [CapabilityActionKind] = []
+            if !execBins.isEmpty || allowShell { actions.append(.exec(binaryPaths: execBins, allowShell: allowShell)) }
+            if !httpDomains.isEmpty { actions.append(.httpProxy(domains: httpDomains, methods: httpMethods, pathPrefixes: httpPaths)) }
+            guard !actions.isEmpty else { throw CLIParseError.missingRequiredOption("--exec or --http-domain", subcommand: "lease issue") }
+            return .lease(.issue(
+                keys: keys,
+                actions: actions,
+                maxUses: maxUses,
+                ttlSeconds: ttlSeconds,
+                maxDepth: maxDepth,
+                recipientDigest: recipientDigest,
+                reason: reason,
+                preferRemote: preferRemote,
+                jsonOutput: jsonOutput
+            ))
+
+        case "delegate":
+            guard let idRaw = rest.first, let parentID = UUID(uuidString: idRaw) else {
+                throw CLIParseError.missingRequiredOption("<PARENT_UUID>", subcommand: "lease delegate")
+            }
+            var keys: [String] = []
+            var execBins: [String] = []
+            var allowShell = false
+            var httpDomains: [String] = []
+            var uses = 1
+            var ttlSeconds: Int?
+            var toHolder: String?
+            var jsonOutput = false
+            var idx = 1
+            while idx < rest.count {
+                let arg = rest[idx]
+                switch arg {
+                case "--help", "-h": return .help
+                case "--allow-shell": allowShell = true; idx += 1
+                case "--json": jsonOutput = true; idx += 1
+                case "--keys":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    for k in rest[idx + 1].split(separator: ",").map(String.init) {
+                        try validateKey(k)
+                        keys.append(k)
+                    }
+                    idx += 2
+                case "--exec":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    execBins.append(rest[idx + 1]); idx += 2
+                case "--http-domain":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    httpDomains.append(try parseDomain(rest[idx + 1])); idx += 2
+                case "--uses":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    uses = try parsePositiveInt(rest[idx + 1]); idx += 2
+                case "--ttl":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    ttlSeconds = try parsePositiveInt(rest[idx + 1]); idx += 2
+                case "--to":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    toHolder = rest[idx + 1]; idx += 2
+                default:
+                    throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
+                }
+            }
+            guard !keys.isEmpty else { throw CLIParseError.missingRequiredOption("--keys", subcommand: "lease delegate") }
+            var actions: [CapabilityActionKind] = []
+            if !execBins.isEmpty || allowShell { actions.append(.exec(binaryPaths: execBins, allowShell: allowShell)) }
+            if !httpDomains.isEmpty { actions.append(.httpProxy(domains: httpDomains, methods: [], pathPrefixes: [])) }
+            guard !actions.isEmpty else { throw CLIParseError.missingRequiredOption("--exec or --http-domain", subcommand: "lease delegate") }
+            return .lease(.delegate(
+                parentLeaseID: parentID,
+                keys: keys,
+                actions: actions,
+                uses: uses,
+                ttlSeconds: ttlSeconds,
+                toHolderDigest: toHolder,
+                jsonOutput: jsonOutput
+            ))
+
+        case "revoke":
+            guard let idRaw = rest.first, let leaseID = UUID(uuidString: idRaw) else {
+                throw CLIParseError.missingRequiredOption("<LEASE_UUID>", subcommand: "lease revoke")
+            }
+            let jsonOutput = rest.dropFirst().contains("--json")
+            return .lease(.revoke(leaseID: leaseID, jsonOutput: jsonOutput))
+
+        case "exec":
+            guard let idRaw = rest.first, let leaseID = UUID(uuidString: idRaw) else {
+                throw CLIParseError.missingRequiredOption("<LEASE_UUID>", subcommand: "lease exec")
+            }
+            let afterID = Array(rest.dropFirst())
+            guard let sepIdx = afterID.firstIndex(of: "--") else { throw CLIParseError.missingCommandSeparator }
+            let optArgs = Array(afterID[..<sepIdx])
+            let cmdArgs = Array(afterID[(sepIdx + 1)...])
+            guard let command = cmdArgs.first, !command.isEmpty else { throw CLIParseError.missingCommandAfterSeparator }
+
+            var envBindings: [EnvSecretBinding] = []
+            var fdBindings: [FDSecretBinding] = []
+            var stdinKey: String?
+            var jsonOutput = false
+            var idx = 0
+            while idx < optArgs.count {
+                let arg = optArgs[idx]
+                switch arg {
+                case "--json": jsonOutput = true; idx += 1
+                case "-k", "--key":
+                    guard idx + 1 < optArgs.count else { throw CLIParseError.missingOptionValue(arg) }
+                    let k = optArgs[idx + 1]; try validateKey(k)
+                    envBindings.append(EnvSecretBinding(envVar: k, keyName: k)); idx += 2
+                case "--env":
+                    guard idx + 1 < optArgs.count else { throw CLIParseError.missingOptionValue(arg) }
+                    let spec = optArgs[idx + 1]
+                    guard let eq = spec.firstIndex(of: "=") else { throw CLIParseError.invalidKeyValuePair(option: "--env", value: spec) }
+                    let v = String(spec[..<eq]); let k = String(spec[spec.index(after: eq)...])
+                    try validateKey(v); try validateKey(k)
+                    envBindings.append(EnvSecretBinding(envVar: v, keyName: k)); idx += 2
+                case "--fd":
+                    guard idx + 1 < optArgs.count else { throw CLIParseError.missingOptionValue(arg) }
+                    let spec = optArgs[idx + 1]
+                    let (v, k): (String, String) = spec.firstIndex(of: "=").map {
+                        (String(spec[..<$0]), String(spec[spec.index(after: $0)...]))
+                    } ?? ("KC_SECRET_FD_\(spec)", spec)
+                    try validateKey(v); try validateKey(k)
+                    fdBindings.append(FDSecretBinding(envVar: v, keyName: k)); idx += 2
+                case "--stdin-secret", "--stdin-key":
+                    guard idx + 1 < optArgs.count else { throw CLIParseError.missingOptionValue(arg) }
+                    let k = optArgs[idx + 1]; try validateKey(k); stdinKey = k; idx += 2
+                default:
+                    throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
+                }
+            }
+            guard !envBindings.isEmpty || !fdBindings.isEmpty || stdinKey != nil else { throw CLIParseError.missingKeysForRun }
+            return .lease(.exec(
+                leaseID: leaseID,
+                envBindings: envBindings,
+                fdBindings: fdBindings,
+                stdinKey: stdinKey,
+                command: command,
+                arguments: Array(cmdArgs.dropFirst()),
+                jsonOutput: jsonOutput
+            ))
+
+        case "http":
+            guard let idRaw = rest.first, let leaseID = UUID(uuidString: idRaw) else {
+                throw CLIParseError.missingRequiredOption("<LEASE_UUID>", subcommand: "lease http")
+            }
+            var keyName: String?
+            var domain: String?
+            var method = "GET"
+            var url: String?
+            var headerName: String? = "Authorization"
+            var bearer = true
+            var body: String?
+            var allowInsecureLoopback = false
+            var jsonOutput = false
+            var idx = 1
+            while idx < rest.count {
+                let arg = rest[idx]
+                switch arg {
+                case "--help", "-h": return .help
+                case "--raw-header": bearer = false; idx += 1
+                case "--allow-insecure-loopback": allowInsecureLoopback = true; idx += 1
+                case "--json": jsonOutput = true; idx += 1
+                case "--key", "-k":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    keyName = rest[idx + 1]; idx += 2
+                case "--domain":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    domain = try parseDomain(rest[idx + 1]); idx += 2
+                case "--method", "-X":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    method = try parseHTTPMethod(rest[idx + 1]); idx += 2
+                case "--url":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    url = rest[idx + 1]; idx += 2
+                case "--header-name":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    headerName = rest[idx + 1]; idx += 2
+                case "--body":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    body = rest[idx + 1]; idx += 2
+                default:
+                    throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
+                }
+            }
+            guard let k = keyName else { throw CLIParseError.missingRequiredOption("--key", subcommand: "lease http") }
+            try validateKey(k)
+            guard let d = domain else { throw CLIParseError.missingRequiredOption("--domain", subcommand: "lease http") }
+            guard let u = url else { throw CLIParseError.missingRequiredOption("--url", subcommand: "lease http") }
+            return .lease(.http(
+                leaseID: leaseID,
+                keyName: k,
+                domain: d,
+                method: method,
+                url: u,
+                headerName: headerName,
+                bearer: bearer,
+                body: body,
+                allowInsecureLoopback: allowInsecureLoopback,
+                jsonOutput: jsonOutput
+            ))
+
+        default:
+            throw CLIParseError.unknownSubcommand("lease \(sub)")
+        }
+    }
+
+    private static func parseDrop(_ args: [String]) throws -> CLICommand {
+        guard let sub = args.first else { throw CLIParseError.missingSubcommand }
+        if sub == "--help" || sub == "-h" { return .help }
+        guard sub == "create" else { throw CLIParseError.unknownSubcommand("drop \(sub)") }
+        let rest = Array(args.dropFirst())
+        var keyName: String?
+        var mode: SealedDropMode = .externalHumanLink
+        var recipientPubB64: String?
+        var hint: String?
+        var ttl = 300
+        var reason: String?
+        var preferRemote = false
+        var jsonOutput = false
+        var idx = 0
+        while idx < rest.count {
+            let arg = rest[idx]
+            switch arg {
+            case "--help", "-h": return .help
+            case "--remote": preferRemote = true; idx += 1
+            case "--json": jsonOutput = true; idx += 1
+            case "--mode":
+                guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                let m = rest[idx + 1].lowercased()
+                mode = (m == "peer" || m == SealedDropMode.knownPeerHPKE.rawValue) ? .knownPeerHPKE : .externalHumanLink
+                idx += 2
+            case "--recipient-key":
+                guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                recipientPubB64 = rest[idx + 1]; idx += 2
+            case "--hint":
+                guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                hint = rest[idx + 1]; idx += 2
+            case "--ttl":
+                guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                ttl = try parsePositiveInt(rest[idx + 1]); idx += 2
+            case "--reason":
+                guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                reason = rest[idx + 1]; idx += 2
+            default:
+                if arg.hasPrefix("-") {
+                    throw CLIParseError.unknownOption(arg)
+                } else if keyName == nil {
+                    keyName = arg; idx += 1
+                } else {
+                    throw CLIParseError.unexpectedArgument(arg)
+                }
+            }
+        }
+        guard let resolvedKey = keyName else { throw CLIParseError.missingKeyName(subcommand: "drop create") }
+        try validateKey(resolvedKey)
+        return .drop(.create(
+            keyName: resolvedKey,
+            mode: mode,
+            recipientPublicKeyBase64: recipientPubB64,
+            recipientHint: hint,
+            ttlSeconds: ttl,
+            reason: reason,
+            preferRemote: preferRemote,
             jsonOutput: jsonOutput
         ))
+    }
+
+    private static func parseBridge(_ args: [String]) throws -> CLICommand {
+        guard let sub = args.first else { throw CLIParseError.missingSubcommand }
+        if sub == "--help" || sub == "-h" { return .help }
+        let rest = Array(args.dropFirst())
+        switch sub {
+        case "list":
+            return .bridge(.list(jsonOutput: rest.contains("--json")))
+        case "sync-drift":
+            return .bridge(.syncDrift(jsonOutput: rest.contains("--json")))
+        case "remove":
+            var keyName: String?
+            var jsonOutput = false
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                switch arg {
+                case "--json": jsonOutput = true; idx += 1
+                case "--key", "-k":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    keyName = rest[idx + 1]; idx += 2
+                default:
+                    if arg.hasPrefix("-") { throw CLIParseError.unknownOption(arg) }
+                    if keyName == nil { keyName = arg; idx += 1 } else { throw CLIParseError.unexpectedArgument(arg) }
+                }
+            }
+            guard let k = keyName else { throw CLIParseError.missingRequiredOption("--key", subcommand: "bridge remove") }
+            try validateKey(k)
+            return .bridge(.remove(vaultKeyName: k, jsonOutput: jsonOutput))
+        case "enroll":
+            var keyName: String?
+            var service: String?
+            var account: String?
+            var itemClass = "genp"
+            var jsonOutput = false
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                switch arg {
+                case "--json": jsonOutput = true; idx += 1
+                case "--key", "-k":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    keyName = rest[idx + 1]; idx += 2
+                case "--service":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    service = rest[idx + 1]; idx += 2
+                case "--account":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    account = rest[idx + 1]; idx += 2
+                case "--class":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    itemClass = rest[idx + 1]; idx += 2
+                default:
+                    throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
+                }
+            }
+            guard let k = keyName else { throw CLIParseError.missingRequiredOption("--key", subcommand: "bridge enroll") }
+            try validateKey(k)
+            guard let svc = service else { throw CLIParseError.missingRequiredOption("--service", subcommand: "bridge enroll") }
+            guard let acct = account else { throw CLIParseError.missingRequiredOption("--account", subcommand: "bridge enroll") }
+            return .bridge(.enroll(vaultKeyName: k, service: svc, account: acct, itemClass: itemClass, jsonOutput: jsonOutput))
+        default:
+            throw CLIParseError.unknownSubcommand("bridge \(sub)")
+        }
     }
 
     private static func parseDomain(_ raw: String) throws -> String {

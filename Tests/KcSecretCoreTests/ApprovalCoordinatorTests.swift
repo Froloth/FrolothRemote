@@ -84,6 +84,7 @@ struct ApprovalCoordinatorTests {
         let coordinator = UnlockCoordinator(
             localAuthenticator: local,
             cache: SessionApprovalCache(ttl: 300),
+            autoCacheLocalStandardAuth: true,
             now: { clock.current }
         )
 

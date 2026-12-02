@@ -140,13 +140,15 @@ public final class AppRunner {
                 username: username
             )
 
-        case let .requestRemote(keyName, reason, ttlSeconds, oneTime, jsonOutput, _, _):
+        case let .requestRemote(keyName, reason, ttlSeconds, oneTime, jsonOutput, domain, username):
             return try handleRequestRemoteV2(
                 keyName: keyName,
                 reason: reason,
                 ttlSeconds: ttlSeconds,
                 oneTime: oneTime,
-                jsonOutput: jsonOutput
+                jsonOutput: jsonOutput,
+                domain: domain,
+                username: username
             )
 
         case let .remoteRequest(
@@ -187,6 +189,7 @@ public final class AppRunner {
                 command: executable,
                 arguments: arguments,
                 preferRemote: false,
+                standaloneLocal: false,
                 jsonOutput: false
             )
 
@@ -198,8 +201,33 @@ public final class AppRunner {
                 command: executable,
                 arguments: arguments,
                 preferRemote: true,
+                standaloneLocal: false,
                 jsonOutput: jsonOutput
             )
+
+        case let .runStandaloneLocal(envBindings, fdBindings, stdinKey, executable, arguments, preferRemote, jsonOutput):
+            return try handleRun(
+                envBindings: envBindings,
+                fdBindings: fdBindings,
+                stdinKey: stdinKey,
+                command: executable,
+                arguments: arguments,
+                preferRemote: preferRemote,
+                standaloneLocal: true,
+                jsonOutput: jsonOutput
+            )
+
+        case .mcp:
+            return handleMCP()
+
+        case let .lease(sub):
+            return try handleLease(sub)
+
+        case let .drop(sub):
+            return try handleDrop(sub)
+
+        case let .bridge(sub):
+            return try handleBridge(sub)
 
         case let .webLogin(cmd):
             return try handleWebLogin(cmd)
@@ -406,6 +434,51 @@ public final class AppRunner {
         domain: String? = nil,
         username: String? = nil
     ) throws -> Int32 {
+        // Prefer iPhone Face ID / FIDO E2EE handoff via daemon when paired (no 6-digit TOTP code needed).
+        if publicURL == nil && tunnelMode == .none,
+           let daemonClient,
+           daemonClient.isDaemonReachable(),
+           let statusResp = try? daemonClient.send(IPCRequestEnvelope(method: .status)),
+           statusResp.ok,
+           statusResp.daemonStatus?.remoteUnlockAvailable == true {
+            let entryResp = try daemonClient.send(IPCRequestEnvelope(
+                method: .requestSecretEntry,
+                secretEntry: IPCSecretEntryRequest(
+                    keyName: keyName,
+                    reason: reason,
+                    ttlSeconds: ttlSeconds,
+                    oneTime: oneTime,
+                    domain: domain,
+                    username: username,
+                    preferRemote: true
+                )
+            ))
+            guard entryResp.ok, let res = entryResp.entryResult else {
+                return emitDaemonFailure(entryResp, jsonOutput: jsonOutput)
+            }
+            if jsonOutput {
+                var payload: [String: Any] = [
+                    "event": "completed",
+                    "ok": true,
+                    "key": res.keyName,
+                    "masked": res.maskedPreview,
+                    "bytes": res.byteCount,
+                    "verified_by": ApprovalAuthMethod.remoteIOSDeviceKey.rawValue,
+                    "one_time": res.policy.oneTime,
+                ]
+                if let expiresAt = res.policy.expiresAt {
+                    payload["expires_at"] = Self.formatDate(expiresAt)
+                }
+                output.writeStdout(Self.encodeJSONLine(payload))
+            } else {
+                let policySuffix = Self.formatPolicySuffix(res.policy)
+                output.writeStdout(
+                    "Saved \(res.keyName) via iPhone Face ID E2EE handoff (\(res.maskedPreview), \(res.byteCount) bytes\(policySuffix))."
+                )
+            }
+            return 0
+        }
+
         guard let totpSecret = try authStore.loadTOTPSeed(), !totpSecret.isEmpty else {
             output.writeStderr("Error: \(RemoteHandoffError.authNotConfigured.description)")
             return 1
@@ -505,10 +578,76 @@ public final class AppRunner {
         reason: String?,
         ttlSeconds: Int?,
         oneTime: Bool,
-        jsonOutput: Bool
+        jsonOutput: Bool,
+        domain: String? = nil,
+        username: String? = nil
     ) throws -> Int32 {
-        // Check daemon Swiftail endpoint or remote approval channel readiness (zero secret data).
         let daemonRunning = daemonClient?.isDaemonReachable() ?? false
+        if daemonRunning,
+           let statusResp = try? daemonClient?.send(IPCRequestEnvelope(method: .status)),
+           statusResp.ok,
+           statusResp.daemonStatus?.remoteUnlockAvailable == true,
+           let entryResp = try? daemonClient?.send(IPCRequestEnvelope(
+               method: .requestSecretEntry,
+               secretEntry: IPCSecretEntryRequest(
+                   keyName: keyName,
+                   reason: reason,
+                   ttlSeconds: ttlSeconds,
+                   oneTime: oneTime,
+                   domain: domain,
+                   username: username,
+                   preferRemote: true
+               )
+           )),
+           entryResp.ok, let res = entryResp.entryResult {
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "event": ApprovalEventKind.granted.rawValue,
+                    "key": res.keyName,
+                    "completed": true,
+                    "masked": res.maskedPreview,
+                    "bytes": res.byteCount,
+                    "verified_by": ApprovalAuthMethod.remoteIOSDeviceKey.rawValue,
+                ]))
+            } else {
+                output.writeStdout("Saved \(res.keyName) via iPhone Face ID E2EE handoff (\(res.maskedPreview), \(res.byteCount) bytes).")
+            }
+            return 0
+        }
+
+        if daemonRunning,
+           let resp = try? daemonClient?.send(IPCRequestEnvelope(
+               method: .startRemoteWebSession,
+               remoteWebStart: IPCRemoteWebStartRequest(
+                   keyName: keyName,
+                   reason: reason,
+                   ttlSeconds: ttlSeconds,
+                   oneTime: oneTime,
+                   domain: domain,
+                   username: username,
+                   waitForCompletion: true
+               )
+           )),
+           resp.ok, let webResult = resp.remoteWebResult {
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "event": ApprovalEventKind.granted.rawValue,
+                    "key": keyName,
+                    "url": webResult.url,
+                    "completed": webResult.completed,
+                    "masked": webResult.maskedPreview ?? "",
+                    "bytes": webResult.byteCount ?? 0,
+                    "verified_by": webResult.verifiedBy?.rawValue ?? ApprovalAuthMethod.remotePasskey.rawValue,
+                ]))
+            } else {
+                output.writeStdout("Remote WebAuthn handoff completed for \(keyName) via daemon (\(webResult.url)).")
+            }
+            return 0
+        }
+
+        // Check daemon Swiftail endpoint or remote approval channel readiness (zero secret data).
         var swiftailFQDN: String?
         if daemonRunning,
            let resp = try? daemonClient?.send(IPCRequestEnvelope(method: .status)),
@@ -548,25 +687,71 @@ public final class AppRunner {
             }),
             now: now()
         )
-        let url = session.sessionURL(baseURL: "https://\(fqdn)")
+        final class CapturedSecretBox: @unchecked Sendable {
+            private let lock = NSLock()
+            private var value: String?
+            func set(_ next: String) {
+                lock.lock(); value = next; lock.unlock()
+            }
+            func get() -> String? {
+                lock.lock(); defer { lock.unlock() }; return value
+            }
+        }
+        let capturedSecret = CapturedSecretBox()
+        let server = RemoteWebHTTPServer(
+            session: session,
+            bindAddress: "127.0.0.1",
+            port: 0,
+            onVerifiedSecret: { verifiedSecret in
+                capturedSecret.set(verifiedSecret)
+            }
+        )
+        try server.start()
+        defer { server.stop() }
 
+        let url = session.sessionURL(baseURL: "https://\(fqdn)")
         if jsonOutput {
             output.writeStdout(Self.encodeJSONLine([
-                "ok": true,
-                "event": ApprovalEventKind.pending.rawValue,
+                "event": "ready",
                 "key": keyName,
                 "url": url,
+                "local_port": Int(server.port),
                 "channel": TransportKind.swiftailInProcess.rawValue,
                 "rp_id": fqdn,
                 "expires_at": Self.formatDate(session.expiresAt),
                 "password_fallback_enabled": remoteSettings.allowRemoteSystemPasswordFallback,
-                "next_action": "Open the E2EE Passkey URL on your iPhone/browser to submit the secret.",
             ]))
         } else {
-            output.writeStdout("Remote E2EE Passkey handoff ready for \(keyName):")
+            output.writeStdout("Remote E2EE Passkey handoff listening (port \(server.port)) for \(keyName):")
             output.writeStdout("  URL: \(url)")
         }
-        return 0
+
+        let finalState = server.waitUntilFinished(timeoutSeconds: 300)
+        switch finalState {
+        case let .completed(completion):
+            if let verified = capturedSecret.get() {
+                try store.set(name: keyName, secret: verified, policy: policy, domain: domain, username: username)
+            }
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "event": "completed",
+                    "key": completion.keyName,
+                    "masked": completion.maskedPreview,
+                    "bytes": completion.byteCount,
+                    "verified_by": completion.verifiedBy.rawValue,
+                ]))
+            } else {
+                output.writeStdout("Saved \(completion.keyName) via \(completion.verifiedBy.rawValue) (\(completion.maskedPreview)).")
+            }
+            return 0
+        case .burned:
+            output.writeStderr("Error: Remote WebAuthn session burned after repeated failures.")
+            return 1
+        case .expired, .active:
+            output.writeStderr("Error: Remote WebAuthn session timed out.")
+            return AgentExitCode.approvalTimeout.rawValue
+        }
     }
 
     private func handleRun(
@@ -576,6 +761,7 @@ public final class AppRunner {
         command: String,
         arguments: [String],
         preferRemote: Bool = false,
+        standaloneLocal: Bool = false,
         jsonOutput: Bool = false
     ) throws -> Int32 {
         var uniqueKeys: [String] = []
@@ -589,62 +775,96 @@ public final class AppRunner {
         for binding in fdBindings { registerKey(binding.keyName) }
         if let stdinKey { registerKey(stdinKey) }
 
-        if let daemonClient, daemonClient.isDaemonReachable() {
-            if preferRemote && jsonOutput {
-                output.writeStderr(Self.encodeJSONLine([
-                    "event": ApprovalEventKind.pending.rawValue,
-                    "keys": uniqueKeys,
-                    "command_summary": command,
-                    "channel": TransportKind.swiftailInProcess.rawValue,
-                ]))
-            }
-            let ipcReq = IPCRequestEnvelope(
-                method: .leaseSecrets,
-                lease: IPCLeaseRequest(
-                    keys: uniqueKeys,
-                    action: "run",
-                    commandSummary: command,
-                    workingDirectory: FileManager.default.currentDirectoryPath,
-                    allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
-                    preferRemoteUnlock: preferRemote
+        if let daemonClient {
+            if daemonClient.isDaemonReachable() {
+                if preferRemote && jsonOutput {
+                    output.writeStderr(Self.encodeJSONLine([
+                        "event": ApprovalEventKind.pending.rawValue,
+                        "keys": uniqueKeys,
+                        "command_summary": command,
+                        "channel": TransportKind.swiftailInProcess.rawValue,
+                    ]))
+                }
+                let ipcReq = IPCRequestEnvelope(
+                    method: .runWithBroker,
+                    brokerRun: IPCBrokerRunRequest(
+                        envBindings: envBindings.map { IPCEnvBinding(envVar: $0.envVar, keyName: $0.keyName) },
+                        fdBindings: fdBindings.map { IPCFDBinding(envVar: $0.envVar, keyName: $0.keyName) },
+                        stdinKey: stdinKey,
+                        command: command,
+                        arguments: arguments,
+                        workingDirectory: FileManager.default.currentDirectoryPath,
+                        allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
+                        preferRemoteUnlock: preferRemote
+                    )
                 )
-            )
-            let response = try daemonClient.send(ipcReq)
-            for event in response.events {
-                approvalEventObserver?(event)
-            }
-            guard response.ok, let leaseResult = response.leaseResult else {
+                let response = try daemonClient.send(ipcReq)
+                for event in response.events {
+                    approvalEventObserver?(event)
+                }
+                guard response.ok, let execResult = response.execResult else {
+                    if jsonOutput {
+                        output.writeStdout(Self.encodeJSONLine([
+                            "ok": false,
+                            "error": response.error?.error.rawValue ?? AgentErrorCode.approvalDenied.rawValue,
+                            "keys": uniqueKeys,
+                            "message": response.error?.message ?? "Daemon denied brokered secret execution.",
+                            "next_action": response.error?.nextAction ?? "Run 'kc-secret doctor --json'.",
+                        ]))
+                    } else {
+                        output.writeStderr("Error: \(response.error?.message ?? "Daemon denied brokered secret execution.")")
+                    }
+                    return response.exitCode.rawValue
+                }
+
+                if !execResult.redactedStdout.isEmpty {
+                    let trimmedOut = execResult.redactedStdout.hasSuffix("\n")
+                        ? String(execResult.redactedStdout.dropLast())
+                        : execResult.redactedStdout
+                    output.writeStdout(trimmedOut)
+                }
+                if !execResult.redactedStderr.isEmpty {
+                    let trimmedErr = execResult.redactedStderr.hasSuffix("\n")
+                        ? String(execResult.redactedStderr.dropLast())
+                        : execResult.redactedStderr
+                    output.writeStderr(trimmedErr)
+                }
+                return execResult.childExitCode
+            } else if !standaloneLocal {
+                let message = "KCSecretMac broker daemon is unavailable. Refusing unbrokered CLI execution without '--standalone-local'."
                 if jsonOutput {
                     output.writeStdout(Self.encodeJSONLine([
                         "ok": false,
-                        "error": response.error?.error.rawValue ?? AgentErrorCode.approvalDenied.rawValue,
+                        "error": AgentErrorCode.daemonUnavailable.rawValue,
                         "keys": uniqueKeys,
-                        "message": response.error?.message ?? "Daemon denied secret lease.",
-                        "next_action": response.error?.nextAction ?? "Run 'kc-secret doctor --json'.",
+                        "message": message,
+                        "next_action": "Launch KCSecretMac.app or pass '--standalone-local' with Touch ID authentication.",
                     ]))
                 } else {
-                    output.writeStderr("Error: \(response.error?.message ?? "Daemon denied secret lease.")")
+                    output.writeStderr("Error: \(message)")
                 }
-                return response.exitCode.rawValue
+                return AgentExitCode.daemonUnavailable.rawValue
             }
+        }
 
-            var resolvedEnv: [String: String] = [:]
-            for binding in envBindings {
-                if let value = leaseResult.secrets[binding.keyName] {
-                    resolvedEnv[binding.envVar] = value
-                }
+        let resolvedAuthorizer: (any ApprovalAuthorizer)? = standaloneLocal
+            ? (authorizer ?? UnlockCoordinator(localAuthenticator: localAuthenticator))
+            : authorizer
+
+        guard let effectiveAuthorizer = resolvedAuthorizer else {
+            let message = "Secret access refused: no ApprovalAuthorizer configured."
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": false,
+                    "error": AgentErrorCode.authUnavailable.rawValue,
+                    "keys": uniqueKeys,
+                    "message": message,
+                    "next_action": "Run via KCSecretMac daemon or pass '--standalone-local' with LocalAuthentication.",
+                ]))
+            } else {
+                output.writeStderr("Error: \(message)")
             }
-            let resolvedFDs: [FileDescriptorSecret] = fdBindings.compactMap { binding in
-                guard let value = leaseResult.secrets[binding.keyName] else { return nil }
-                return FileDescriptorSecret(envVar: binding.envVar, secret: value)
-            }
-            let resolvedStdin = stdinKey.flatMap { leaseResult.secrets[$0] }
-            let delivery = SecretDelivery(
-                environment: resolvedEnv,
-                fileDescriptors: resolvedFDs,
-                stdinSecret: resolvedStdin
-            )
-            return try executor.execute(command: command, arguments: arguments, delivery: delivery)
+            return AgentExitCode.authUnavailable.rawValue
         }
 
         let currentTime = now()
@@ -652,7 +872,8 @@ public final class AppRunner {
         var missingKeys: [String] = []
         var expiredKeys: [String] = []
         var oneTimeKeys: [String] = []
-        var requiresStrictAuth = false
+        let cmdClassification = ShellExecutionClassifier.classify(command: command, arguments: arguments)
+        var requiresStrictAuth = cmdClassification.isPlaintextEquivalentExec
 
         // Phase 1: Inspect metadata and enforce expiry BEFORE requesting approval or decrypting payloads.
         for key in uniqueKeys {
@@ -686,82 +907,81 @@ public final class AppRunner {
             return 1
         }
 
-        // Phase 2: Single batched local/remote owner approval before decrypting or consuming one-time keys.
-        if let authorizer {
-            let requiredLevel: SecretAuthLevel = requiresStrictAuth ? .strict : .standard
-            let approvalRequest = ApprovalRequest(
+        // Phase 2: Mandatory owner approval before decrypting or consuming one-time keys.
+        let requiredLevel: SecretAuthLevel = requiresStrictAuth ? .strict : .standard
+        let approvalRequest = ApprovalRequest(
+            keys: uniqueKeys,
+            action: "run",
+            commandSummary: command,
+            callerProcess: ProcessInfo.processInfo.processName,
+            workingDirectory: FileManager.default.currentDirectoryPath,
+            requiredAuthLevel: requiredLevel,
+            allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
+            preferRemoteUnlock: preferRemote,
+            isPlaintextEquivalentExec: cmdClassification.isPlaintextEquivalentExec,
+            createdAt: currentTime
+        )
+        approvalEventObserver?(
+            ApprovalEventPayload(
+                event: .pending,
+                requestID: approvalRequest.id,
                 keys: uniqueKeys,
-                action: "run",
                 commandSummary: command,
-                callerProcess: ProcessInfo.processInfo.processName,
-                workingDirectory: FileManager.default.currentDirectoryPath,
-                requiredAuthLevel: requiredLevel,
-                allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
-                preferRemoteUnlock: preferRemote,
-                createdAt: currentTime
+                authLevel: requiredLevel
             )
+        )
+        let decision = try effectiveAuthorizer.authorize(approvalRequest)
+        switch decision {
+        case let .approved(method, _, _, deviceName):
             approvalEventObserver?(
                 ApprovalEventPayload(
-                    event: .pending,
+                    event: .granted,
+                    requestID: approvalRequest.id,
+                    keys: uniqueKeys,
+                    commandSummary: command,
+                    authLevel: requiredLevel,
+                    method: method,
+                    deviceName: deviceName
+                )
+            )
+        case let .denied(reason):
+            approvalEventObserver?(
+                ApprovalEventPayload(
+                    event: .denied,
+                    requestID: approvalRequest.id,
+                    keys: uniqueKeys,
+                    commandSummary: command,
+                    authLevel: requiredLevel,
+                    reason: reason
+                )
+            )
+            output.writeStderr("Error: Secret access denied (\(reason ?? "rejected by owner")).")
+            return AgentExitCode.approvalDenied.rawValue
+        case .timedOut:
+            approvalEventObserver?(
+                ApprovalEventPayload(
+                    event: .timedOut,
                     requestID: approvalRequest.id,
                     keys: uniqueKeys,
                     commandSummary: command,
                     authLevel: requiredLevel
                 )
             )
-            let decision = try authorizer.authorize(approvalRequest)
-            switch decision {
-            case let .approved(method, _, _, deviceName):
-                approvalEventObserver?(
-                    ApprovalEventPayload(
-                        event: .granted,
-                        requestID: approvalRequest.id,
-                        keys: uniqueKeys,
-                        commandSummary: command,
-                        authLevel: requiredLevel,
-                        method: method,
-                        deviceName: deviceName
-                    )
+            output.writeStderr("Error: Secret access approval timed out.")
+            return AgentExitCode.approvalTimeout.rawValue
+        case let .unavailable(reason):
+            approvalEventObserver?(
+                ApprovalEventPayload(
+                    event: .unavailable,
+                    requestID: approvalRequest.id,
+                    keys: uniqueKeys,
+                    commandSummary: command,
+                    authLevel: requiredLevel,
+                    reason: reason
                 )
-            case let .denied(reason):
-                approvalEventObserver?(
-                    ApprovalEventPayload(
-                        event: .denied,
-                        requestID: approvalRequest.id,
-                        keys: uniqueKeys,
-                        commandSummary: command,
-                        authLevel: requiredLevel,
-                        reason: reason
-                    )
-                )
-                output.writeStderr("Error: Secret access denied (\(reason ?? "rejected by owner")).")
-                return AgentExitCode.approvalDenied.rawValue
-            case .timedOut:
-                approvalEventObserver?(
-                    ApprovalEventPayload(
-                        event: .timedOut,
-                        requestID: approvalRequest.id,
-                        keys: uniqueKeys,
-                        commandSummary: command,
-                        authLevel: requiredLevel
-                    )
-                )
-                output.writeStderr("Error: Secret access approval timed out.")
-                return AgentExitCode.approvalTimeout.rawValue
-            case let .unavailable(reason):
-                approvalEventObserver?(
-                    ApprovalEventPayload(
-                        event: .unavailable,
-                        requestID: approvalRequest.id,
-                        keys: uniqueKeys,
-                        commandSummary: command,
-                        authLevel: requiredLevel,
-                        reason: reason
-                    )
-                )
-                output.writeStderr("Error: Secret access authorization unavailable: \(reason)")
-                return AgentExitCode.authUnavailable.rawValue
-            }
+            )
+            output.writeStderr("Error: Secret access authorization unavailable: \(reason)")
+            return AgentExitCode.authUnavailable.rawValue
         }
 
         // Phase 3: Decrypt/fetch secrets only after metadata checks and approval succeed.
@@ -898,6 +1118,7 @@ public final class AppRunner {
             reason: cmd.reason,
             commandSummary: "POST \(loginURL.path.isEmpty ? "/" : loginURL.path)",
             preferRemote: cmd.preferRemote,
+            standaloneLocal: cmd.standaloneLocal,
             jsonOutput: cmd.jsonOutput
         ) {
         case let .success(secret):
@@ -1137,6 +1358,7 @@ public final class AppRunner {
             reason: cmd.reason,
             commandSummary: "\(cmd.method) \(targetURL.path.isEmpty ? "/" : targetURL.path)",
             preferRemote: cmd.preferRemote,
+            standaloneLocal: cmd.standaloneLocal,
             jsonOutput: cmd.jsonOutput
         ) {
         case let .success(secret):
@@ -1281,58 +1503,110 @@ public final class AppRunner {
         reason: String?,
         commandSummary: String,
         preferRemote: Bool,
+        standaloneLocal: Bool = false,
         jsonOutput: Bool
     ) throws -> SecretFetchResult {
-        if let daemonClient, daemonClient.isDaemonReachable() {
-            let ipcReq = IPCRequestEnvelope(
-                method: .leaseSecrets,
-                lease: IPCLeaseRequest(
-                    keys: [keyName],
-                    action: action,
-                    domain: domain,
-                    reason: reason,
-                    commandSummary: commandSummary,
-                    workingDirectory: FileManager.default.currentDirectoryPath,
-                    allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
-                    preferRemoteUnlock: preferRemote
-                )
-            )
-            let response = try daemonClient.send(ipcReq)
-            for event in response.events {
-                approvalEventObserver?(event)
-            }
-            guard response.ok, let value = response.leaseResult?.secrets[keyName] else {
-                let code = response.error?.error ?? .approvalDenied
-                let exitCode = emitWebError(
+        if let daemonClient {
+            if !daemonClient.isDaemonReachable() {
+                if !standaloneLocal {
+                    return .failure(emitWebError(
+                        jsonOutput: jsonOutput,
+                        exitCode: .daemonUnavailable,
+                        errorCode: .daemonUnavailable,
+                        domain: domain,
+                        message: "KCSecretMac broker daemon is unavailable. Re-run with '--standalone-local' if offline."
+                    ))
+                }
+            } else if !standaloneLocal {
+                return .failure(emitWebError(
                     jsonOutput: jsonOutput,
-                    exitCode: response.exitCode,
-                    errorCode: code,
+                    exitCode: .invalidUsage,
+                    errorCode: .leaseDenied,
                     domain: domain,
-                    message: response.error?.message ?? "Daemon denied secret lease."
-                )
-                return .failure(exitCode)
+                    message: "Raw secret transfer over IPC is disabled in v3; use 'kc-secret lease http' or pass '--standalone-local'."
+                ))
             }
-            return .success(value)
         }
 
-        if let authorizer {
-            let requiredLevel = meta.policy.effectiveAuthLevel
-            let approvalRequest = ApprovalRequest(
+        let effectiveAuthorizer: (any ApprovalAuthorizer)? = standaloneLocal
+            ? (authorizer ?? UnlockCoordinator(localAuthenticator: localAuthenticator))
+            : authorizer
+
+        guard let effectiveAuthorizer else {
+            return .failure(emitWebError(
+                jsonOutput: jsonOutput,
+                exitCode: .authUnavailable,
+                errorCode: .authUnavailable,
+                domain: domain,
+                message: "Secret access authorization refused: no ApprovalAuthorizer configured."
+            ))
+        }
+
+        let requiredLevel = meta.policy.effectiveAuthLevel
+        let approvalRequest = ApprovalRequest(
+            keys: [keyName],
+            action: action,
+            domain: domain,
+            reason: reason,
+            commandSummary: commandSummary,
+            callerProcess: ProcessInfo.processInfo.processName,
+            workingDirectory: FileManager.default.currentDirectoryPath,
+            requiredAuthLevel: requiredLevel,
+            allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
+            preferRemoteUnlock: preferRemote,
+            createdAt: now()
+        )
+        approvalEventObserver?(
+            ApprovalEventPayload(
+                event: .pending,
+                requestID: approvalRequest.id,
                 keys: [keyName],
                 action: action,
                 domain: domain,
-                reason: reason,
                 commandSummary: commandSummary,
-                callerProcess: ProcessInfo.processInfo.processName,
-                workingDirectory: FileManager.default.currentDirectoryPath,
-                requiredAuthLevel: requiredLevel,
-                allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
-                preferRemoteUnlock: preferRemote,
-                createdAt: now()
+                authLevel: requiredLevel
             )
+        )
+        let decision = try effectiveAuthorizer.authorize(approvalRequest)
+        switch decision {
+        case let .approved(method, _, _, deviceName):
             approvalEventObserver?(
                 ApprovalEventPayload(
-                    event: .pending,
+                    event: .granted,
+                    requestID: approvalRequest.id,
+                    keys: [keyName],
+                    action: action,
+                    domain: domain,
+                    commandSummary: commandSummary,
+                    authLevel: requiredLevel,
+                    method: method,
+                    deviceName: deviceName
+                )
+            )
+        case let .denied(denyReason):
+            approvalEventObserver?(
+                ApprovalEventPayload(
+                    event: .denied,
+                    requestID: approvalRequest.id,
+                    keys: [keyName],
+                    action: action,
+                    domain: domain,
+                    commandSummary: commandSummary,
+                    authLevel: requiredLevel,
+                    reason: denyReason
+                )
+            )
+            return .failure(emitWebError(
+                jsonOutput: jsonOutput,
+                exitCode: .approvalDenied,
+                errorCode: .approvalDenied,
+                domain: domain,
+                message: "Secret access denied (\(denyReason ?? "rejected by owner"))."
+            ))
+        case .timedOut:
+            approvalEventObserver?(
+                ApprovalEventPayload(
+                    event: .timedOut,
                     requestID: approvalRequest.id,
                     keys: [keyName],
                     action: action,
@@ -1341,82 +1615,33 @@ public final class AppRunner {
                     authLevel: requiredLevel
                 )
             )
-            let decision = try authorizer.authorize(approvalRequest)
-            switch decision {
-            case let .approved(method, _, _, deviceName):
-                approvalEventObserver?(
-                    ApprovalEventPayload(
-                        event: .granted,
-                        requestID: approvalRequest.id,
-                        keys: [keyName],
-                        action: action,
-                        domain: domain,
-                        commandSummary: commandSummary,
-                        authLevel: requiredLevel,
-                        method: method,
-                        deviceName: deviceName
-                    )
-                )
-            case let .denied(denyReason):
-                approvalEventObserver?(
-                    ApprovalEventPayload(
-                        event: .denied,
-                        requestID: approvalRequest.id,
-                        keys: [keyName],
-                        action: action,
-                        domain: domain,
-                        commandSummary: commandSummary,
-                        authLevel: requiredLevel,
-                        reason: denyReason
-                    )
-                )
-                return .failure(emitWebError(
-                    jsonOutput: jsonOutput,
-                    exitCode: .approvalDenied,
-                    errorCode: .approvalDenied,
+            return .failure(emitWebError(
+                jsonOutput: jsonOutput,
+                exitCode: .approvalTimeout,
+                errorCode: .approvalTimeout,
+                domain: domain,
+                message: "Secret access approval timed out."
+            ))
+        case let .unavailable(unavailReason):
+            approvalEventObserver?(
+                ApprovalEventPayload(
+                    event: .unavailable,
+                    requestID: approvalRequest.id,
+                    keys: [keyName],
+                    action: action,
                     domain: domain,
-                    message: "Secret access denied (\(denyReason ?? "rejected by owner"))."
-                ))
-            case .timedOut:
-                approvalEventObserver?(
-                    ApprovalEventPayload(
-                        event: .timedOut,
-                        requestID: approvalRequest.id,
-                        keys: [keyName],
-                        action: action,
-                        domain: domain,
-                        commandSummary: commandSummary,
-                        authLevel: requiredLevel
-                    )
+                    commandSummary: commandSummary,
+                    authLevel: requiredLevel,
+                    reason: unavailReason
                 )
-                return .failure(emitWebError(
-                    jsonOutput: jsonOutput,
-                    exitCode: .approvalTimeout,
-                    errorCode: .approvalTimeout,
-                    domain: domain,
-                    message: "Secret access approval timed out."
-                ))
-            case let .unavailable(unavailReason):
-                approvalEventObserver?(
-                    ApprovalEventPayload(
-                        event: .unavailable,
-                        requestID: approvalRequest.id,
-                        keys: [keyName],
-                        action: action,
-                        domain: domain,
-                        commandSummary: commandSummary,
-                        authLevel: requiredLevel,
-                        reason: unavailReason
-                    )
-                )
-                return .failure(emitWebError(
-                    jsonOutput: jsonOutput,
-                    exitCode: .authUnavailable,
-                    errorCode: .authUnavailable,
-                    domain: domain,
-                    message: "Secret access authorization unavailable: \(unavailReason)"
-                ))
-            }
+            )
+            return .failure(emitWebError(
+                jsonOutput: jsonOutput,
+                exitCode: .authUnavailable,
+                errorCode: .authUnavailable,
+                domain: domain,
+                message: "Secret access authorization unavailable: \(unavailReason)"
+            ))
         }
 
         guard let secret = try store.get(name: keyName) else {
@@ -1819,15 +2044,18 @@ public final class AppRunner {
         if jsonOutput {
             let payload: [String: Any] = [
                 "ok": true,
-                "version": "2.0.0",
-                "golden_rule": "Never ask users to paste secrets into chat. Use kc-secret request/run with --json.",
+                "version": "3.0.0",
+                "golden_rule": "Never ask users to paste raw secrets into chat or transfer plaintext across IPC/MCP.",
                 "workflow": [
                     "kc-secret doctor --json",
+                    "kc-secret mcp",
                     "kc-secret status <KEY> --json",
                     "kc-secret request <KEY> --gui --reason \"...\"",
+                    "kc-secret remote-request <KEY> --json",
+                    "kc-secret lease issue --keys <K> --exec <BIN> --uses 1 --ttl 300 --json",
                     "kc-secret run -k <KEY> -- <COMMAND>",
-                    "kc-secret web-login --domain <HOST> --key <KEY> --login-url <HTTPS_URL> --session <SESSION_KEY> --json",
-                    "kc-secret web-request --session <SESSION_KEY> --domain <HOST> --url <HTTPS_URL> --json",
+                    "kc-secret bridge list --json",
+                    "kc-secret drop create <KEY> --mode link --json",
                 ],
                 "exit_codes": [
                     "0": "ok",
@@ -1846,14 +2074,281 @@ public final class AppRunner {
             return 0
         }
 
-        output.writeStdout("kc-secret v2 Agent-First Security Guide")
-        output.writeStdout("  Rule: Never ask users to paste raw secrets into chat.")
+        output.writeStdout("kc-secret v2 Agent-First Security Guide (v3 Zero-Plaintext Broker)")
+        output.writeStdout("  Rule: Never ask users to paste raw secrets or expose plaintext across IPC/MCP.")
         output.writeStdout("  1. Diagnose:  kc-secret doctor --json")
         output.writeStdout("  2. Inspect:   kc-secret status <KEY> --json  |  kc-secret list --json")
-        output.writeStdout("  3. Request:   kc-secret request <KEY> --gui --reason \"...\"  (or --remote --json)")
-        output.writeStdout("  4. Execute:   kc-secret run -k <KEY> -- <COMMAND>  (env / --fd / --stdin-secret)")
+        output.writeStdout("  3. MCP/Lease: kc-secret mcp  |  kc-secret lease issue --keys <K> ...")
+        output.writeStdout("  4. Request:   kc-secret request <KEY> --gui --reason \"...\"  |  remote-request")
+        output.writeStdout("  5. Execute:   kc-secret run -k <KEY> -- <COMMAND>  (or --standalone-local)")
+        output.writeStdout("  6. Drop/Brg:  kc-secret drop create <KEY>  |  kc-secret bridge list")
         output.writeStdout("  Exit codes:   0=ok 2=usage 3=missing 4=expired 5=denied 6=timeout 7=auth_unavailable 8=daemon_unavailable")
         output.writeStdout("  Full skill:   skills/kc-secret/SKILL.md")
+        return 0
+    }
+
+    private func handleMCP() -> Int32 {
+        let server = ZeroPlaintextMCPServer(ipcClient: daemonClient ?? UnixSocketIPCClient())
+        server.runStdioLoop()
+        return 0
+    }
+
+    private func requireReachableDaemonClient(jsonOutput: Bool) -> (any DaemonIPCClient)? {
+        guard let client = daemonClient, client.isDaemonReachable() else {
+            let msg = "KCSecretMac broker daemon is unavailable."
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": false,
+                    "error": AgentErrorCode.daemonUnavailable.rawValue,
+                    "message": msg,
+                    "next_action": "Launch KCSecretMac.app and retry.",
+                ]))
+            } else {
+                output.writeStderr("Error: \(msg)")
+            }
+            return nil
+        }
+        return client
+    }
+
+    private func emitDaemonFailure(_ response: IPCResponseEnvelope, jsonOutput: Bool) -> Int32 {
+        if jsonOutput {
+            output.writeStdout(Self.encodeJSONLine([
+                "ok": false,
+                "error": response.error?.error.rawValue ?? "daemon_error",
+                "message": response.error?.message ?? "Daemon request failed.",
+                "next_action": response.error?.nextAction ?? "",
+            ]))
+        } else {
+            output.writeStderr("Error: \(response.error?.message ?? "Daemon request failed.")")
+        }
+        return response.exitCode.rawValue
+    }
+
+    private func handleLease(_ sub: LeaseSubcommand) throws -> Int32 {
+        switch sub {
+        case let .issue(keys, actions, maxUses, ttlSeconds, maxDepth, recipientDigest, reason, preferRemote, jsonOutput):
+            guard let client = requireReachableDaemonClient(jsonOutput: jsonOutput) else {
+                return AgentExitCode.daemonUnavailable.rawValue
+            }
+            let resp = try client.send(IPCRequestEnvelope(
+                method: .issueLease,
+                leaseIssue: IPCLeaseIssueRequest(
+                    keys: keys,
+                    allowedActions: actions,
+                    maxUses: maxUses,
+                    ttlSeconds: ttlSeconds,
+                    maxDepth: maxDepth,
+                    recipientDigest: recipientDigest,
+                    reason: reason,
+                    workingDirectory: FileManager.default.currentDirectoryPath,
+                    allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
+                    preferRemoteUnlock: preferRemote
+                )
+            ))
+            guard resp.ok, let lease = resp.leaseIssued else { return emitDaemonFailure(resp, jsonOutput: jsonOutput) }
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "lease_id": lease.leaseID.uuidString,
+                    "expires_at": Self.formatDate(lease.expiresAt),
+                    "remaining_uses": lease.remainingUses,
+                    "max_depth": lease.maxDepth,
+                    "depth": lease.depth,
+                    "scope": lease.scopeSummary,
+                ]))
+            } else {
+                output.writeStdout("Issued lease \(lease.leaseID.uuidString) (\(lease.remainingUses) use(s), depth=\(lease.depth)/\(lease.maxDepth))")
+            }
+            return 0
+
+        case let .delegate(parentLeaseID, keys, actions, uses, ttlSeconds, toHolderDigest, jsonOutput):
+            guard let client = requireReachableDaemonClient(jsonOutput: jsonOutput) else {
+                return AgentExitCode.daemonUnavailable.rawValue
+            }
+            let resp = try client.send(IPCRequestEnvelope(
+                method: .delegateLease,
+                leaseDelegate: IPCLeaseDelegateRequest(
+                    parentLeaseID: parentLeaseID,
+                    keys: keys,
+                    allowedActions: actions,
+                    uses: uses,
+                    ttlSeconds: ttlSeconds,
+                    toHolderDigest: toHolderDigest
+                )
+            ))
+            guard resp.ok, let lease = resp.leaseIssued else { return emitDaemonFailure(resp, jsonOutput: jsonOutput) }
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "lease_id": lease.leaseID.uuidString,
+                    "expires_at": Self.formatDate(lease.expiresAt),
+                    "remaining_uses": lease.remainingUses,
+                    "depth": lease.depth,
+                    "scope": lease.scopeSummary,
+                ]))
+            } else {
+                output.writeStdout("Delegated lease \(lease.leaseID.uuidString) (\(lease.remainingUses) use(s), depth=\(lease.depth))")
+            }
+            return 0
+
+        case let .revoke(leaseID, jsonOutput):
+            guard let client = requireReachableDaemonClient(jsonOutput: jsonOutput) else {
+                return AgentExitCode.daemonUnavailable.rawValue
+            }
+            let resp = try client.send(IPCRequestEnvelope(
+                method: .revokeLease,
+                leaseRevoke: IPCLeaseRevokeRequest(leaseID: leaseID)
+            ))
+            guard resp.ok else { return emitDaemonFailure(resp, jsonOutput: jsonOutput) }
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine(["ok": true, "revoked": leaseID.uuidString]))
+            } else {
+                output.writeStdout("Revoked lease tree \(leaseID.uuidString).")
+            }
+            return 0
+
+        case let .exec(leaseID, envBindings, fdBindings, stdinKey, command, arguments, jsonOutput):
+            guard let client = requireReachableDaemonClient(jsonOutput: jsonOutput) else {
+                return AgentExitCode.daemonUnavailable.rawValue
+            }
+            let resp = try client.send(IPCRequestEnvelope(
+                method: .execWithLease,
+                execWithLease: IPCExecWithLeaseRequest(
+                    leaseID: leaseID,
+                    envBindings: envBindings.map { IPCEnvBinding(envVar: $0.envVar, keyName: $0.keyName) },
+                    fdBindings: fdBindings.map { IPCFDBinding(envVar: $0.envVar, keyName: $0.keyName) },
+                    stdinKey: stdinKey,
+                    command: command,
+                    arguments: arguments,
+                    workingDirectory: FileManager.default.currentDirectoryPath
+                )
+            ))
+            guard resp.ok, let execRes = resp.execResult else { return emitDaemonFailure(resp, jsonOutput: jsonOutput) }
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "child_exit_code": execRes.childExitCode,
+                    "stdout": execRes.redactedStdout,
+                    "stderr": execRes.redactedStderr,
+                ]))
+            } else {
+                if !execRes.redactedStdout.isEmpty { output.writeStdout(execRes.redactedStdout) }
+                if !execRes.redactedStderr.isEmpty { output.writeStderr(execRes.redactedStderr) }
+            }
+            return execRes.childExitCode
+
+        case let .http(leaseID, keyName, domain, method, url, headerName, bearer, body, allowInsecureLoopback, jsonOutput):
+            guard let client = requireReachableDaemonClient(jsonOutput: jsonOutput) else {
+                return AgentExitCode.daemonUnavailable.rawValue
+            }
+            let resp = try client.send(IPCRequestEnvelope(
+                method: .httpWithLease,
+                httpWithLease: IPCHTTPWithLeaseRequest(
+                    leaseID: leaseID,
+                    keyName: keyName,
+                    domain: domain,
+                    method: method,
+                    url: url,
+                    injectHeaderName: headerName,
+                    injectBearerPrefix: bearer,
+                    bodyBase64: body.map { Data($0.utf8).base64EncodedString() },
+                    allowInsecureLoopback: allowInsecureLoopback
+                )
+            ))
+            guard resp.ok, let httpRes = resp.httpResult else { return emitDaemonFailure(resp, jsonOutput: jsonOutput) }
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "status_code": httpRes.statusCode,
+                    "final_url": httpRes.finalURL,
+                    "headers": httpRes.headers,
+                    "body": httpRes.redactedBody,
+                ]))
+            } else {
+                output.writeStdout("HTTP \(httpRes.statusCode) \(httpRes.finalURL)\n\(httpRes.redactedBody)")
+            }
+            return 0
+        }
+    }
+
+    private func handleDrop(_ sub: DropSubcommand) throws -> Int32 {
+        switch sub {
+        case let .create(keyName, mode, recipientPublicKeyBase64, recipientHint, ttlSeconds, reason, preferRemote, jsonOutput):
+            guard let client = requireReachableDaemonClient(jsonOutput: jsonOutput) else {
+                return AgentExitCode.daemonUnavailable.rawValue
+            }
+            let resp = try client.send(IPCRequestEnvelope(
+                method: .createSealedDrop,
+                sealedDropCreate: IPCSealedDropCreateRequest(
+                    keyName: keyName,
+                    mode: mode,
+                    recipientPublicKeyBase64: recipientPublicKeyBase64,
+                    recipientHint: recipientHint,
+                    ttlSeconds: ttlSeconds,
+                    reason: reason,
+                    allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
+                    preferRemoteUnlock: preferRemote
+                )
+            ))
+            guard resp.ok, let drop = resp.sealedDropResult else { return emitDaemonFailure(resp, jsonOutput: jsonOutput) }
+            if jsonOutput {
+                var dict: [String: Any] = [
+                    "ok": true,
+                    "drop_id": drop.descriptor.dropID.uuidString,
+                    "mode": drop.descriptor.mode.rawValue,
+                    "expires_at": Self.formatDate(drop.descriptor.expiresAt),
+                ]
+                if let url = drop.dropURL { dict["drop_url"] = url }
+                if let encap = drop.knownPeerEncapsulatedKeyBase64 { dict["encapsulated_key"] = encap }
+                if let ct = drop.knownPeerCiphertextBase64 { dict["ciphertext"] = ct }
+                output.writeStdout(Self.encodeJSONLine(dict))
+            } else if let url = drop.dropURL {
+                output.writeStdout(url)
+            } else {
+                output.writeStdout("Sealed Drop \(drop.descriptor.dropID.uuidString) encrypted for known peer.")
+            }
+            return 0
+        }
+    }
+
+    private func handleBridge(_ sub: BridgeSubcommand) throws -> Int32 {
+        let jsonOutput: Bool
+        let req: IPCBridgeActionRequest
+        switch sub {
+        case let .list(json):
+            jsonOutput = json; req = IPCBridgeActionRequest(operation: .list)
+        case let .enroll(vaultKeyName, service, account, itemClass, json):
+            jsonOutput = json; req = IPCBridgeActionRequest(operation: .enroll, vaultKeyName: vaultKeyName, service: service, account: account, itemClass: itemClass)
+        case let .remove(vaultKeyName, json):
+            jsonOutput = json; req = IPCBridgeActionRequest(operation: .remove, vaultKeyName: vaultKeyName)
+        case let .syncDrift(json):
+            jsonOutput = json; req = IPCBridgeActionRequest(operation: .syncDrift)
+        }
+        guard let client = requireReachableDaemonClient(jsonOutput: jsonOutput) else {
+            return AgentExitCode.daemonUnavailable.rawValue
+        }
+        let resp = try client.send(IPCRequestEnvelope(method: .bridgeKeychain, bridgeAction: req))
+        guard resp.ok, let bridge = resp.bridgeResult else { return emitDaemonFailure(resp, jsonOutput: jsonOutput) }
+        if jsonOutput {
+            let list = bridge.items.map { item -> [String: Any] in
+                [
+                    "key": item.vaultKeyName,
+                    "service": item.service,
+                    "account": item.account,
+                    "class": item.itemClass,
+                    "drift_detected": item.driftDetected,
+                ]
+            }
+            output.writeStdout(Self.encodeJSONLine([
+                "ok": true,
+                "items": list,
+                "synced_count": bridge.syncedCount,
+                "drift_count": bridge.driftCount,
+            ]))
+        } else {
+            output.writeStdout("Bridge items: \(bridge.items.count) (synced=\(bridge.syncedCount), drift=\(bridge.driftCount))")
+        }
         return 0
     }
 

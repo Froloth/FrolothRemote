@@ -1,14 +1,18 @@
 #if os(macOS)
+import CryptoKit
 import Darwin
 import Foundation
 import KcSecretProtocol
+import Security
 
 public enum UnixSocketIPCError: Error, Equatable, CustomStringConvertible {
     case socketPathTooLong(String)
     case directoryCreationFailed(String)
+    case symlinkRejected(String)
     case bindFailed(errno: Int32, message: String)
     case connectFailed(errno: Int32, message: String)
     case peerRejected(uid: UInt32)
+    case peerSignatureRejected(String)
     case ioFailed(String)
     case frameTooLarge(Int)
     case codecFailed(String)
@@ -19,12 +23,16 @@ public enum UnixSocketIPCError: Error, Equatable, CustomStringConvertible {
             return "Unix domain socket path exceeds sun_path limit: \(path)"
         case let .directoryCreationFailed(reason):
             return "Failed to create IPC socket directory: \(reason)"
+        case let .symlinkRejected(path):
+            return "Refusing symlink on IPC socket path: \(path)"
         case let .bindFailed(code, message):
             return "Failed to bind IPC Unix socket (errno \(code)): \(message)"
         case let .connectFailed(code, message):
             return "Failed to connect to KCSecretMac IPC socket (errno \(code)): \(message)"
         case let .peerRejected(uid):
             return "Rejected IPC peer with mismatched UID \(uid)."
+        case let .peerSignatureRejected(reason):
+            return "Rejected IPC peer code signature: \(reason)"
         case let .ioFailed(reason):
             return "IPC socket I/O failed: \(reason)"
         case let .frameTooLarge(size):
@@ -37,20 +45,51 @@ public enum UnixSocketIPCError: Error, Equatable, CustomStringConvertible {
 
 /// Shared socket path resolver and length-prefixed JSON framing helpers.
 public enum UnixSocketIPCConfig {
-    public static let maxFrameBytes = 256 * 1024
+    public static let maxFrameBytes = 2 * 1024 * 1024
+    private static let localPeerTokenOption: Int32 = 0x006 // SOL_LOCAL / LOCAL_PEERTOKEN
 
-    public static func defaultSocketURL(
-        environment: [String: String] = ProcessInfo.processInfo.environment
-    ) -> URL {
-        if let custom = environment["KC_SECRET_IPC_SOCKET"]?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !custom.isEmpty {
-            return URL(fileURLWithPath: custom)
-        }
+    /// Returns the fixed per-user IPC socket location inside Application Support.
+    /// Does NOT honor environment variable overrides (`KC_SECRET_IPC_SOCKET` removed to prevent redirection).
+    public static func defaultSocketURL() -> URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
         return appSupport
             .appendingPathComponent("kc-secret", isDirectory: true)
             .appendingPathComponent("ipc.sock", isDirectory: false)
+    }
+
+    /// Rejects symlinks on the socket path itself and its immediate container directory,
+    /// and verifies directory ownership matches the current user when present.
+    public static func verifySocketPathSecurity(at socketURL: URL, expectedUID: uid_t = Darwin.geteuid()) throws {
+        let dirURL = socketURL.deletingLastPathComponent()
+        var dirStat = stat()
+        if Darwin.lstat(dirURL.path, &dirStat) == 0 {
+            if (dirStat.st_mode & S_IFMT) == S_IFLNK {
+                throw UnixSocketIPCError.symlinkRejected(dirURL.path)
+            }
+            if (dirStat.st_mode & S_IFMT) != S_IFDIR {
+                throw UnixSocketIPCError.directoryCreationFailed("IPC parent path is not a directory: \(dirURL.path)")
+            }
+            if dirStat.st_uid != expectedUID {
+                throw UnixSocketIPCError.peerRejected(uid: dirStat.st_uid)
+            }
+        }
+
+        var sockStat = stat()
+        if Darwin.lstat(socketURL.path, &sockStat) == 0 {
+            if (sockStat.st_mode & S_IFMT) == S_IFLNK {
+                throw UnixSocketIPCError.symlinkRejected(socketURL.path)
+            }
+            if (sockStat.st_mode & S_IFMT) != S_IFSOCK {
+                throw UnixSocketIPCError.bindFailed(
+                    errno: EEXIST,
+                    message: "Refusing non-socket node at \(socketURL.path)"
+                )
+            }
+            if sockStat.st_uid != expectedUID {
+                throw UnixSocketIPCError.peerRejected(uid: sockStat.st_uid)
+            }
+        }
     }
 
     static func makeSockAddr(path: String) throws -> (sockaddr_un, socklen_t) {
@@ -142,21 +181,144 @@ public enum UnixSocketIPCConfig {
             throw UnixSocketIPCError.peerRejected(uid: peerUID)
         }
 
+        var token = audit_token_t()
+        var tokenLen = socklen_t(MemoryLayout<audit_token_t>.size)
+        guard Darwin.getsockopt(fd, SOL_LOCAL, localPeerTokenOption, &token, &tokenLen) == 0,
+              tokenLen == socklen_t(MemoryLayout<audit_token_t>.size) else {
+            throw UnixSocketIPCError.peerSignatureRejected(
+                "LOCAL_PEERTOKEN failed: \(String(cString: strerror(errno)))"
+            )
+        }
+        let auditTokenData = withUnsafeBytes(of: token) { Data($0) }
+
         var peerPID: pid_t = 0
         var pidLen = socklen_t(MemoryLayout<pid_t>.size)
         _ = Darwin.getsockopt(fd, SOL_LOCAL, LOCAL_PEERPID, &peerPID, &pidLen)
+        if peerPID <= 0 {
+            peerPID = pid_t(bitPattern: token.val.5)
+        }
 
-        let processName = resolveProcessName(pid: peerPID) ?? "pid-\(peerPID)"
-        return IPCPeerContext(uid: peerUID, pid: peerPID, processName: processName)
+        let secAttrs: [String: Any] = [
+            kSecGuestAttributeAudit as String: auditTokenData,
+        ]
+        var secCode: SecCode?
+        let guestStatus = SecCodeCopyGuestWithAttributes(nil, secAttrs as CFDictionary, [], &secCode)
+        guard guestStatus == errSecSuccess, let secCode else {
+            throw UnixSocketIPCError.peerSignatureRejected(
+                "SecCodeCopyGuestWithAttributes failed (\(guestStatus))"
+            )
+        }
+
+        let validStatus = SecCodeCheckValidity(secCode, [], nil)
+        guard validStatus == errSecSuccess else {
+            throw UnixSocketIPCError.peerSignatureRejected(
+                "SecCodeCheckValidity failed (\(validStatus))"
+            )
+        }
+
+        var staticCode: SecStaticCode?
+        let staticStatus = SecCodeCopyStaticCode(secCode, [], &staticCode)
+        guard staticStatus == errSecSuccess, let staticCode else {
+            throw UnixSocketIPCError.peerSignatureRejected(
+                "SecCodeCopyStaticCode failed (\(staticStatus))"
+            )
+        }
+
+        var infoCF: CFDictionary?
+        let infoStatus = SecCodeCopySigningInformation(
+            staticCode,
+            SecCSFlags(rawValue: UInt32(kSecCSSigningInformation)),
+            &infoCF
+        )
+        guard infoStatus == errSecSuccess, let info = infoCF as? [String: Any] else {
+            throw UnixSocketIPCError.peerSignatureRejected(
+                "SecCodeCopySigningInformation failed (\(infoStatus))"
+            )
+        }
+
+        var pathCF: CFURL?
+        _ = SecCodeCopyPath(staticCode, [], &pathCF)
+        let resolvedPath = (pathCF as URL?)?.path ?? resolveProcessPath(pid: peerPID)
+
+        let signingIdentifier = info[kSecCodeInfoIdentifier as String] as? String
+        let teamIdentifier = info[kSecCodeInfoTeamIdentifier as String] as? String
+        let rawFlags = (info[kSecCodeInfoFlags as String] as? NSNumber)?.uint32Value ?? 0
+        let isAdHoc = (rawFlags & SecCodeSignatureFlags.adhoc.rawValue) != 0
+        let isHardenedRuntime = (rawFlags & SecCodeSignatureFlags.runtime.rawValue) != 0
+
+        let cdHashData = (info[kSecCodeInfoUnique as String] as? Data)
+            ?? (info[kSecCodeInfoCdHashes as String] as? [Data])?.first
+        let cdHashHex = cdHashData?.map { String(format: "%02x", $0) }.joined()
+
+        let lineage = collectProcessLineage(startingAt: peerPID)
+        let processName = lineage.first?.comm
+            ?? resolveProcessPath(pid: peerPID).map { URL(fileURLWithPath: $0).lastPathComponent }
+            ?? signingIdentifier
+            ?? "pid-\(peerPID)"
+
+        return IPCPeerContext(
+            uid: peerUID,
+            pid: peerPID,
+            processName: processName,
+            auditTokenData: auditTokenData,
+            signingIdentifier: signingIdentifier,
+            teamIdentifier: teamIdentifier,
+            cdHashHex: cdHashHex,
+            executablePath: resolvedPath,
+            isAdHoc: isAdHoc,
+            isHardenedRuntime: isHardenedRuntime,
+            parentLineage: lineage
+        )
     }
 
-    private static func resolveProcessName(pid: pid_t) -> String? {
+    static func resolveProcessPath(pid: pid_t) -> String? {
         guard pid > 0 else { return nil }
-        var nameBuf = [CChar](repeating: 0, count: Int(MAXPATHLEN))
-        let count = proc_name(pid, &nameBuf, UInt32(nameBuf.count))
-        guard count > 0 else { return nil }
-        let utf8 = nameBuf.prefix { $0 != 0 }.map { UInt8(bitPattern: $0) }
-        return String(bytes: utf8, encoding: .utf8)
+        var buffer = [CChar](repeating: 0, count: 4096)
+        let length = buffer.withUnsafeMutableBufferPointer { ptr -> Int32 in
+            guard let base = ptr.baseAddress else { return 0 }
+            return Darwin.proc_pidpath(pid, base, UInt32(ptr.count))
+        }
+        guard length > 0 else { return nil }
+        let bytes = buffer.prefix(Int(length)).map { UInt8(bitPattern: $0) }
+        return String(decoding: bytes, as: UTF8.self)
+    }
+
+    static func collectProcessLineage(startingAt startPID: pid_t, maxDepth: Int = 16) -> [ProcessLineageEntry] {
+        var result: [ProcessLineageEntry] = []
+        var visited = Set<pid_t>()
+        var currentPID = startPID
+
+        for _ in 0..<maxDepth {
+            guard currentPID > 0, !visited.contains(currentPID) else { break }
+            visited.insert(currentPID)
+
+            var info = proc_bsdinfo()
+            let size = Int32(MemoryLayout<proc_bsdinfo>.stride)
+            let readBytes = withUnsafeMutablePointer(to: &info) { ptr in
+                Darwin.proc_pidinfo(currentPID, PROC_PIDTBSDINFO, 0, ptr, size)
+            }
+            guard readBytes == size else { break }
+
+            let comm = withUnsafeBytes(of: info.pbi_comm) { raw -> String in
+                let bytes = raw.prefix(while: { $0 != 0 })
+                return String(decoding: bytes, as: UTF8.self)
+            }
+            let execPath = resolveProcessPath(pid: currentPID) ?? comm
+            result.append(
+                ProcessLineageEntry(
+                    pid: currentPID,
+                    ppid: info.pbi_ppid,
+                    uid: info.pbi_uid,
+                    comm: comm,
+                    executablePath: execPath
+                )
+            )
+            if currentPID == 1 || info.pbi_ppid == 0 || Int32(bitPattern: info.pbi_ppid) == currentPID {
+                break
+            }
+            currentPID = Int32(bitPattern: info.pbi_ppid)
+        }
+        return result
     }
 }
 
@@ -191,6 +353,8 @@ public final class UnixSocketIPCServer: @unchecked Sendable {
         }
         stateLock.unlock()
 
+        try UnixSocketIPCConfig.verifySocketPathSecurity(at: socketURL)
+
         let dir = socketURL.deletingLastPathComponent()
         do {
             try FileManager.default.createDirectory(
@@ -201,6 +365,7 @@ public final class UnixSocketIPCServer: @unchecked Sendable {
         } catch {
             throw UnixSocketIPCError.directoryCreationFailed(error.localizedDescription)
         }
+        try UnixSocketIPCConfig.verifySocketPathSecurity(at: socketURL)
 
         // Remove stale socket file if present.
         _ = Darwin.unlink(socketURL.path)
@@ -293,7 +458,9 @@ public final class UnixSocketIPCServer: @unchecked Sendable {
     private func handleClient(fd: Int32) {
         defer { Darwin.close(fd) }
 
-        var timeout = timeval(tv_sec: 130, tv_usec: 0)
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        var timeout = timeval(tv_sec: 150, tv_usec: 0)
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
 
@@ -338,17 +505,29 @@ public protocol DaemonIPCClient: Sendable {
 public struct UnixSocketIPCClient: DaemonIPCClient {
     public let socketURL: URL
     public let timeoutSeconds: Int
+    public let expectedServerSigningIdentifier: String?
+    public let expectedServerTeamIdentifier: String?
+    public let allowAdHocServer: Bool
 
     public init(
         socketURL: URL = UnixSocketIPCConfig.defaultSocketURL(),
-        timeoutSeconds: Int = 130
+        timeoutSeconds: Int = 150,
+        expectedServerSigningIdentifier: String? = nil,
+        expectedServerTeamIdentifier: String? = nil,
+        allowAdHocServer: Bool = true
     ) {
         self.socketURL = socketURL
         self.timeoutSeconds = timeoutSeconds
+        self.expectedServerSigningIdentifier = expectedServerSigningIdentifier
+        self.expectedServerTeamIdentifier = expectedServerTeamIdentifier
+        self.allowAdHocServer = allowAdHocServer
     }
 
     public func isDaemonReachable() -> Bool {
         guard FileManager.default.fileExists(atPath: socketURL.path) else {
+            return false
+        }
+        guard (try? UnixSocketIPCConfig.verifySocketPathSecurity(at: socketURL)) != nil else {
             return false
         }
         guard let response = try? send(IPCRequestEnvelope(method: .ping)) else {
@@ -358,12 +537,16 @@ public struct UnixSocketIPCClient: DaemonIPCClient {
     }
 
     public func send(_ request: IPCRequestEnvelope) throws -> IPCResponseEnvelope {
+        try UnixSocketIPCConfig.verifySocketPathSecurity(at: socketURL)
+
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
         guard fd >= 0 else {
             throw UnixSocketIPCError.connectFailed(errno: errno, message: String(cString: strerror(errno)))
         }
         defer { Darwin.close(fd) }
 
+        var noSigPipe: Int32 = 1
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
         var timeout = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
@@ -377,6 +560,25 @@ public struct UnixSocketIPCClient: DaemonIPCClient {
         guard connectResult == 0 else {
             let code = errno
             throw UnixSocketIPCError.connectFailed(errno: code, message: String(cString: strerror(code)))
+        }
+
+        // Mutual authentication: verify the listening daemon's kernel-attested LOCAL_PEERTOKEN and SecCode identity
+        // while the server connection is live, before transmitting any request frame.
+        let serverPeer = try UnixSocketIPCConfig.inspectPeer(fd: fd)
+        if !allowAdHocServer && serverPeer.isAdHoc {
+            throw UnixSocketIPCError.peerSignatureRejected("Ad-hoc server binary is not permitted.")
+        }
+        if let expectedTeam = expectedServerTeamIdentifier,
+           serverPeer.teamIdentifier != expectedTeam {
+            throw UnixSocketIPCError.peerSignatureRejected(
+                "Server Team ID mismatch: expected \(expectedTeam), got \(serverPeer.teamIdentifier ?? "none")"
+            )
+        }
+        if let expectedSign = expectedServerSigningIdentifier,
+           serverPeer.signingIdentifier != expectedSign {
+            throw UnixSocketIPCError.peerSignatureRejected(
+                "Server signing identifier mismatch: expected \(expectedSign), got \(serverPeer.signingIdentifier ?? "none")"
+            )
         }
 
         let encoder = JSONEncoder()

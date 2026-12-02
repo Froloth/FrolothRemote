@@ -4,12 +4,20 @@ import CoreImage
 import Foundation
 
 enum KCSecretMacBrandIcon {
+    private static var resourceBundle: Bundle {
+        #if SWIFT_PACKAGE
+        Bundle.module
+        #else
+        Bundle.main
+        #endif
+    }
+
     static var nsImage: NSImage? {
-        if let url = Bundle.module.url(forResource: "AppIcon", withExtension: "png"),
+        if let url = resourceBundle.url(forResource: "AppIcon", withExtension: "png"),
            let img = NSImage(contentsOf: url) {
             return img
         }
-        if let url = Bundle.module.url(forResource: "AppIcon", withExtension: "icns"),
+        if let url = resourceBundle.url(forResource: "AppIcon", withExtension: "icns"),
            let img = NSImage(contentsOf: url) {
             return img
         }

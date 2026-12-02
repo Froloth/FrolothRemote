@@ -1,0 +1,234 @@
+import CryptoKit
+import Foundation
+import KcSecretCrypto
+import KcSecretDomain
+import KcSecretProtocol
+import KcSecretStorage
+
+/// Payload fanned out over CloudKit Private DB (`ApprovalRelayZone`) and Swiftail P2P
+/// to all paired same-Apple-Account devices for Any-One-Device-Wins approval.
+public struct HybridApprovalDispatchEnvelope: Codable, Equatable, Sendable {
+    public let request: ApprovalRequest
+    public let challengeNonce: Data
+    public let dispatchedAt: Date
+
+    public init(request: ApprovalRequest, challengeNonce: Data, dispatchedAt: Date = Date()) {
+        self.request = request
+        self.challengeNonce = challengeNonce
+        self.dispatchedAt = dispatchedAt
+    }
+}
+
+/// Coordinates simultaneous Any-One-Device-Wins approval fan-out across:
+/// 1. Local Mac interactive approval / Touch ID
+/// 2. CloudKit Private DB `ApprovalRelayZone` (iPhone, iPad, multi-Mac, standalone Apple Watch)
+/// 3. Swiftail P2P remote approval channels
+/// And supports Zero-Key-When-Locked HPKE single-item DEK release when the local Mac has no cached Master Key.
+public final class HybridApprovalOrchestrator: RemoteApprovalChannel, @unchecked Sendable {
+    public let channelName = "hybrid_cloudkit_swiftail_v3"
+
+    public let arbiter: ApprovalArbiter
+    public let pairedDevicesProvider: @Sendable () -> [DeviceKeyDescriptor]
+    public let cloudKitRelay: (any CloudKitApprovalRelayTransport)?
+    public let cloudKitRelayProvider: (@Sendable () -> (any CloudKitApprovalRelayTransport)?)?
+    public let swiftailDispatcher: (@Sendable (HybridApprovalDispatchEnvelope) -> Void)?
+    public let swiftailDismisser: (@Sendable (UUID, [UUID], UUID?) -> Void)?
+    public let requesterDeviceID: UUID
+    public let pollInterval: TimeInterval
+    public let defaultTimeoutSeconds: TimeInterval
+
+    private func activeCloudKitRelay() -> (any CloudKitApprovalRelayTransport)? {
+        cloudKitRelayProvider?() ?? cloudKitRelay
+    }
+
+    public var isAvailable: Bool {
+        !pairedDevicesProvider().isEmpty
+    }
+
+    public init(
+        arbiter: ApprovalArbiter = ApprovalArbiter(requireCanonicalDigest: true),
+        pairedDevices: @escaping @Sendable () -> [DeviceKeyDescriptor] = { [] },
+        cloudKitRelay: (any CloudKitApprovalRelayTransport)? = nil,
+        swiftailDispatcher: (@Sendable (HybridApprovalDispatchEnvelope) -> Void)? = nil,
+        swiftailDismisser: (@Sendable (UUID, [UUID], UUID?) -> Void)? = nil,
+        requesterDeviceID: UUID = UUID(),
+        pollInterval: TimeInterval = 0.05,
+        defaultTimeoutSeconds: TimeInterval = 30,
+        cloudKitRelayProvider: (@Sendable () -> (any CloudKitApprovalRelayTransport)?)? = nil
+    ) {
+        self.arbiter = arbiter
+        self.pairedDevicesProvider = pairedDevices
+        self.cloudKitRelay = cloudKitRelay
+        self.cloudKitRelayProvider = cloudKitRelayProvider
+        self.swiftailDispatcher = swiftailDispatcher
+        self.swiftailDismisser = swiftailDismisser
+        self.requesterDeviceID = requesterDeviceID
+        self.pollInterval = pollInterval
+        self.defaultTimeoutSeconds = defaultTimeoutSeconds
+    }
+
+    public func requestApproval(_ request: ApprovalRequest) throws -> ApprovalDecision {
+        try requestApprovalWithSignedResponse(request).decision
+    }
+
+    /// Cancels an in-flight approval request and dismisses remote devices (e.g., when local Mac won the race).
+    public func cancelPending(requestID: UUID) {
+        _ = arbiter.timeoutIfPending(requestID: requestID)
+    }
+
+    /// Fans out `request` to CloudKit + Swiftail and waits on `ApprovalArbiter` for the first valid terminal decision.
+    /// Returns both the `ApprovalDecision` and the winning `SignedRemoteApprovalResponse` (containing HPKE DEK boxes if locked).
+    public func requestApprovalWithSignedResponse(
+        _ request: ApprovalRequest,
+        timeoutSeconds: TimeInterval? = nil
+    ) throws -> (decision: ApprovalDecision, response: SignedRemoteApprovalResponse?) {
+        let activeDevices = pairedDevicesProvider()
+        guard !activeDevices.isEmpty else {
+            return (.unavailable("No paired Apple devices registered."), nil)
+        }
+
+        let challengeNonce = try TOTPAuth.randomBytes(count: 32)
+        let relay = activeCloudKitRelay()
+        let p2pDismisser = swiftailDismisser
+        let reqID = request.id
+
+        arbiter.registerPendingRequest(
+            request,
+            challengeNonce: challengeNonce,
+            pairedDevices: activeDevices,
+            onDismissLosingDevices: { losers, winner in
+                try? relay?.dismissApprovalRequest(requestID: reqID)
+                p2pDismisser?(reqID, losers, winner)
+            }
+        )
+
+        let envelope = HybridApprovalDispatchEnvelope(
+            request: request,
+            challengeNonce: challengeNonce,
+            dispatchedAt: request.createdAt
+        )
+        if let relay {
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let payload = try encoder.encode(envelope)
+            do {
+                try relay.publishApprovalRequest(payload, requestID: request.id)
+            } catch {
+                fputs("[kc-secret] CloudKit publishApprovalRequest failed for \(request.id.uuidString): \(error.localizedDescription)\n", stderr)
+            }
+        }
+        swiftailDispatcher?(envelope)
+
+        let maxWait = min(
+            timeoutSeconds ?? defaultTimeoutSeconds,
+            max(0.05, request.expiresAt.timeIntervalSince(Date()))
+        )
+        let deadline = Date().addingTimeInterval(maxWait)
+
+        while Date() < deadline {
+            if let existing = arbiter.currentDecision(for: request.id) {
+                return existing
+            }
+            if let relay,
+               let (respData, _) = try? relay.fetchApprovalResponse(requestID: request.id) {
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                if let signed = try? decoder.decode(SignedRemoteApprovalResponse.self, from: respData) {
+                    _ = arbiter.submitRemoteResponse(signed)
+                    if let won = arbiter.currentDecision(for: request.id) {
+                        return won
+                    }
+                }
+            }
+            Thread.sleep(forTimeInterval: pollInterval)
+        }
+
+        _ = arbiter.timeoutIfPending(requestID: request.id)
+        return arbiter.currentDecision(for: request.id) ?? (.timedOut, nil)
+    }
+
+    /// Zero-Key-When-Locked path:
+    /// When the Mac daemon has no cached/unlocked Master Key, generates an ephemeral X25519 keypair,
+    /// attaches wrapped DEK descriptors for ONLY the requested keys, races remote devices for approval + HPKE-sealed DEKs,
+    /// decrypts ONLY those requested items in memory, and immediately wipes the 32-byte DEKs.
+    public func resolveLockedSecretsViaHPKE(
+        keys: [String],
+        vault: EncryptedVaultStore,
+        action: String,
+        domain: String? = nil,
+        reason: String? = nil,
+        commandSummary: String? = nil,
+        callerProcess: String? = nil,
+        callerIdentityDigest: String? = nil,
+        workingDirectory: String? = nil,
+        requiredAuthLevel: SecretAuthLevel = .standard,
+        isPlaintextEquivalentExec: Bool = false,
+        allowWatchHighRiskApprovals: Bool = false,
+        timeoutSeconds: TimeInterval? = nil
+    ) throws -> (decision: ApprovalDecision, secrets: [String: String]) {
+        var descriptors: [WrappedDEKDescriptor] = []
+        for keyName in keys {
+            guard let desc = try vault.wrappedDEKDescriptor(forLookupName: keyName) else {
+                throw EnvelopeCryptoError.decryptionFailed
+            }
+            descriptors.append(desc)
+        }
+
+        let macEphemeralPrivate = Curve25519.KeyAgreement.PrivateKey()
+        let request = ApprovalRequest(
+            keys: keys,
+            action: action,
+            domain: domain,
+            reason: reason,
+            commandSummary: commandSummary,
+            callerProcess: callerProcess,
+            callerIdentityDigest: callerIdentityDigest,
+            workingDirectory: workingDirectory,
+            requiredAuthLevel: requiredAuthLevel,
+            allowRemoteUnlock: true,
+            preferRemoteUnlock: true,
+            requesterDeviceID: requesterDeviceID,
+            macEphemeralPublicKey: macEphemeralPrivate.publicKey.rawRepresentation,
+            wrappedDEKs: descriptors,
+            isPlaintextEquivalentExec: isPlaintextEquivalentExec,
+            allowWatchHighRiskApprovals: allowWatchHighRiskApprovals
+        )
+
+        let (decision, signedResponse) = try requestApprovalWithSignedResponse(request, timeoutSeconds: timeoutSeconds)
+        guard decision.isApproved, let signedResponse else {
+            return (decision, [:])
+        }
+
+        guard let requestDigest = signedResponse.requestDigest,
+              let hpkeBoxes = signedResponse.unwrappedDEKs,
+              !hpkeBoxes.isEmpty else {
+            return (.unavailable("Remote responder approved request without Zero-Key-When-Locked HPKE DEK release."), [:])
+        }
+
+        var boxByRecordID: [UUID: HPKEDEKBox] = [:]
+        for box in hpkeBoxes {
+            boxByRecordID[box.recordID] = box
+        }
+
+        var decryptedSecrets: [String: String] = [:]
+        for desc in descriptors {
+            guard let hpkeBox = boxByRecordID[desc.recordID] else {
+                return (.unavailable("Missing HPKE DEK box for key '\(desc.lookupName)'."), [:])
+            }
+            var rawDEK = try HPKEDEKCrypto.openDEK(
+                hpkeBox,
+                macEphemeralPrivateKey: macEphemeralPrivate,
+                requestDigest: requestDigest,
+                responderDeviceID: signedResponse.deviceID
+            )
+            defer { MemoryZeroizer.zeroize(&rawDEK) }
+
+            guard let value = try vault.openWithUnwrappedDEK(name: desc.lookupName, dekData: rawDEK) else {
+                return (.unavailable("Failed to open Vault item '\(desc.lookupName)' with HPKE DEK."), [:])
+            }
+            decryptedSecrets[desc.lookupName] = value
+        }
+
+        return (decision, decryptedSecrets)
+    }
+}

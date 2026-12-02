@@ -1,0 +1,856 @@
+import CryptoKit
+import Foundation
+import KcSecretDomain
+
+/// Process ancestor entry gathered via `proc_pidinfo(PROC_PIDTBSDINFO)` + `proc_pidpath`.
+public struct ProcessLineageEntry: Codable, Equatable, Sendable {
+    public let pid: Int32
+    public let ppid: UInt32
+    public let uid: UInt32
+    public let comm: String
+    public let executablePath: String
+
+    public init(pid: Int32, ppid: UInt32, uid: UInt32, comm: String, executablePath: String) {
+        self.pid = pid
+        self.ppid = ppid
+        self.uid = uid
+        self.comm = comm
+        self.executablePath = executablePath
+    }
+}
+
+/// JSON-RPC message types for CLI <-> KCSecretMac Unix Domain Socket IPC bridge.
+/// Raw secrets NEVER cross this IPC boundary.
+public enum IPCMethod: String, Codable, Equatable, Sendable {
+    case ping
+    case status
+    case listKeys = "list_keys"
+    case keyStatus = "key_status"
+    case requestSecretEntry = "request_secret_entry"
+    // Broker-internal secret execution & capability leases (zero plaintext across IPC)
+    case runWithBroker = "run_with_broker"
+    case webLoginWithBroker = "web_login_with_broker"
+    case webRequestWithBroker = "web_request_with_broker"
+    case issueLease = "issue_lease"
+    case delegateLease = "delegate_lease"
+    case revokeLease = "revoke_lease"
+    case execWithLease = "exec_with_lease"
+    case httpWithLease = "http_with_lease"
+    case createSealedDrop = "create_sealed_drop"
+    case bridgeKeychain = "bridge_keychain"
+    case startRemoteWebSession = "start_remote_web_session"
+}
+
+public enum CapabilityActionKind: Codable, Equatable, Sendable {
+    case exec(binaryPaths: [String], allowShell: Bool)
+    case httpProxy(domains: [String], methods: [String], pathPrefixes: [String])
+    case webLogin(domains: [String])
+    case webRequest(domains: [String])
+
+    public var summaryDescription: String {
+        switch self {
+        case let .exec(binaryPaths, allowShell):
+            let bins = binaryPaths.isEmpty ? "*" : binaryPaths.joined(separator: ",")
+            return "exec(\(bins),shell=\(allowShell))"
+        case let .httpProxy(domains, methods, pathPrefixes):
+            let d = domains.joined(separator: ",")
+            let m = methods.isEmpty ? "*" : methods.joined(separator: ",")
+            let p = pathPrefixes.isEmpty ? "/*" : pathPrefixes.joined(separator: ",")
+            return "http(\(d),methods=\(m),paths=\(p))"
+        case let .webLogin(domains):
+            return "web_login(\(domains.joined(separator: ",")))"
+        case let .webRequest(domains):
+            return "web_request(\(domains.joined(separator: ",")))"
+        }
+    }
+}
+
+public struct IPCEnvBinding: Codable, Equatable, Sendable {
+    public let envVar: String
+    public let keyName: String
+    public init(envVar: String, keyName: String) {
+        self.envVar = envVar
+        self.keyName = keyName
+    }
+}
+
+public struct IPCFDBinding: Codable, Equatable, Sendable {
+    public let envVar: String
+    public let keyName: String
+    public init(envVar: String, keyName: String) {
+        self.envVar = envVar
+        self.keyName = keyName
+    }
+}
+
+/// Executes `kc-secret run` directly inside the broker daemon so raw secret bytes NEVER leave `KCSecretMac`.
+public struct IPCBrokerRunRequest: Codable, Equatable, Sendable {
+    public let envBindings: [IPCEnvBinding]
+    public let fdBindings: [IPCFDBinding]
+    public let stdinKey: String?
+    public let command: String
+    public let arguments: [String]
+    public let workingDirectory: String?
+    public let reason: String?
+    public let allowRemoteUnlock: Bool
+    public let preferRemoteUnlock: Bool
+
+    public init(
+        envBindings: [IPCEnvBinding] = [],
+        fdBindings: [IPCFDBinding] = [],
+        stdinKey: String? = nil,
+        command: String,
+        arguments: [String] = [],
+        workingDirectory: String? = nil,
+        reason: String? = nil,
+        allowRemoteUnlock: Bool = true,
+        preferRemoteUnlock: Bool = false
+    ) {
+        self.envBindings = envBindings
+        self.fdBindings = fdBindings
+        self.stdinKey = stdinKey
+        self.command = command
+        self.arguments = arguments
+        self.workingDirectory = workingDirectory
+        self.reason = reason
+        self.allowRemoteUnlock = allowRemoteUnlock
+        self.preferRemoteUnlock = preferRemoteUnlock
+    }
+}
+
+public struct IPCExecWithLeaseResult: Codable, Equatable, Sendable {
+    public let childExitCode: Int32
+    public let redactedStdout: String
+    public let redactedStderr: String
+    public let approvedBy: ApprovalAuthMethod?
+    public let deviceName: String?
+
+    public init(
+        childExitCode: Int32,
+        redactedStdout: String = "",
+        redactedStderr: String = "",
+        approvedBy: ApprovalAuthMethod? = nil,
+        deviceName: String? = nil
+    ) {
+        self.childExitCode = childExitCode
+        self.redactedStdout = redactedStdout
+        self.redactedStderr = redactedStderr
+        self.approvedBy = approvedBy
+        self.deviceName = deviceName
+    }
+}
+
+public struct IPCLeaseIssueRequest: Codable, Equatable, Sendable {
+    public let keys: [String]
+    public let allowedActions: [CapabilityActionKind]
+    public let maxUses: Int
+    public let ttlSeconds: Int
+    public let maxDepth: Int
+    public let recipientDigest: String?
+    public let reason: String?
+    public let workingDirectory: String?
+    public let allowRemoteUnlock: Bool
+    public let preferRemoteUnlock: Bool
+
+    public init(
+        keys: [String],
+        allowedActions: [CapabilityActionKind],
+        maxUses: Int = 1,
+        ttlSeconds: Int = 300,
+        maxDepth: Int = 0,
+        recipientDigest: String? = nil,
+        reason: String? = nil,
+        workingDirectory: String? = nil,
+        allowRemoteUnlock: Bool = true,
+        preferRemoteUnlock: Bool = false
+    ) {
+        self.keys = keys
+        self.allowedActions = allowedActions
+        self.maxUses = maxUses
+        self.ttlSeconds = ttlSeconds
+        self.maxDepth = maxDepth
+        self.recipientDigest = recipientDigest
+        self.reason = reason
+        self.workingDirectory = workingDirectory
+        self.allowRemoteUnlock = allowRemoteUnlock
+        self.preferRemoteUnlock = preferRemoteUnlock
+    }
+}
+
+public struct IPCLeaseIssuedResult: Codable, Equatable, Sendable {
+    public let leaseID: UUID
+    public let expiresAt: Date
+    public let remainingUses: Int
+    public let maxDepth: Int
+    public let depth: Int
+    public let scopeSummary: String
+    public let approvedBy: ApprovalAuthMethod
+    public let deviceName: String?
+
+    public init(
+        leaseID: UUID,
+        expiresAt: Date,
+        remainingUses: Int,
+        maxDepth: Int,
+        depth: Int = 0,
+        scopeSummary: String,
+        approvedBy: ApprovalAuthMethod,
+        deviceName: String? = nil
+    ) {
+        self.leaseID = leaseID
+        self.expiresAt = expiresAt
+        self.remainingUses = remainingUses
+        self.maxDepth = maxDepth
+        self.depth = depth
+        self.scopeSummary = scopeSummary
+        self.approvedBy = approvedBy
+        self.deviceName = deviceName
+    }
+}
+
+public struct IPCLeaseDelegateRequest: Codable, Equatable, Sendable {
+    public let parentLeaseID: UUID
+    public let keys: [String]
+    public let allowedActions: [CapabilityActionKind]
+    public let uses: Int
+    public let ttlSeconds: Int?
+    public let toHolderDigest: String?
+
+    public init(
+        parentLeaseID: UUID,
+        keys: [String],
+        allowedActions: [CapabilityActionKind],
+        uses: Int = 1,
+        ttlSeconds: Int? = nil,
+        toHolderDigest: String? = nil
+    ) {
+        self.parentLeaseID = parentLeaseID
+        self.keys = keys
+        self.allowedActions = allowedActions
+        self.uses = uses
+        self.ttlSeconds = ttlSeconds
+        self.toHolderDigest = toHolderDigest
+    }
+}
+
+public struct IPCLeaseRevokeRequest: Codable, Equatable, Sendable {
+    public let leaseID: UUID
+    public init(leaseID: UUID) { self.leaseID = leaseID }
+}
+
+public struct IPCExecWithLeaseRequest: Codable, Equatable, Sendable {
+    public let leaseID: UUID
+    public let envBindings: [IPCEnvBinding]
+    public let fdBindings: [IPCFDBinding]
+    public let stdinKey: String?
+    public let command: String
+    public let arguments: [String]
+    public let workingDirectory: String?
+
+    public init(
+        leaseID: UUID,
+        envBindings: [IPCEnvBinding] = [],
+        fdBindings: [IPCFDBinding] = [],
+        stdinKey: String? = nil,
+        command: String,
+        arguments: [String] = [],
+        workingDirectory: String? = nil
+    ) {
+        self.leaseID = leaseID
+        self.envBindings = envBindings
+        self.fdBindings = fdBindings
+        self.stdinKey = stdinKey
+        self.command = command
+        self.arguments = arguments
+        self.workingDirectory = workingDirectory
+    }
+}
+
+public struct IPCHTTPWithLeaseRequest: Codable, Equatable, Sendable {
+    public let leaseID: UUID
+    public let keyName: String
+    public let domain: String
+    public let method: String
+    public let url: String
+    public let injectHeaderName: String?
+    public let injectBearerPrefix: Bool
+    public let extraHeaders: [String: String]
+    public let bodyBase64: String?
+    public let allowInsecureLoopback: Bool
+
+    public init(
+        leaseID: UUID,
+        keyName: String,
+        domain: String,
+        method: String = "GET",
+        url: String,
+        injectHeaderName: String? = "Authorization",
+        injectBearerPrefix: Bool = true,
+        extraHeaders: [String: String] = [:],
+        bodyBase64: String? = nil,
+        allowInsecureLoopback: Bool = false
+    ) {
+        self.leaseID = leaseID
+        self.keyName = keyName
+        self.domain = domain
+        self.method = method
+        self.url = url
+        self.injectHeaderName = injectHeaderName
+        self.injectBearerPrefix = injectBearerPrefix
+        self.extraHeaders = extraHeaders
+        self.bodyBase64 = bodyBase64
+        self.allowInsecureLoopback = allowInsecureLoopback
+    }
+}
+
+public struct IPCHTTPWithLeaseResult: Codable, Equatable, Sendable {
+    public let statusCode: Int
+    public let finalURL: String
+    public let headers: [String: String]
+    public let redactedBody: String
+
+    public init(statusCode: Int, finalURL: String, headers: [String: String], redactedBody: String) {
+        self.statusCode = statusCode
+        self.finalURL = finalURL
+        self.headers = headers
+        self.redactedBody = redactedBody
+    }
+}
+
+public struct IPCSealedDropCreateRequest: Codable, Equatable, Sendable {
+    public let keyName: String
+    public let mode: SealedDropMode
+    public let recipientPublicKeyBase64: String?
+    public let recipientHint: String?
+    public let ttlSeconds: Int
+    public let reason: String?
+    public let allowRemoteUnlock: Bool
+    public let preferRemoteUnlock: Bool
+
+    public init(
+        keyName: String,
+        mode: SealedDropMode = .externalHumanLink,
+        recipientPublicKeyBase64: String? = nil,
+        recipientHint: String? = nil,
+        ttlSeconds: Int = 300,
+        reason: String? = nil,
+        allowRemoteUnlock: Bool = true,
+        preferRemoteUnlock: Bool = false
+    ) {
+        self.keyName = keyName
+        self.mode = mode
+        self.recipientPublicKeyBase64 = recipientPublicKeyBase64
+        self.recipientHint = recipientHint
+        self.ttlSeconds = ttlSeconds
+        self.reason = reason
+        self.allowRemoteUnlock = allowRemoteUnlock
+        self.preferRemoteUnlock = preferRemoteUnlock
+    }
+}
+
+public struct IPCSealedDropCreateResult: Codable, Equatable, Sendable {
+    public let descriptor: SealedDropDescriptor
+    public let dropURL: String?
+    public let knownPeerEncapsulatedKeyBase64: String?
+    public let knownPeerCiphertextBase64: String?
+    public let approvedBy: ApprovalAuthMethod
+    public let deviceName: String?
+
+    public init(
+        descriptor: SealedDropDescriptor,
+        dropURL: String? = nil,
+        knownPeerEncapsulatedKeyBase64: String? = nil,
+        knownPeerCiphertextBase64: String? = nil,
+        approvedBy: ApprovalAuthMethod,
+        deviceName: String? = nil
+    ) {
+        self.descriptor = descriptor
+        self.dropURL = dropURL
+        self.knownPeerEncapsulatedKeyBase64 = knownPeerEncapsulatedKeyBase64
+        self.knownPeerCiphertextBase64 = knownPeerCiphertextBase64
+        self.approvedBy = approvedBy
+        self.deviceName = deviceName
+    }
+}
+
+public enum IPCBridgeOperation: String, Codable, Equatable, Sendable {
+    case list
+    case enroll
+    case remove
+    case syncDrift = "sync_drift"
+}
+
+public struct IPCBridgeActionRequest: Codable, Equatable, Sendable {
+    public let operation: IPCBridgeOperation
+    public let vaultKeyName: String?
+    public let service: String?
+    public let account: String?
+    public let itemClass: String?
+
+    public init(
+        operation: IPCBridgeOperation,
+        vaultKeyName: String? = nil,
+        service: String? = nil,
+        account: String? = nil,
+        itemClass: String? = nil
+    ) {
+        self.operation = operation
+        self.vaultKeyName = vaultKeyName
+        self.service = service
+        self.account = account
+        self.itemClass = itemClass
+    }
+}
+
+public struct IPCBridgedItemView: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let vaultKeyName: String
+    public let service: String
+    public let account: String
+    public let itemClass: String
+    public let lastObservedModifiedAt: Date?
+    public let mirroredAt: Date
+    public let driftDetected: Bool
+
+    public init(
+        id: UUID,
+        vaultKeyName: String,
+        service: String,
+        account: String,
+        itemClass: String,
+        lastObservedModifiedAt: Date?,
+        mirroredAt: Date,
+        driftDetected: Bool
+    ) {
+        self.id = id
+        self.vaultKeyName = vaultKeyName
+        self.service = service
+        self.account = account
+        self.itemClass = itemClass
+        self.lastObservedModifiedAt = lastObservedModifiedAt
+        self.mirroredAt = mirroredAt
+        self.driftDetected = driftDetected
+    }
+}
+
+public struct IPCBridgeActionResult: Codable, Equatable, Sendable {
+    public let items: [IPCBridgedItemView]
+    public let syncedCount: Int
+    public let driftCount: Int
+
+    public init(items: [IPCBridgedItemView], syncedCount: Int = 0, driftCount: Int = 0) {
+        self.items = items
+        self.syncedCount = syncedCount
+        self.driftCount = driftCount
+    }
+}
+
+public struct IPCRemoteWebStartRequest: Codable, Equatable, Sendable {
+    public let keyName: String
+    public let reason: String?
+    public let ttlSeconds: Int?
+    public let oneTime: Bool
+    public let domain: String?
+    public let username: String?
+    public let waitForCompletion: Bool
+    public let timeoutSeconds: Int
+
+    public init(
+        keyName: String,
+        reason: String? = nil,
+        ttlSeconds: Int? = nil,
+        oneTime: Bool = false,
+        domain: String? = nil,
+        username: String? = nil,
+        waitForCompletion: Bool = true,
+        timeoutSeconds: Int = 180
+    ) {
+        self.keyName = keyName
+        self.reason = reason
+        self.ttlSeconds = ttlSeconds
+        self.oneTime = oneTime
+        self.domain = domain
+        self.username = username
+        self.waitForCompletion = waitForCompletion
+        self.timeoutSeconds = timeoutSeconds
+    }
+}
+
+public struct IPCRemoteWebStartResult: Codable, Equatable, Sendable {
+    public let url: String
+    public let rpID: String
+    public let expiresAt: Date
+    public let completed: Bool
+    public let maskedPreview: String?
+    public let byteCount: Int?
+    public let verifiedBy: ApprovalAuthMethod?
+
+    public init(
+        url: String,
+        rpID: String,
+        expiresAt: Date,
+        completed: Bool,
+        maskedPreview: String? = nil,
+        byteCount: Int? = nil,
+        verifiedBy: ApprovalAuthMethod? = nil
+    ) {
+        self.url = url
+        self.rpID = rpID
+        self.expiresAt = expiresAt
+        self.completed = completed
+        self.maskedPreview = maskedPreview
+        self.byteCount = byteCount
+        self.verifiedBy = verifiedBy
+    }
+}
+
+public struct IPCKeyStatusRequest: Codable, Equatable, Sendable {
+    public let keyName: String
+
+    public init(keyName: String) {
+        self.keyName = keyName
+    }
+}
+
+public struct IPCSecretEntryRequest: Codable, Equatable, Sendable {
+    public let keyName: String
+    public let reason: String?
+    public let ttlSeconds: Int?
+    public let oneTime: Bool
+    public let domain: String?
+    public let username: String?
+    public let preferRemote: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case keyName
+        case reason
+        case ttlSeconds
+        case oneTime
+        case domain
+        case username
+        case preferRemote
+    }
+
+    public init(
+        keyName: String,
+        reason: String? = nil,
+        ttlSeconds: Int? = nil,
+        oneTime: Bool = false,
+        domain: String? = nil,
+        username: String? = nil,
+        preferRemote: Bool = false
+    ) {
+        self.keyName = keyName
+        self.reason = reason
+        self.ttlSeconds = ttlSeconds
+        self.oneTime = oneTime
+        self.domain = domain
+        self.username = username
+        self.preferRemote = preferRemote
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.keyName = try c.decode(String.self, forKey: .keyName)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        self.ttlSeconds = try c.decodeIfPresent(Int.self, forKey: .ttlSeconds)
+        self.oneTime = try c.decodeIfPresent(Bool.self, forKey: .oneTime) ?? false
+        self.domain = try c.decodeIfPresent(String.self, forKey: .domain)
+        self.username = try c.decodeIfPresent(String.self, forKey: .username)
+        self.preferRemote = try c.decodeIfPresent(Bool.self, forKey: .preferRemote) ?? false
+    }
+}
+
+public struct IPCDaemonStatus: Codable, Equatable, Sendable {
+    public let version: String
+    public let vaultRecordCount: Int
+    public let isUnlocked: Bool
+    public let remoteUnlockAvailable: Bool
+    public let remoteSystemPasswordFallbackEnabled: Bool
+    public let allowWatchHighRiskApprovals: Bool
+    public let cloudKitSyncEnabled: Bool
+    public let activeLeaseCount: Int
+    public let swiftailState: String
+    public let swiftailFQDN: String?
+    public let remoteWebBaseURL: String?
+
+    public init(
+        version: String = "3.0.0",
+        vaultRecordCount: Int,
+        isUnlocked: Bool = false,
+        remoteUnlockAvailable: Bool,
+        remoteSystemPasswordFallbackEnabled: Bool,
+        allowWatchHighRiskApprovals: Bool = false,
+        cloudKitSyncEnabled: Bool = false,
+        activeLeaseCount: Int = 0,
+        swiftailState: String = "stopped",
+        swiftailFQDN: String? = nil,
+        remoteWebBaseURL: String? = nil
+    ) {
+        self.version = version
+        self.vaultRecordCount = vaultRecordCount
+        self.isUnlocked = isUnlocked
+        self.remoteUnlockAvailable = remoteUnlockAvailable
+        self.remoteSystemPasswordFallbackEnabled = remoteSystemPasswordFallbackEnabled
+        self.allowWatchHighRiskApprovals = allowWatchHighRiskApprovals
+        self.cloudKitSyncEnabled = cloudKitSyncEnabled
+        self.activeLeaseCount = activeLeaseCount
+        self.swiftailState = swiftailState
+        self.swiftailFQDN = swiftailFQDN
+        self.remoteWebBaseURL = remoteWebBaseURL
+    }
+}
+
+public struct IPCKeyMetadataItem: Codable, Equatable, Sendable {
+    public let name: String
+    public let domain: String?
+    public let username: String?
+    public let maskedPreview: String?
+    public let byteCount: Int?
+    public let modifiedAt: Date?
+    public let policy: SecretPolicy
+    public let tags: [String]
+
+    public init(
+        name: String,
+        domain: String? = nil,
+        username: String? = nil,
+        maskedPreview: String? = nil,
+        byteCount: Int? = nil,
+        modifiedAt: Date? = nil,
+        policy: SecretPolicy = .persistent,
+        tags: [String] = []
+    ) {
+        self.name = name
+        self.domain = domain
+        self.username = username
+        self.maskedPreview = maskedPreview
+        self.byteCount = byteCount
+        self.modifiedAt = modifiedAt
+        self.policy = policy
+        self.tags = tags
+    }
+
+    public init(from metadata: SecretMetadata) {
+        self.name = metadata.name
+        self.domain = metadata.domain
+        self.username = metadata.username
+        self.maskedPreview = metadata.maskedPreview
+        self.byteCount = metadata.byteCount
+        self.modifiedAt = metadata.modifiedAt
+        self.policy = metadata.policy
+        self.tags = metadata.tags
+    }
+
+    public func toSecretMetadata() -> SecretMetadata {
+        SecretMetadata(
+            name: name,
+            byteCount: byteCount,
+            modifiedAt: modifiedAt,
+            policy: policy,
+            domain: domain,
+            username: username,
+            tags: tags,
+            maskedPreview: maskedPreview
+        )
+    }
+}
+
+public struct IPCSecretEntryResult: Codable, Equatable, Sendable {
+    public let keyName: String
+    public let maskedPreview: String
+    public let byteCount: Int
+    public let policy: SecretPolicy
+
+    public init(
+        keyName: String,
+        maskedPreview: String,
+        byteCount: Int,
+        policy: SecretPolicy
+    ) {
+        self.keyName = keyName
+        self.maskedPreview = maskedPreview
+        self.byteCount = byteCount
+        self.policy = policy
+    }
+}
+
+/// Wire request envelope sent from `kc-secret` CLI / MCP to `KCSecretMac` over the local Unix Domain Socket.
+public struct IPCRequestEnvelope: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let method: IPCMethod
+    public let keyStatus: IPCKeyStatusRequest?
+    public let secretEntry: IPCSecretEntryRequest?
+    public let brokerRun: IPCBrokerRunRequest?
+    public let leaseIssue: IPCLeaseIssueRequest?
+    public let leaseDelegate: IPCLeaseDelegateRequest?
+    public let leaseRevoke: IPCLeaseRevokeRequest?
+    public let execWithLease: IPCExecWithLeaseRequest?
+    public let httpWithLease: IPCHTTPWithLeaseRequest?
+    public let sealedDropCreate: IPCSealedDropCreateRequest?
+    public let bridgeAction: IPCBridgeActionRequest?
+    public let remoteWebStart: IPCRemoteWebStartRequest?
+
+    public init(
+        id: UUID = UUID(),
+        method: IPCMethod,
+        keyStatus: IPCKeyStatusRequest? = nil,
+        secretEntry: IPCSecretEntryRequest? = nil,
+        brokerRun: IPCBrokerRunRequest? = nil,
+        leaseIssue: IPCLeaseIssueRequest? = nil,
+        leaseDelegate: IPCLeaseDelegateRequest? = nil,
+        leaseRevoke: IPCLeaseRevokeRequest? = nil,
+        execWithLease: IPCExecWithLeaseRequest? = nil,
+        httpWithLease: IPCHTTPWithLeaseRequest? = nil,
+        sealedDropCreate: IPCSealedDropCreateRequest? = nil,
+        bridgeAction: IPCBridgeActionRequest? = nil,
+        remoteWebStart: IPCRemoteWebStartRequest? = nil
+    ) {
+        self.id = id
+        self.method = method
+        self.keyStatus = keyStatus
+        self.secretEntry = secretEntry
+        self.brokerRun = brokerRun
+        self.leaseIssue = leaseIssue
+        self.leaseDelegate = leaseDelegate
+        self.leaseRevoke = leaseRevoke
+        self.execWithLease = execWithLease
+        self.httpWithLease = httpWithLease
+        self.sealedDropCreate = sealedDropCreate
+        self.bridgeAction = bridgeAction
+        self.remoteWebStart = remoteWebStart
+    }
+}
+
+/// Wire response envelope returned by `KCSecretMac`. Contains ZERO plaintext secrets.
+public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
+    public let id: UUID
+    public let ok: Bool
+    public let exitCode: AgentExitCode
+    public let error: AgentErrorPayload?
+    public let daemonStatus: IPCDaemonStatus?
+    public let keys: [IPCKeyMetadataItem]?
+    public let keyMetadata: IPCKeyMetadataItem?
+    public let entryResult: IPCSecretEntryResult?
+    public let execResult: IPCExecWithLeaseResult?
+    public let leaseIssued: IPCLeaseIssuedResult?
+    public let httpResult: IPCHTTPWithLeaseResult?
+    public let sealedDropResult: IPCSealedDropCreateResult?
+    public let bridgeResult: IPCBridgeActionResult?
+    public let remoteWebResult: IPCRemoteWebStartResult?
+    public let events: [ApprovalEventPayload]
+
+    public init(
+        id: UUID,
+        ok: Bool,
+        exitCode: AgentExitCode = .ok,
+        error: AgentErrorPayload? = nil,
+        daemonStatus: IPCDaemonStatus? = nil,
+        keys: [IPCKeyMetadataItem]? = nil,
+        keyMetadata: IPCKeyMetadataItem? = nil,
+        entryResult: IPCSecretEntryResult? = nil,
+        execResult: IPCExecWithLeaseResult? = nil,
+        leaseIssued: IPCLeaseIssuedResult? = nil,
+        httpResult: IPCHTTPWithLeaseResult? = nil,
+        sealedDropResult: IPCSealedDropCreateResult? = nil,
+        bridgeResult: IPCBridgeActionResult? = nil,
+        remoteWebResult: IPCRemoteWebStartResult? = nil,
+        events: [ApprovalEventPayload] = []
+    ) {
+        self.id = id
+        self.ok = ok
+        self.exitCode = exitCode
+        self.error = error
+        self.daemonStatus = daemonStatus
+        self.keys = keys
+        self.keyMetadata = keyMetadata
+        self.entryResult = entryResult
+        self.execResult = execResult
+        self.leaseIssued = leaseIssued
+        self.httpResult = httpResult
+        self.sealedDropResult = sealedDropResult
+        self.bridgeResult = bridgeResult
+        self.remoteWebResult = remoteWebResult
+        self.events = events
+    }
+
+    public static func failure(
+        id: UUID,
+        exitCode: AgentExitCode,
+        errorCode: AgentErrorCode,
+        message: String,
+        keys: [String] = [],
+        nextAction: String,
+        events: [ApprovalEventPayload] = []
+    ) -> IPCResponseEnvelope {
+        IPCResponseEnvelope(
+            id: id,
+            ok: false,
+            exitCode: exitCode,
+            error: AgentErrorPayload(
+                error: errorCode,
+                message: message,
+                keys: keys,
+                nextAction: nextAction
+            ),
+            events: events
+        )
+    }
+}
+
+/// Kernel-attested local peer identity extracted via `getpeereid`, `LOCAL_PEERTOKEN` (`audit_token_t`),
+/// `SecCodeCopyGuestWithAttributes` + `SecCodeCopyStaticCode`, and parent process lineage.
+public struct IPCPeerContext: Equatable, Sendable {
+    public let uid: UInt32
+    public let pid: Int32
+    public let processName: String
+    public let auditTokenData: Data
+    public let signingIdentifier: String?
+    public let teamIdentifier: String?
+    public let cdHashHex: String?
+    public let executablePath: String?
+    public let isAdHoc: Bool
+    public let isHardenedRuntime: Bool
+    public let parentLineage: [ProcessLineageEntry]
+
+    public init(
+        uid: UInt32,
+        pid: Int32,
+        processName: String,
+        auditTokenData: Data = Data(),
+        signingIdentifier: String? = nil,
+        teamIdentifier: String? = nil,
+        cdHashHex: String? = nil,
+        executablePath: String? = nil,
+        isAdHoc: Bool = false,
+        isHardenedRuntime: Bool = false,
+        parentLineage: [ProcessLineageEntry] = []
+    ) {
+        self.uid = uid
+        self.pid = pid
+        self.processName = processName
+        self.auditTokenData = auditTokenData
+        self.signingIdentifier = signingIdentifier
+        self.teamIdentifier = teamIdentifier
+        self.cdHashHex = cdHashHex
+        self.executablePath = executablePath
+        self.isAdHoc = isAdHoc
+        self.isHardenedRuntime = isHardenedRuntime
+        self.parentLineage = parentLineage
+    }
+
+    /// Stable cryptographic caller identity digest used to isolate Capability Leases and scoped session caches.
+    public var identityDigest: String {
+        let lineageSummary = parentLineage.prefix(6).map { "\($0.comm):\($0.executablePath)" }.joined(separator: ">")
+        let material = [
+            String(uid),
+            teamIdentifier ?? "",
+            signingIdentifier ?? "",
+            cdHashHex ?? "",
+            executablePath ?? processName,
+            lineageSummary,
+        ].joined(separator: "|")
+        let hash = SHA256.hash(data: Data(material.utf8))
+        return hash.map { String(format: "%02x", $0) }.joined()
+    }
+}

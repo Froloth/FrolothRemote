@@ -524,17 +524,165 @@ public final class RemoteWebSessionV2: @unchecked Sendable {
             <label for="secret">Secret Value</label>
             <input id="secret" type="password" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" placeholder="Paste or type secret" required>
             <button id="btn-passkey" type="button">Approve with Passkey (Face ID / Touch ID)</button>
+            <button id="btn-register-passkey" type="button" style="background:#34c759;margin-top:8px;">Register New Passkey First</button>
             \(passwordTab)
-            <p class="meta" style="margin-top:14px;">End-to-end encrypted with X25519 key pinned in URL fragment (#pk=). Relays and AI agents never see plaintext.</p>
+            <p id="status" class="meta" style="margin-top:14px;">End-to-end encrypted with X25519 key pinned in URL fragment (#pk=). Relays and AI agents never see plaintext.</p>
           </main>
           <script nonce="\(nonce)">
-            window.__KC_SECRET_SESSION__ = {
+            const cfg = {
               csrf: "\(Self.escapeHTML(csrfToken))",
               rpID: "\(Self.escapeHTML(rpID))",
               challenge: "\(Self.escapeHTML(currentWebAuthnChallenge))",
               basePath: "\(Self.escapeHTML(basePath))",
+              keyName: "\(safeKey)",
               passwordFallbackEnabled: \(allowPassword ? "true" : "false")
             };
+            window.__KC_SECRET_SESSION__ = cfg;
+
+            function b64urlToBytes(str) {
+              let b64 = str.replace(/-/g, '+').replace(/_/g, '/');
+              while (b64.length % 4 !== 0) b64 += '=';
+              return Uint8Array.from(atob(b64), c => c.charCodeAt(0));
+            }
+            function bytesToB64url(buf) {
+              return btoa(String.fromCharCode(...new Uint8Array(buf)))
+                .replace(/\\+/g, '-').replace(/\\//g, '_').replace(/=+$/, '');
+            }
+            function bytesToB64(buf) {
+              return btoa(String.fromCharCode(...new Uint8Array(buf)));
+            }
+            function setStatus(msg) {
+              document.getElementById('status').textContent = msg;
+            }
+            async function encryptPayload(jsonObj) {
+              const m = /pk=([A-Za-z0-9_-]+)/.exec(location.hash || '');
+              if (!m) throw new Error('Missing #pk= fragment key in URL.');
+              const rawPeer = b64urlToBytes(m[1]);
+              const spkiHeader = new Uint8Array([0x30,0x2a,0x30,0x05,0x06,0x03,0x2b,0x65,0x6e,0x03,0x21,0x00]);
+              const spki = new Uint8Array(spkiHeader.length + rawPeer.length);
+              spki.set(spkiHeader, 0);
+              spki.set(rawPeer, spkiHeader.length);
+              const peerKey = await crypto.subtle.importKey('spki', spki, { name: 'X25519' }, false, []);
+              const ephem = await crypto.subtle.generateKey({ name: 'X25519' }, true, ['deriveBits']);
+              const rawEphemPub = new Uint8Array(await crypto.subtle.exportKey('spki', ephem.publicKey)).slice(-32);
+              const sharedBits = await crypto.subtle.deriveBits({ name: 'X25519', public: peerKey }, ephem.privateKey, 256);
+              const ikm = await crypto.subtle.importKey('raw', sharedBits, 'HKDF', false, ['deriveKey']);
+              const salt = crypto.getRandomValues(new Uint8Array(32));
+              const aesKey = await crypto.subtle.deriveKey(
+                { name: 'HKDF', hash: 'SHA-256', salt, info: new TextEncoder().encode('kc-secret-remote-web-v2') },
+                ikm,
+                { name: 'AES-GCM', length: 256 },
+                false,
+                ['encrypt']
+              );
+              const iv = crypto.getRandomValues(new Uint8Array(12));
+              const pt = new TextEncoder().encode(JSON.stringify(jsonObj));
+              const ct = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, aesKey, pt));
+              const combined = new Uint8Array(iv.length + ct.length);
+              combined.set(iv, 0);
+              combined.set(ct, iv.length);
+              return {
+                version: 1,
+                ephemeralPublicKey: bytesToB64(rawEphemPub),
+                salt: bytesToB64(salt),
+                ciphertext: bytesToB64(combined)
+              };
+            }
+
+            document.getElementById('btn-register-passkey').addEventListener('click', async () => {
+              try {
+                if (!navigator.credentials || !navigator.credentials.create) {
+                  throw new Error('WebAuthn navigator.credentials.create is unavailable.');
+                }
+                const cred = await navigator.credentials.create({
+                  publicKey: {
+                    challenge: b64urlToBytes(cfg.challenge),
+                    rp: { name: 'KCSecret', id: cfg.rpID },
+                    user: { id: new TextEncoder().encode('owner'), name: 'owner', displayName: 'KCSecret Owner' },
+                    pubKeyCredParams: [{ type: 'public-key', alg: -7 }],
+                    authenticatorSelection: { userVerification: 'required' },
+                    timeout: 60000
+                  }
+                });
+                const res = await fetch(cfg.basePath + '/passkey/register', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    csrf: cfg.csrf,
+                    label: 'Browser Passkey',
+                    attestationObject: bytesToB64url(cred.response.attestationObject),
+                    clientDataJSON: bytesToB64url(cred.response.clientDataJSON)
+                  })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Registration failed');
+                cfg.challenge = data.next_challenge || cfg.challenge;
+                setStatus('Passkey registered. Click Approve with Passkey to submit secret.');
+              } catch (err) {
+                setStatus('Passkey registration error: ' + err.message);
+              }
+            });
+
+            document.getElementById('btn-passkey').addEventListener('click', async () => {
+              try {
+                const secret = document.getElementById('secret').value;
+                if (!secret) throw new Error('Enter secret value first.');
+                if (!navigator.credentials || !navigator.credentials.get) {
+                  throw new Error('WebAuthn navigator.credentials.get is unavailable.');
+                }
+                const assertion = await navigator.credentials.get({
+                  publicKey: {
+                    challenge: b64urlToBytes(cfg.challenge),
+                    rpId: cfg.rpID,
+                    userVerification: 'required',
+                    timeout: 60000
+                  }
+                });
+                const encryptedPayload = await encryptPayload({ secret });
+                const res = await fetch(cfg.basePath + '/passkey/verify', {
+                  method: 'POST',
+                  headers: { 'Content-Type': 'application/json' },
+                  body: JSON.stringify({
+                    csrf: cfg.csrf,
+                    credentialID: bytesToB64url(assertion.rawId),
+                    authenticatorData: bytesToB64url(assertion.response.authenticatorData),
+                    clientDataJSON: bytesToB64url(assertion.response.clientDataJSON),
+                    signature: bytesToB64url(assertion.response.signature),
+                    encryptedPayload
+                  })
+                });
+                const data = await res.json();
+                if (!res.ok) throw new Error(data.error || 'Verification failed');
+                document.getElementById('secret').value = '';
+                setStatus('Approved & sealed for ' + data.key + ' (' + data.masked + '). You can close this page.');
+              } catch (err) {
+                setStatus('Passkey verification error: ' + err.message);
+              }
+            });
+
+            const btnPwd = document.getElementById('btn-password');
+            if (btnPwd) {
+              btnPwd.addEventListener('click', async () => {
+                try {
+                  const secret = document.getElementById('secret').value;
+                  const password = document.getElementById('mac-password').value;
+                  if (!secret || !password) throw new Error('Enter both secret value and macOS password.');
+                  const encryptedPayload = await encryptPayload({ password, secret });
+                  const res = await fetch(cfg.basePath + '/password/verify', {
+                    method: 'POST',
+                    headers: { 'Content-Type': 'application/json' },
+                    body: JSON.stringify({ csrf: cfg.csrf, encryptedPayload })
+                  });
+                  const data = await res.json();
+                  if (!res.ok) throw new Error(data.error || 'Password verification failed');
+                  document.getElementById('secret').value = '';
+                  document.getElementById('mac-password').value = '';
+                  setStatus('Approved & sealed for ' + data.key + ' (' + data.masked + '). You can close this page.');
+                } catch (err) {
+                  setStatus('Password fallback error: ' + err.message);
+                }
+              });
+            }
           </script>
         </body>
         </html>

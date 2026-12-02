@@ -1,0 +1,606 @@
+import Foundation
+import KcSecretDomain
+import KcSecretProtocol
+
+/// Zero-plaintext JSON-RPC 2.0 Model Context Protocol (MCP) server exposing `kc-secret` broker capabilities.
+/// Plaintext secret values are never returned in any tool result; callers receive metadata, opaque `lease_id`s,
+/// redacted execution/HTTP outputs, or explicit owner-approved 1-time Sealed Drop descriptors.
+public final class ZeroPlaintextMCPServer: @unchecked Sendable {
+    public static let protocolVersion = "2024-11-05"
+
+    private let ipcClient: DaemonIPCClient
+
+    public init(ipcClient: DaemonIPCClient = UnixSocketIPCClient()) {
+        self.ipcClient = ipcClient
+    }
+
+    public func runStdioLoop(
+        input: FileHandle = .standardInput,
+        output: FileHandle = .standardOutput
+    ) {
+        var buffer = Data()
+        while true {
+            let chunk = input.availableData
+            if chunk.isEmpty { break }
+            buffer.append(chunk)
+
+            while let (messageData, contentLengthFramed) = extractNextMessage(from: &buffer) {
+                guard let jsonObj = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any] else {
+                    continue
+                }
+                if let response = handleJSONRPCObject(jsonObj),
+                   let respData = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys, .withoutEscapingSlashes]) {
+                    if contentLengthFramed {
+                        let header = "Content-Length: \(respData.count)\r\n\r\n"
+                        output.write(Data(header.utf8))
+                        output.write(respData)
+                    } else {
+                        output.write(respData)
+                        output.write(Data("\n".utf8))
+                    }
+                }
+            }
+        }
+    }
+
+    private func extractNextMessage(from buffer: inout Data) -> (Data, Bool)? {
+        // Trim leading newlines / whitespace
+        while let first = buffer.first, first == 0x0A || first == 0x0D || first == 0x20 || first == 0x09 {
+            buffer.removeFirst()
+        }
+        guard !buffer.isEmpty else { return nil }
+
+        // Check Content-Length framing first
+        if let headerPrefix = String(data: buffer.prefix(32), encoding: .utf8),
+           headerPrefix.lowercased().hasPrefix("content-length:") {
+            let sep4 = Data("\r\n\r\n".utf8)
+            let sep2 = Data("\n\n".utf8)
+            let headerEndRange = buffer.range(of: sep4) ?? buffer.range(of: sep2)
+            guard let range = headerEndRange else { return nil }
+            let headerStr = String(decoding: buffer[..<range.lowerBound], as: UTF8.self)
+            var length: Int?
+            for line in headerStr.components(separatedBy: .newlines) {
+                let parts = line.split(separator: ":", maxSplits: 1)
+                if parts.count == 2, parts[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "content-length" {
+                    length = Int(parts[1].trimmingCharacters(in: .whitespacesAndNewlines))
+                }
+            }
+            guard let expectedLen = length, expectedLen >= 0 else {
+                buffer.removeSubrange(..<range.upperBound)
+                return nil
+            }
+            let bodyStart = range.upperBound
+            guard buffer.count - bodyStart >= expectedLen else { return nil }
+            let body = Data(buffer[bodyStart..<(bodyStart + expectedLen)])
+            buffer.removeSubrange(..<(bodyStart + expectedLen))
+            return (body, true)
+        }
+
+        // Line-delimited JSON-RPC
+        if let newlineIndex = buffer.firstIndex(of: 0x0A) {
+            let lineData = Data(buffer[..<newlineIndex])
+            buffer.removeSubrange(...newlineIndex)
+            return (lineData, false)
+        }
+        return nil
+    }
+
+    public func handleJSONRPCObject(_ request: [String: Any]) -> [String: Any]? {
+        let method = request["method"] as? String ?? ""
+        let id = request["id"]
+        let params = request["params"] as? [String: Any] ?? [:]
+
+        // Notifications omit `id` and expect no reply.
+        if id == nil {
+            return nil
+        }
+
+        switch method {
+        case "initialize":
+            return rpcSuccess(
+                id: id!,
+                result: [
+                    "protocolVersion": Self.protocolVersion,
+                    "capabilities": [
+                        "tools": [:],
+                    ],
+                    "serverInfo": [
+                        "name": "kc-secret-mcp",
+                        "version": "3.0.0",
+                    ],
+                ]
+            )
+
+        case "ping":
+            return rpcSuccess(id: id!, result: [:])
+
+        case "tools/list":
+            return rpcSuccess(id: id!, result: ["tools": Self.toolDefinitions])
+
+        case "tools/call":
+            guard let toolName = params["name"] as? String else {
+                return rpcError(id: id!, code: -32602, message: "Missing params.name for tools/call.")
+            }
+            let args = params["arguments"] as? [String: Any] ?? [:]
+            return handleToolCall(id: id!, name: toolName, arguments: args)
+
+        default:
+            return rpcError(id: id!, code: -32601, message: "Method not found: \(method)")
+        }
+    }
+
+    private func handleToolCall(id: Any, name: String, arguments: [String: Any]) -> [String: Any] {
+        do {
+            let payload = try dispatchTool(name: name, arguments: arguments)
+            let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes])
+            let text = String(decoding: data, as: UTF8.self)
+            return rpcSuccess(
+                id: id,
+                result: [
+                    "content": [
+                        [
+                            "type": "text",
+                            "text": text,
+                        ],
+                    ],
+                    "isError": false,
+                ]
+            )
+        } catch let error as MCPToolFailure {
+            let errJSON: [String: Any] = [
+                "error": error.code,
+                "message": error.message,
+                "nextAction": error.nextAction ?? "",
+            ]
+            let text = (try? String(decoding: JSONSerialization.data(withJSONObject: errJSON, options: [.sortedKeys]), as: UTF8.self))
+                ?? error.message
+            return rpcSuccess(
+                id: id,
+                result: [
+                    "content": [
+                        [
+                            "type": "text",
+                            "text": text,
+                        ],
+                    ],
+                    "isError": true,
+                ]
+            )
+        } catch {
+            return rpcError(id: id, code: -32000, message: error.localizedDescription)
+        }
+    }
+
+    private struct MCPToolFailure: Error {
+        let code: String
+        let message: String
+        let nextAction: String?
+    }
+
+    private func sendOrThrow(_ envelope: IPCRequestEnvelope) throws -> IPCResponseEnvelope {
+        guard ipcClient.isDaemonReachable() else {
+            throw MCPToolFailure(
+                code: AgentErrorCode.daemonUnavailable.rawValue,
+                message: "KCSecretMac broker daemon is not reachable.",
+                nextAction: "Launch KCSecretMac.app and retry."
+            )
+        }
+        let response = try ipcClient.send(envelope)
+        guard response.ok else {
+            throw MCPToolFailure(
+                code: response.error?.error.rawValue ?? "daemon_error",
+                message: response.error?.message ?? "Daemon rejected request.",
+                nextAction: response.error?.nextAction
+            )
+        }
+        return response
+    }
+
+    private func dispatchTool(name: String, arguments: [String: Any]) throws -> [String: Any] {
+        switch name {
+        case "list_secrets":
+            let response = try sendOrThrow(IPCRequestEnvelope(method: .listKeys))
+            let items: [[String: Any]] = (response.keys ?? []).map { item in
+                var dict: [String: Any] = [
+                    "name": item.name,
+                    "authLevel": item.policy.authLevel.rawValue,
+                    "oneTime": item.policy.oneTime,
+                    "tags": item.tags,
+                ]
+                if let domain = item.domain { dict["domain"] = domain }
+                if let username = item.username { dict["username"] = username }
+                if let preview = item.maskedPreview { dict["maskedPreview"] = preview }
+                if let byteCount = item.byteCount { dict["byteCount"] = byteCount }
+                return dict
+            }
+            return ["secrets": items]
+
+        case "secret_status":
+            let keyName = try requiredString(arguments, key: "keyName")
+            let response = try sendOrThrow(
+                IPCRequestEnvelope(method: .keyStatus, keyStatus: IPCKeyStatusRequest(keyName: keyName))
+            )
+            var result: [String: Any] = ["keyName": keyName]
+            if let meta = response.keyMetadata {
+                result["authLevel"] = meta.policy.authLevel.rawValue
+                result["oneTime"] = meta.policy.oneTime
+                result["maskedPreview"] = meta.maskedPreview ?? ""
+                result["byteCount"] = meta.byteCount ?? 0
+                result["tags"] = meta.tags
+                if let domain = meta.domain { result["domain"] = domain }
+                if let username = meta.username { result["username"] = username }
+            }
+            if let status = response.daemonStatus {
+                result["daemonUnlocked"] = status.isUnlocked
+                result["remoteUnlockAvailable"] = status.remoteUnlockAvailable
+                result["activeLeaseCount"] = status.activeLeaseCount
+            }
+            return result
+
+        case "request_secret_from_owner":
+            let keyName = try requiredString(arguments, key: "keyName")
+            let req = IPCSecretEntryRequest(
+                keyName: keyName,
+                reason: arguments["reason"] as? String,
+                ttlSeconds: arguments["ttlSeconds"] as? Int,
+                oneTime: arguments["oneTime"] as? Bool ?? false,
+                domain: arguments["domain"] as? String,
+                username: arguments["username"] as? String
+            )
+            let response = try sendOrThrow(IPCRequestEnvelope(method: .requestSecretEntry, secretEntry: req))
+            guard let entry = response.entryResult else {
+                throw MCPToolFailure(code: "invalid_response", message: "Missing entryResult from daemon.", nextAction: nil)
+            }
+            return [
+                "keyName": entry.keyName,
+                "maskedPreview": entry.maskedPreview,
+                "byteCount": entry.byteCount,
+                "authLevel": entry.policy.authLevel.rawValue,
+                "oneTime": entry.policy.oneTime,
+            ]
+
+        case "request_lease":
+            let keys = try requiredStringArray(arguments, key: "keys")
+            let rawActions = arguments["allowedActions"] as? [[String: Any]] ?? []
+            let actions = try parseActions(rawActions)
+            let req = IPCLeaseIssueRequest(
+                keys: keys,
+                allowedActions: actions,
+                maxUses: arguments["maxUses"] as? Int ?? 1,
+                ttlSeconds: arguments["ttlSeconds"] as? Int ?? 300,
+                maxDepth: arguments["maxDepth"] as? Int ?? 0,
+                recipientDigest: arguments["recipientDigest"] as? String,
+                reason: arguments["reason"] as? String,
+                workingDirectory: arguments["workingDirectory"] as? String,
+                allowRemoteUnlock: arguments["allowRemoteUnlock"] as? Bool ?? true,
+                preferRemoteUnlock: arguments["preferRemoteUnlock"] as? Bool ?? false
+            )
+            let response = try sendOrThrow(IPCRequestEnvelope(method: .issueLease, leaseIssue: req))
+            guard let lease = response.leaseIssued else {
+                throw MCPToolFailure(code: "invalid_response", message: "Missing leaseIssued from daemon.", nextAction: nil)
+            }
+            return encodeLeaseResult(lease)
+
+        case "delegate_lease":
+            let leaseID = try requiredUUID(arguments, key: "parentLeaseID")
+            let keys = try requiredStringArray(arguments, key: "keys")
+            let rawActions = arguments["allowedActions"] as? [[String: Any]] ?? []
+            let actions = try parseActions(rawActions)
+            let req = IPCLeaseDelegateRequest(
+                parentLeaseID: leaseID,
+                keys: keys,
+                allowedActions: actions,
+                uses: arguments["uses"] as? Int ?? 1,
+                ttlSeconds: arguments["ttlSeconds"] as? Int,
+                toHolderDigest: arguments["toHolderDigest"] as? String
+            )
+            let response = try sendOrThrow(IPCRequestEnvelope(method: .delegateLease, leaseDelegate: req))
+            guard let lease = response.leaseIssued else {
+                throw MCPToolFailure(code: "invalid_response", message: "Missing leaseIssued from daemon.", nextAction: nil)
+            }
+            return encodeLeaseResult(lease)
+
+        case "revoke_lease":
+            let leaseID = try requiredUUID(arguments, key: "leaseID")
+            _ = try sendOrThrow(IPCRequestEnvelope(method: .revokeLease, leaseRevoke: IPCLeaseRevokeRequest(leaseID: leaseID)))
+            return ["revoked": true, "leaseID": leaseID.uuidString]
+
+        case "http_request_with_lease":
+            let leaseID = try requiredUUID(arguments, key: "leaseID")
+            let keyName = try requiredString(arguments, key: "keyName")
+            let domain = try requiredString(arguments, key: "domain")
+            let url = try requiredString(arguments, key: "url")
+            let req = IPCHTTPWithLeaseRequest(
+                leaseID: leaseID,
+                keyName: keyName,
+                domain: domain,
+                method: arguments["method"] as? String ?? "GET",
+                url: url,
+                injectHeaderName: arguments["injectHeaderName"] as? String ?? "Authorization",
+                injectBearerPrefix: arguments["injectBearerPrefix"] as? Bool ?? true,
+                extraHeaders: arguments["extraHeaders"] as? [String: String] ?? [:],
+                bodyBase64: arguments["bodyBase64"] as? String,
+                allowInsecureLoopback: arguments["allowInsecureLoopback"] as? Bool ?? false
+            )
+            let response = try sendOrThrow(IPCRequestEnvelope(method: .httpWithLease, httpWithLease: req))
+            guard let http = response.httpResult else {
+                throw MCPToolFailure(code: "invalid_response", message: "Missing httpResult from daemon.", nextAction: nil)
+            }
+            return [
+                "statusCode": http.statusCode,
+                "finalURL": http.finalURL,
+                "headers": http.headers,
+                "redactedBody": http.redactedBody,
+            ]
+
+        case "exec_with_lease":
+            let leaseID = try requiredUUID(arguments, key: "leaseID")
+            let command = try requiredString(arguments, key: "command")
+            let cmdArgs = arguments["arguments"] as? [String] ?? []
+            let rawEnv = arguments["envBindings"] as? [[String: String]] ?? []
+            let envBindings = rawEnv.compactMap { dict -> IPCEnvBinding? in
+                guard let envVar = dict["envVar"], let keyName = dict["keyName"] else { return nil }
+                return IPCEnvBinding(envVar: envVar, keyName: keyName)
+            }
+            let rawFD = arguments["fdBindings"] as? [[String: String]] ?? []
+            let fdBindings = rawFD.compactMap { dict -> IPCFDBinding? in
+                guard let envVar = dict["envVar"], let keyName = dict["keyName"] else { return nil }
+                return IPCFDBinding(envVar: envVar, keyName: keyName)
+            }
+            let req = IPCExecWithLeaseRequest(
+                leaseID: leaseID,
+                envBindings: envBindings,
+                fdBindings: fdBindings,
+                stdinKey: arguments["stdinKey"] as? String,
+                command: command,
+                arguments: cmdArgs,
+                workingDirectory: arguments["workingDirectory"] as? String
+            )
+            let response = try sendOrThrow(IPCRequestEnvelope(method: .execWithLease, execWithLease: req))
+            guard let execRes = response.execResult else {
+                throw MCPToolFailure(code: "invalid_response", message: "Missing execResult from daemon.", nextAction: nil)
+            }
+            return [
+                "childExitCode": execRes.childExitCode,
+                "redactedStdout": execRes.redactedStdout,
+                "redactedStderr": execRes.redactedStderr,
+            ]
+
+        case "create_sealed_drop":
+            let keyName = try requiredString(arguments, key: "keyName")
+            let modeStr = arguments["mode"] as? String ?? SealedDropMode.externalHumanLink.rawValue
+            guard let mode = SealedDropMode(rawValue: modeStr) else {
+                throw MCPToolFailure(code: "invalid_usage", message: "Invalid SealedDrop mode: \(modeStr)", nextAction: nil)
+            }
+            let req = IPCSealedDropCreateRequest(
+                keyName: keyName,
+                mode: mode,
+                recipientPublicKeyBase64: arguments["recipientPublicKeyBase64"] as? String,
+                recipientHint: arguments["recipientHint"] as? String,
+                ttlSeconds: arguments["ttlSeconds"] as? Int ?? 300,
+                reason: arguments["reason"] as? String,
+                allowRemoteUnlock: arguments["allowRemoteUnlock"] as? Bool ?? true,
+                preferRemoteUnlock: arguments["preferRemoteUnlock"] as? Bool ?? false
+            )
+            let response = try sendOrThrow(IPCRequestEnvelope(method: .createSealedDrop, sealedDropCreate: req))
+            guard let drop = response.sealedDropResult else {
+                throw MCPToolFailure(code: "invalid_response", message: "Missing sealedDropResult from daemon.", nextAction: nil)
+            }
+            var out: [String: Any] = [
+                "dropID": drop.descriptor.dropID.uuidString,
+                "mode": drop.descriptor.mode.rawValue,
+                "keyName": drop.descriptor.keyName,
+                "expiresAt": ISO8601DateFormatter().string(from: drop.descriptor.expiresAt),
+                "status": drop.descriptor.status.rawValue,
+                "approvedBy": drop.approvedBy.rawValue,
+            ]
+            if let url = drop.dropURL { out["dropURL"] = url }
+            if let encap = drop.knownPeerEncapsulatedKeyBase64 { out["encapsulatedKeyBase64"] = encap }
+            if let ct = drop.knownPeerCiphertextBase64 { out["ciphertextBase64"] = ct }
+            if let dev = drop.deviceName { out["deviceName"] = dev }
+            return out
+
+        default:
+            throw MCPToolFailure(code: "unknown_tool", message: "Unknown MCP tool: \(name)", nextAction: nil)
+        }
+    }
+
+    private func encodeLeaseResult(_ lease: IPCLeaseIssuedResult) -> [String: Any] {
+        var dict: [String: Any] = [
+            "leaseID": lease.leaseID.uuidString,
+            "expiresAt": ISO8601DateFormatter().string(from: lease.expiresAt),
+            "remainingUses": lease.remainingUses,
+            "maxDepth": lease.maxDepth,
+            "depth": lease.depth,
+            "scopeSummary": lease.scopeSummary,
+            "approvedBy": lease.approvedBy.rawValue,
+        ]
+        if let dev = lease.deviceName { dict["deviceName"] = dev }
+        return dict
+    }
+
+    private func requiredString(_ dict: [String: Any], key: String) throws -> String {
+        guard let v = dict[key] as? String, !v.isEmpty else {
+            throw MCPToolFailure(code: "invalid_usage", message: "Missing string argument '\(key)'.", nextAction: nil)
+        }
+        return v
+    }
+
+    private func requiredUUID(_ dict: [String: Any], key: String) throws -> UUID {
+        let s = try requiredString(dict, key: key)
+        guard let id = UUID(uuidString: s) else {
+            throw MCPToolFailure(code: "invalid_usage", message: "Invalid UUID argument '\(key)'.", nextAction: nil)
+        }
+        return id
+    }
+
+    private func requiredStringArray(_ dict: [String: Any], key: String) throws -> [String] {
+        guard let arr = dict[key] as? [String], !arr.isEmpty else {
+            throw MCPToolFailure(code: "invalid_usage", message: "Missing non-empty array argument '\(key)'.", nextAction: nil)
+        }
+        return arr
+    }
+
+    private func parseActions(_ raw: [[String: Any]]) throws -> [CapabilityActionKind] {
+        guard !raw.isEmpty else {
+            throw MCPToolFailure(code: "invalid_usage", message: "At least one allowedAction entry is required.", nextAction: nil)
+        }
+        return try raw.map { entry in
+            let type = entry["type"] as? String ?? ""
+            switch type {
+            case "exec":
+                return .exec(
+                    binaryPaths: entry["binaryPaths"] as? [String] ?? [],
+                    allowShell: entry["allowShell"] as? Bool ?? false
+                )
+            case "http_proxy", "httpProxy":
+                let domains = entry["domains"] as? [String] ?? []
+                guard !domains.isEmpty else {
+                    throw MCPToolFailure(code: "invalid_usage", message: "http_proxy action requires domains.", nextAction: nil)
+                }
+                return .httpProxy(
+                    domains: domains,
+                    methods: entry["methods"] as? [String] ?? [],
+                    pathPrefixes: entry["pathPrefixes"] as? [String] ?? []
+                )
+            case "web_login", "webLogin":
+                return .webLogin(domains: entry["domains"] as? [String] ?? [])
+            case "web_request", "webRequest":
+                return .webRequest(domains: entry["domains"] as? [String] ?? [])
+            default:
+                throw MCPToolFailure(code: "invalid_usage", message: "Unsupported allowedAction type '\(type)'.", nextAction: nil)
+            }
+        }
+    }
+
+    private func rpcSuccess(id: Any, result: [String: Any]) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "result": result]
+    }
+
+    private func rpcError(id: Any, code: Int, message: String) -> [String: Any] {
+        ["jsonrpc": "2.0", "id": id, "error": ["code": code, "message": message]]
+    }
+
+    public static var toolDefinitions: [[String: Any]] {
+        [
+        [
+            "name": "list_secrets",
+            "description": "List stored secret metadata (names, domains, usernames, masked previews). Never returns plaintext.",
+            "inputSchema": ["type": "object", "properties": [:]],
+        ],
+        [
+            "name": "secret_status",
+            "description": "Check metadata and availability for a single key without decrypting its secret.",
+            "inputSchema": [
+                "type": "object",
+                "properties": ["keyName": ["type": "string"]],
+                "required": ["keyName"],
+            ],
+        ],
+        [
+            "name": "request_secret_from_owner",
+            "description": "Prompt the owner out-of-band to enter or update a secret into the encrypted vault.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "keyName": ["type": "string"],
+                    "reason": ["type": "string"],
+                    "domain": ["type": "string"],
+                    "username": ["type": "string"],
+                ],
+                "required": ["keyName"],
+            ],
+        ],
+        [
+            "name": "request_lease",
+            "description": "Request an owner-approved opaque Capability Lease for brokered execution or HTTP proxy use.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "keys": ["type": "array", "items": ["type": "string"]],
+                    "allowedActions": ["type": "array", "items": ["type": "object"]],
+                    "maxUses": ["type": "integer"],
+                    "ttlSeconds": ["type": "integer"],
+                    "maxDepth": ["type": "integer"],
+                    "reason": ["type": "string"],
+                ],
+                "required": ["keys", "allowedActions"],
+            ],
+        ],
+        [
+            "name": "delegate_lease",
+            "description": "Attenuate an existing Capability Lease to a strict subset of keys/actions/uses/depth.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "parentLeaseID": ["type": "string"],
+                    "keys": ["type": "array", "items": ["type": "string"]],
+                    "allowedActions": ["type": "array", "items": ["type": "object"]],
+                    "uses": ["type": "integer"],
+                    "ttlSeconds": ["type": "integer"],
+                    "toHolderDigest": ["type": "string"],
+                ],
+                "required": ["parentLeaseID", "keys", "allowedActions"],
+            ],
+        ],
+        [
+            "name": "revoke_lease",
+            "description": "Immediately revoke a Capability Lease and cascade revocation to all delegated child leases.",
+            "inputSchema": [
+                "type": "object",
+                "properties": ["leaseID": ["type": "string"]],
+                "required": ["leaseID"],
+            ],
+        ],
+        [
+            "name": "http_request_with_lease",
+            "description": "Execute an HTTP request through the broker daemon; the broker injects credentials and returns redacted output.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "leaseID": ["type": "string"],
+                    "keyName": ["type": "string"],
+                    "domain": ["type": "string"],
+                    "method": ["type": "string"],
+                    "url": ["type": "string"],
+                    "injectHeaderName": ["type": "string"],
+                    "injectBearerPrefix": ["type": "boolean"],
+                ],
+                "required": ["leaseID", "keyName", "domain", "url"],
+            ],
+        ],
+        [
+            "name": "exec_with_lease",
+            "description": "Execute a subprocess inside the broker daemon using a Capability Lease and receive redacted output.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "leaseID": ["type": "string"],
+                    "command": ["type": "string"],
+                    "arguments": ["type": "array", "items": ["type": "string"]],
+                    "envBindings": ["type": "array", "items": ["type": "object"]],
+                    "fdBindings": ["type": "array", "items": ["type": "object"]],
+                    "stdinKey": ["type": "string"],
+                ],
+                "required": ["leaseID", "command"],
+            ],
+        ],
+        [
+            "name": "create_sealed_drop",
+            "description": "Create an explicit owner-approved 1-time E2EE Sealed Drop for an external human or known peer.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "keyName": ["type": "string"],
+                    "mode": ["type": "string"],
+                    "recipientPublicKeyBase64": ["type": "string"],
+                    "recipientHint": ["type": "string"],
+                    "ttlSeconds": ["type": "integer"],
+                    "reason": ["type": "string"],
+                ],
+                "required": ["keyName"],
+            ],
+        ],
+    ]
+    }
+}

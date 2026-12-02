@@ -4,6 +4,12 @@ import Testing
 
 @Suite("AppRunner End-to-End")
 struct AppRunnerTests {
+    private struct TestAllowAuthorizer: ApprovalAuthorizer {
+        func authorize(_ request: ApprovalRequest) throws -> ApprovalDecision {
+            .approved(method: .localBiometrics, cacheEligible: false, grantedAt: request.createdAt, deviceName: nil)
+        }
+    }
+
     private final class MutableClock {
         var current: Date
         init(_ initial: Date = Date(timeIntervalSince1970: 1_764_469_617)) {
@@ -41,6 +47,7 @@ struct AppRunnerTests {
             securePrompt: guiPrompt,
             executor: executor,
             output: output,
+            authorizer: TestAllowAuthorizer(),
             now: { clock.current }
         )
         return (runner, store, clip, input, guiPrompt, executor, output, clock)

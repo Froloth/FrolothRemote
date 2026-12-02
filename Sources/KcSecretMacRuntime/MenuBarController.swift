@@ -137,6 +137,18 @@ public final class ApprovalQueueController: InteractiveApprovalHandler, @uncheck
 
         return decision
     }
+
+    public func cancelPendingApproval(requestID: UUID) {
+        lock.lock()
+        if var activeSlot = slots[requestID] {
+            activeSlot.decision = .denied(reason: "Resolved on another device.")
+            slots[requestID] = activeSlot
+            activeSlot.semaphore.signal()
+        }
+        let remaining = slots.values.filter { $0.item.id != requestID }.map(\.item).sorted { $0.request.createdAt < $1.request.createdAt }
+        lock.unlock()
+        onQueueChanged?(remaining)
+    }
 }
 
 /// Auto-clearing clipboard helper (default 30 seconds) for one-click secret copy in `KCSecretMac`.

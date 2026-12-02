@@ -37,15 +37,19 @@ struct MenuBarPopoverView: View {
     }
 
     private var remoteStatusText: String {
+        if model.settings.cloudKitSyncEnabled && !model.pairedDevices.isEmpty {
+            let names = model.pairedDevices.map(\.deviceName).joined(separator: " · ")
+            return "\(names) 연결됨 (CloudKit)"
+        }
         switch model.swiftailSnapshot.state {
         case .running:
-            return "원격 연결 켜짐"
+            return "원격 연결 켜짐 (Swiftail)"
         case .starting:
             return "원격 연결 시작 중..."
         case .needsLogin, .needsMachineAuth:
             return "원격 연결 인증 필요"
         case .stopped:
-            return "원격 연결 꺼짐"
+            return "CloudKit 동기화 대기 중"
         case .failed:
             return "원격 연결 오류"
         }
@@ -85,6 +89,13 @@ struct MenuBarPopoverView: View {
                 Button("잠금") { model.lock() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+            } else if !model.pairedDevices.isEmpty {
+                Button(model.isWaitingForRemoteUnlock ? "iPhone 대기 중…" : "iPhone Face ID") {
+                    model.unlockWithRemoteIOS()
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .disabled(model.isWaitingForRemoteUnlock)
             } else {
                 Button("잠금 해제") { model.unlock() }
                     .buttonStyle(.borderedProminent)
@@ -172,17 +183,38 @@ struct MenuBarPopoverView: View {
     private var lockedStateView: some View {
         VStack(spacing: 10) {
             Spacer()
-            Image(systemName: "touchid")
+            Image(systemName: !model.pairedDevices.isEmpty ? "faceid" : "touchid")
                 .font(.system(size: 36))
                 .foregroundStyle(.secondary)
             Text("보관함이 잠겨 있습니다")
                 .font(.headline)
-            Text("Touch ID, Apple Watch 또는 Mac 암호로 잠금을 해제하세요.")
+            Text(
+                !model.pairedDevices.isEmpty
+                    ? "Mac 암호 입력 없이 iPhone Face ID만으로 바로 잠금을 해제할 수 있습니다."
+                    : "Touch ID, Apple Watch 또는 Mac 암호로 잠금을 해제하세요."
+            )
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .multilineTextAlignment(.center)
-            Button("보관함 잠금 해제") { model.unlock() }
+            if !model.pairedDevices.isEmpty {
+                Button {
+                    model.unlockWithRemoteIOS()
+                } label: {
+                    Label(
+                        model.isWaitingForRemoteUnlock ? "iPhone Face ID 응답 대기 중…" : "iPhone Face ID로 잠금 해제",
+                        systemImage: "faceid"
+                    )
+                }
                 .buttonStyle(.borderedProminent)
+                .disabled(model.isWaitingForRemoteUnlock)
+
+                Button("Mac에서 직접 잠금 해제") { model.unlock() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            } else {
+                Button("보관함 잠금 해제") { model.unlock() }
+                    .buttonStyle(.borderedProminent)
+            }
             Spacer()
         }
         .frame(maxWidth: .infinity)
@@ -266,31 +298,41 @@ struct MenuBarPopoverView: View {
     }
 
     private var footerBar: some View {
-        HStack(spacing: 10) {
-            Button("보관함 및 설정 열기") {
-                openWindowTab(0)
-            }
-            .buttonStyle(.link)
+                    HStack(spacing: 8) {
+                        Button {
+                            model.openNewSecretComposerTrigger += 1
+                            openWindowTab(0)
+                        } label: {
+                            Label("새 항목", systemImage: "plus")
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
 
-            Button {
-                openWindowTab(2)
-            } label: {
-                Label("iPhone 연결", systemImage: "qrcode")
-            }
-            .buttonStyle(.bordered)
-            .controlSize(.small)
+                        Button("보관함 열기") {
+                            openWindowTab(0)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
 
-            Spacer()
+                        Button {
+                            openWindowTab(2)
+                        } label: {
+                            Label("기기 설정", systemImage: "iphone.and.arrow.forward")
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
 
-            Button("종료") {
-                model.ipcServer.stop()
-                model.swiftailProvider.stop()
-                NSApp.terminate(nil)
-            }
-            .buttonStyle(.borderless)
-            .foregroundStyle(.secondary)
-        }
-        .font(.caption)
+                        Spacer()
+
+                        Button("종료") {
+                            model.ipcServer.stop()
+                            model.swiftailProvider.stop()
+                            NSApp.terminate(nil)
+                        }
+                        .buttonStyle(.borderless)
+                        .foregroundStyle(.secondary)
+                    }
+                    .font(.caption)
     }
 
     private func openWindowTab(_ tab: Int) {

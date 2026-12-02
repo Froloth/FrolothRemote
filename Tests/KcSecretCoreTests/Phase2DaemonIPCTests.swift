@@ -93,13 +93,16 @@ struct Phase2DaemonIPCTests {
             }
         }
 
+        let exec = MockProcessExecutor()
         let daemon = DaemonService(
             store: vault,
             auditLog: auditLog,
             localAuthenticator: localAuth,
             screenLockDetector: StubScreenLock(locked: false),
             swiftailProvider: swiftail,
-            interactiveApproval: queue
+            interactiveApproval: queue,
+            processExecutor: exec,
+            initiallyUnlocked: true
         )
 
         let server = UnixSocketIPCServer(socketURL: socketURL) { req, peer in
@@ -138,26 +141,25 @@ struct Phase2DaemonIPCTests {
         #expect(!statusOut.stdout.contains(secret))
         #expect(vault.decryptionCount == 0)
 
-        // 3. First `run` over IPC -> approves via menu bar card + Touch ID + caches for 5m
-        let exec = MockProcessExecutor()
+        // 3. First `run` over IPC -> approves via menu bar card + Touch ID + executes inside broker (zero plaintext over IPC)
         let runOut = CapturedOutput()
         var events: [ApprovalEventPayload] = []
         let runRunner = AppRunner(
             store: vault,
-            executor: exec,
+            executor: MockProcessExecutor(),
             output: runOut,
             daemonClient: client,
             approvalEventObserver: { events.append($0) }
         )
-        #expect(runRunner.run(arguments: ["run", "-k", "OPENAI_API_KEY", "--", "swift", "test"]) == 0)
+        #expect(runRunner.run(arguments: ["run", "-k", "OPENAI_API_KEY", "--", "curl", "https://api.example.com"]) == 0)
         #expect(exec.invocations.count == 1)
         #expect(exec.invocations[0].delivery.environment["OPENAI_API_KEY"] == secret)
         #expect(localAuth.callCount == 1)
         #expect(events.map(\.event) == [.pending, .granted])
         #expect(auditLog.recentEntries().first?.outcome == .approved)
 
-        // 4. Second `run` within 5 minutes -> served from session cache (0 new Touch ID prompts)
-        #expect(runRunner.run(arguments: ["run", "-k", "OPENAI_API_KEY", "--", "swift", "test"]) == 0)
+        // 4. Second `run` within 5 minutes -> served from scoped session cache (0 new Touch ID prompts)
+        #expect(runRunner.run(arguments: ["run", "-k", "OPENAI_API_KEY", "--", "curl", "https://api.example.com"]) == 0)
         #expect(exec.invocations.count == 2)
         #expect(localAuth.callCount == 1)
     }
@@ -233,19 +235,20 @@ struct Phase2DaemonIPCTests {
                 deviceName: "Owner iPhone"
             )
         )
+        let exec = MockProcessExecutor()
         let lockedDaemon = DaemonService(
             store: vault,
             auditLog: AuditLogStore(fileURL: dir.appendingPathComponent("audit-locked.json")),
             remoteChannel: remoteChannel,
-            screenLockDetector: StubScreenLock(locked: true)
+            screenLockDetector: StubScreenLock(locked: true),
+            processExecutor: exec
         )
         let lockedServer = UnixSocketIPCServer(socketURL: socketURL) { req, peer in
             lockedDaemon.handle(req, peer: peer)
         }
         try lockedServer.start()
         defer { lockedServer.stop() }
-        let exec = MockProcessExecutor()
-        let lockedRunner = AppRunner(store: vault, executor: exec, output: CapturedOutput(), daemonClient: client)
+        let lockedRunner = AppRunner(store: vault, executor: MockProcessExecutor(), output: CapturedOutput(), daemonClient: client)
         #expect(lockedRunner.run(arguments: ["run", "-k", "DEPLOY_TOKEN", "--", "true"]) == 0)
         #expect(exec.invocations.count == 1)
         // One-time key was consumed after remote iPhone approval

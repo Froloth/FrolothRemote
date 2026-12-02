@@ -1,5 +1,0 @@
-// Copy this file to Config.xcconfig and set your own Apple Developer Team ID and Bundle ID prefix.
-// Never commit your personal Team ID to the public OSS repository.
-DEVELOPMENT_TEAM =
-PRODUCT_BUNDLE_IDENTIFIER = io.kc-secret.ios
-ICLOUD_CONTAINER_IDENTIFIER = iCloud.io.kc-secret.vault

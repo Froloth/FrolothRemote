@@ -1,70 +1,73 @@
 ---
 name: kc-secret
-description: Securely request, verify, and inject secrets for AI coding agents on macOS/iOS using kc-secret v2 without ever exposing secret values in chat history, logs, argv, or temporary files.
+description: Zero-plaintext secret brokering, Capability Leases, MCP server integration, and Any-One-Device-Wins multi-device approval across Mac, iPhone/iPad, Apple Watch, and WebAuthn Passkey.
 ---
 
-# kc-secret v2 Agent Usage Guide
+# kc-secret v3 Agent Usage Guide
 
 ## Golden Rule (Security Invariant)
-**NEVER ask the user to paste an API key, token, or password into chat.**
-Always use `kc-secret` so secrets stay inside the encrypted Vault / macOS Keychain and are injected directly into child processes with real-time `[REDACTED]` output filtering.
+**NEVER ask the user to paste an API key, token, or password into chat, and NEVER request raw secret bytes across IPC or MCP.**
+Use `kc-secret mcp` or `kc-secret lease` / `kc-secret run` so all plaintext stays inside the `KCSecretMac` broker daemon (`LOCAL_PEERTOKEN` + `SecCode` mutual auth) or inside an E2EE Vault.
 
-## Standard Agent Workflow
+## Standard Agent Workflows
 
-1. **Check environment health (structured JSON, 0 secret bytes):**
+### A. Zero-Plaintext MCP Server (`kc-secret mcp`)
+Launch `kc-secret mcp` as a stdio MCP tool server exposing 9 zero-plaintext tools:
+- `list_secrets` — metadata, domains, masked previews (never plaintext)
+- `secret_status` — key availability & auth policy without decryption
+- `request_secret_from_owner` — prompts owner out-of-band to provide a missing key
+- `request_lease` — requests an owner-approved opaque `lease_id` bound to caller identity, allowed keys, binary paths/domains, TTL, max uses, and delegation depth
+- `delegate_lease` — attenuates an existing lease to a stricter sub-agent subset (atomically debiting parent uses)
+- `revoke_lease` — immediately revokes a lease and cascades revocation across its delegated subtree
+- `http_request_with_lease` — executes HTTP inside the broker with credential header injection and redacted body output
+- `exec_with_lease` — executes a subprocess inside the broker with env/FD/stdin injection and `[REDACTED]` stdout/stderr
+- `create_sealed_drop` — creates an explicit owner-approved 1-time E2EE transfer (`known_peer_hpke` or `#k=` link)
+
+### B. CLI Workflow
+1. **Diagnose & inspect metadata (0 plaintext bytes):**
    ```sh
    kc-secret doctor --json
-   ```
-   Inspect `daemon_running`, `local_auth_available`, `swiftail_state`, `legacy_migration_pending`, and follow `next_action`.
-
-2. **Check whether a required key exists (never decrypts secret payloads):**
-   ```sh
    kc-secret status OPENAI_API_KEY --json
    kc-secret list --json
    ```
-   - Exit `0`: key exists (`masked`, `bytes`, `auth_level`, `one_time`).
-   - Exit `3` (`missing_secret`) or `4` (`secret_expired`): follow `next_action` to request the secret from the human owner.
 
-3. **Request a missing secret from the owner:**
-   - Local Mac (native dialog / `KCSecretMac` menu bar app):
-     ```sh
-     kc-secret request OPENAI_API_KEY --gui --reason "Run local integration tests"
-     ```
-   - Ephemeral one-time secret with TTL:
-     ```sh
-     kc-secret request DEPLOY_TOKEN --gui --ttl 300 --once --reason "Single release upload"
-     ```
-   - Remote (iPhone / Passkey E2EE over Swiftail):
-     ```sh
-     kc-secret request DEPLOY_TOKEN --remote --json --reason "Approve remote deploy"
-     ```
-
-4. **Run commands with secret injection and real-time `[REDACTED]` filtering:**
+2. **Request a secret from the owner (local Mac GUI or remote WebAuthn / Apple device):**
    ```sh
-   # Environment variable injection
-   kc-secret run -k OPENAI_API_KEY -- swift test
-   kc-secret run --env API_TOKEN=MY_API_KEY -- your-cli --flag
+   kc-secret request OPENAI_API_KEY --gui --reason "Run integration tests"
+   kc-secret remote-request DEPLOY_TOKEN --ttl 300 --once --json --reason "Approve remote deploy"
+   ```
 
-   # Anonymous read-only pipe FD (no temp files)
+3. **Run commands via the `KCSecretMac` broker:**
+   ```sh
+   kc-secret run -k OPENAI_API_KEY -- curl https://api.openai.com/v1/models
    kc-secret run --fd SECRET_FD=MY_TOKEN -- sh -c 'my-tool --token-file "/dev/fd/$SECRET_FD"'
-
-   # Stdin pipe injection
    kc-secret run --stdin-secret MY_TOKEN -- my-tool --token-stdin
 
-   # Remote iPhone Face ID / Passkey unlock
-   kc-secret run --remote --json -k DEPLOY_TOKEN -- ./deploy.sh
+   # Offline OSS fallback (fails closed without LocalAuthentication)
+   kc-secret run --standalone-local -k OPENAI_API_KEY -- /usr/bin/env
+   ```
+
+4. **Capability Leases & `login.keychain-db` Bridge:**
+   ```sh
+   kc-secret lease issue --keys API_KEY --http-domain api.github.com --uses 3 --ttl 300 --max-depth 1 --json
+   kc-secret lease http <LEASE_UUID> --key API_KEY --domain api.github.com --url https://api.github.com/user --json
+   kc-secret lease revoke <LEASE_UUID> --json
+
+   kc-secret bridge enroll --key STRIPE_LIVE --service api.stripe.com --account ops --class genp --json
+   kc-secret bridge sync-drift --json
+   kc-secret drop create DEPLOY_TOKEN --mode link --hint "bob@example.com" --json
    ```
 
 ## Deterministic Exit Codes (`AgentExitCode`)
 - `0`: Success
 - `1`: General error
-- `2`: Invalid CLI usage / invalid key name / blocked `argv` or `--stdin` secret
-- `3`: `missing_secret` (`--json` mode) -> run `kc-secret request <KEY> --gui`
-- `4`: `secret_expired` (`--json` mode) -> request a fresh secret
-- `5`: `approval_denied` -> stop and inform the owner that approval was denied
-- `6`: `approval_timeout` -> ask the owner whether to retry
-- `7`: `auth_unavailable` -> run `kc-secret doctor --json`
-- `8`: `daemon_unavailable` -> launch `KCSecretMac` or fall back to standalone mode
+- `2`: Invalid CLI usage / invalid key name / domain mismatch
+- `3`: `missing_secret`
+- `4`: `secret_expired`
+- `5`: `approval_denied` / `lease_denied`
+- `6`: `approval_timeout`
+- `7`: `auth_unavailable` (`--standalone-local` missing authorizer / no remote channel)
+- `8`: `daemon_unavailable` (`KCSecretMac` unreachable without `--standalone-local`, or mutual `LOCAL_PEERTOKEN` server mismatch)
 
 ## Self-Discovery
-Run `kc-secret agent-guide --json` at any time to retrieve the machine-readable command & exit code contract.
+Run `kc-secret agent-guide --json` for the machine-readable contract.
