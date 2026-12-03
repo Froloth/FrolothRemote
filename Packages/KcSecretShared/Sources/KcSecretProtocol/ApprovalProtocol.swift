@@ -225,7 +225,9 @@ public struct ApprovalRequest: Equatable, Sendable, Codable {
         } else {
             prefix += " access"
         }
-        prefix += " for \(keyList)"
+        if !keyList.isEmpty {
+            prefix += " for \(keyList)"
+        }
         if let domain, !domain.isEmpty {
             prefix += " on \(domain)"
         }

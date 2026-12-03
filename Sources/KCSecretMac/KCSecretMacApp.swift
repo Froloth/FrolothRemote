@@ -282,7 +282,17 @@ final class KCSecretMacAppModel: ObservableObject {
 
         queue.setQueueObserver { [weak self] items in
             Task { @MainActor [weak self] in
-                self?.pendingApprovals = items
+                guard let self else { return }
+                let previousIDs = Set(self.pendingApprovals.map(\.id))
+                self.pendingApprovals = items
+                if items.isEmpty {
+                    MacApprovalPanelController.shared.close()
+                } else if !Self.isScreenLocked() {
+                    let hasNew = items.contains { !previousIDs.contains($0.id) }
+                    if hasNew || !MacApprovalPanelController.shared.isVisible {
+                        MacApprovalPanelController.shared.show(model: self)
+                    }
+                }
             }
         }
 
@@ -739,6 +749,18 @@ final class KCSecretMacAppModel: ObservableObject {
         }
     }
 
+    /// True while the Mac login screen is showing (screen locked).
+    nonisolated static func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    }
+
+    /// Surfaces the floating approval panel when approvals are pending and the screen is unlocked.
+    func presentPendingApprovalPanelIfNeeded() {
+        guard !pendingApprovals.isEmpty, !Self.isScreenLocked() else { return }
+        MacApprovalPanelController.shared.show(model: self)
+    }
+
     func resolveApproval(_ item: PendingApprovalItem, action: ApprovalCardAction) {
         Task.detached { [approvalQueue] in
             _ = approvalQueue.resolve(requestID: item.id, action: action)
@@ -1074,10 +1096,85 @@ private struct NativeGUIEntryAdapter: InteractiveSecretEntryHandler {
     }
 }
 
+/// Floating, non-activating panel that shows pending approvals so they can be approved with Touch ID,
+/// Apple Watch, or the Mac password without opening the menu-bar popover.
+@MainActor
+final class MacApprovalPanelController {
+    static let shared = MacApprovalPanelController()
+
+    private var panel: NSPanel?
+
+    var isVisible: Bool { panel?.isVisible ?? false }
+
+    func show(model: KCSecretMacAppModel) {
+        let panel = panel ?? makePanel(model: model)
+        self.panel = panel
+        if !panel.isVisible { panel.center() }
+        panel.orderFrontRegardless()
+    }
+
+    func close() {
+        panel?.orderOut(nil)
+    }
+
+    private func makePanel(model: KCSecretMacAppModel) -> NSPanel {
+        let panel = NSPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
+            styleMask: [.titled, .closable, .nonactivatingPanel],
+            backing: .buffered,
+            defer: false
+        )
+        panel.title = "kc-secret Mac 승인 요청"
+        panel.level = .floating
+        panel.isReleasedWhenClosed = false
+        panel.hidesOnDeactivate = false
+        panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
+        panel.contentView = NSHostingView(rootView: MacApprovalPanelView(model: model))
+        return panel
+    }
+}
+
+private struct MacApprovalPanelView: View {
+    @ObservedObject var model: KCSecretMacAppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text("Touch ID, Apple Watch 또는 Mac 암호로 바로 승인할 수 있습니다 (iPhone과 동시 대기).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(model.pendingApprovals) { item in
+                        MacApprovalCardView(item: item, model: model)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(width: 420)
+        .frame(minHeight: 160, maxHeight: 480)
+    }
+}
+
 private final class KCSecretMacAppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         KCSecretMacBrandIcon.applyApplicationIcon()
         NSApplication.shared.registerForRemoteNotifications()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        Task { @MainActor in
+            guard let model = KCSecretMacAppModel.shared, !model.pendingApprovals.isEmpty else { return }
+            model.presentPendingApprovalPanelIfNeeded()
+        }
+        return true
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        Task { @MainActor in
+            guard let model = KCSecretMacAppModel.shared, !model.pendingApprovals.isEmpty else { return }
+            model.presentPendingApprovalPanelIfNeeded()
+        }
     }
 
     func application(_ application: NSApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {

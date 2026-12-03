@@ -90,12 +90,18 @@ struct MenuBarPopoverView: View {
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             } else if !model.pairedDevices.isEmpty {
-                Button(model.isWaitingForRemoteUnlock ? "iPhone 대기 중…" : "iPhone Face ID") {
-                    model.unlockWithRemoteIOS()
+                HStack(spacing: 6) {
+                    Button("Mac 해제") { model.unlock() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .help("Touch ID · Apple Watch · Mac 암호로 이 Mac에서 직접 해제")
+                    Button(model.isWaitingForRemoteUnlock ? "iPhone 대기 중…" : "iPhone Face ID") {
+                        model.unlockWithRemoteIOS()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                    .disabled(model.isWaitingForRemoteUnlock)
                 }
-                .buttonStyle(.borderedProminent)
-                .controlSize(.small)
-                .disabled(model.isWaitingForRemoteUnlock)
             } else {
                 Button("잠금 해제") { model.unlock() }
                     .buttonStyle(.borderedProminent)
@@ -111,71 +117,7 @@ struct MenuBarPopoverView: View {
                 .foregroundStyle(.orange)
 
             ForEach(model.pendingApprovals) { item in
-                VStack(alignment: .leading, spacing: 6) {
-                    HStack {
-                        Text(item.request.keys.joined(separator: ", "))
-                            .font(.system(.callout, design: .monospaced).bold())
-                        Spacer()
-                        if let action = item.request.action, !action.isEmpty {
-                            Text(action)
-                                .font(.caption2.bold())
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 2)
-                                .background(.blue.opacity(0.15), in: Capsule())
-                        }
-                    }
-                    if let domain = item.request.domain, !domain.isEmpty {
-                        Label("도메인: \(domain)", systemImage: "lock.shield")
-                            .font(.caption.weight(.medium))
-                    }
-                    if let reason = item.request.reason, !reason.isEmpty {
-                        Text("사유: \(reason)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let caller = item.request.callerProcess {
-                        Text("요청 앱: \(caller)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                    if let cmd = item.request.commandSummary {
-                        Text("명령: \(cmd)")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                            .lineLimit(1)
-                    }
-                    if let cwd = item.request.workingDirectory {
-                        Text("경로: \(cwd)")
-                            .font(.caption2)
-                            .foregroundStyle(.tertiary)
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    }
-                    HStack(spacing: 6) {
-                        Button("Touch ID로 승인") {
-                            model.resolveApproval(item, action: .approveOnce)
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .controlSize(.small)
-
-                        if item.request.requiredAuthLevel == .standard {
-                            Button("5분간 허용") {
-                                model.resolveApproval(item, action: .approveWithSessionCache)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-                        }
-
-                        Button("거절", role: .destructive) {
-                            model.resolveApproval(item, action: .deny)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-                .padding(10)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
+                MacApprovalCardView(item: item, model: model)
             }
         }
     }
@@ -339,5 +281,108 @@ struct MenuBarPopoverView: View {
         model.selectedWindowTab = tab
         openWindow(id: "vault-window")
         NSApp.activate(ignoringOtherApps: true)
+    }
+}
+
+
+/// Approval card shared by the menu-bar popover and the floating Mac approval panel.
+struct MacApprovalCardView: View {
+    let item: PendingApprovalItem
+    @ObservedObject var model: KCSecretMacAppModel
+
+    private var actionInfo: (title: String, icon: String) {
+        switch item.request.action {
+        case "mac_ui_app":
+            return ("Mac 앱 제어 승인", "macwindow.badge.plus")
+        case "agent_tool":
+            return ("에이전트 도구 실행 승인", "terminal.fill")
+        case let action? where !action.isEmpty:
+            return (action, "hand.raised.fill")
+        default:
+            return ("시크릿 접근 승인", "key.fill")
+        }
+    }
+
+    private var cardTitle: String {
+        item.request.keys.isEmpty ? actionInfo.title : item.request.keys.joined(separator: ", ")
+    }
+
+    private var showsSessionCache: Bool {
+        !item.request.keys.isEmpty && item.request.requiredAuthLevel == .standard
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack {
+                if item.request.keys.isEmpty {
+                    Label(cardTitle, systemImage: actionInfo.icon)
+                        .font(.callout.bold())
+                } else {
+                    Text(cardTitle)
+                        .font(.system(.callout, design: .monospaced).bold())
+                    Spacer()
+                    Label(actionInfo.title, systemImage: actionInfo.icon)
+                        .labelStyle(.titleAndIcon)
+                        .font(.caption2.bold())
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(.blue.opacity(0.15), in: Capsule())
+                }
+            }
+            if let domain = item.request.domain, !domain.isEmpty {
+                Label("대상: \(domain)", systemImage: "lock.shield")
+                    .font(.caption.weight(.medium))
+            }
+            if let reason = item.request.reason, !reason.isEmpty {
+                Text("사유: \(reason)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let caller = item.request.callerProcess {
+                Text("요청 앱: \(caller)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let cmd = item.request.commandSummary {
+                Text("명령: \(cmd)")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            if let cwd = item.request.workingDirectory {
+                Text("경로: \(cwd)")
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            HStack(spacing: 6) {
+                Button {
+                    model.resolveApproval(item, action: .approveOnce)
+                } label: {
+                    Label("Mac 인증으로 승인", systemImage: "touchid")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .help("Touch ID · Apple Watch · Mac 암호 (LAContext.deviceOwnerAuthentication)")
+
+                if showsSessionCache {
+                    Button("5분간 허용") {
+                        model.resolveApproval(item, action: .approveWithSessionCache)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Button("거절", role: .destructive) {
+                    model.resolveApproval(item, action: .deny)
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(Color.orange.opacity(0.1), in: RoundedRectangle(cornerRadius: 10))
     }
 }
