@@ -879,6 +879,7 @@ struct WebCredentialRegistrationSheet: View {
 
 struct ApprovalInboxView: View {
     @ObservedObject var model: KCSecretIOSAppModel
+    @State private var proxyAuthReason = ""
 
     var body: some View {
         NavigationStack {
@@ -897,13 +898,15 @@ struct ApprovalInboxView: View {
                     connectionStatusStrip
                 }
 
+                proxyAuthSection
+
                 if model.incomingApprovals.isEmpty {
                     Section {
                         VStack(spacing: 12) {
                             if model.isRefreshingApprovals {
                                 ProgressView()
                                     .controlSize(.large)
-                                Text("Mac 승인 요청을 불러오는 중…")
+                                Text("승인 요청을 불러오는 중…")
                                     .font(.headline)
                                 Text("CloudKit에서 최신 보안 요청을 가져오고 있습니다.")
                                     .font(.footnote)
@@ -915,7 +918,7 @@ struct ApprovalInboxView: View {
                                     .foregroundStyle(.indigo)
                                 Text("대기 중인 승인 요청이 없습니다")
                                     .font(.headline)
-                                Text("Mac에서 에이전트나 CLI가 시크릿 접근을 요청하면 이곳에 표시되어 Face ID로 바로 승인할 수 있습니다.")
+                                Text("다른 기기의 대리인증과 시크릿 접근 요청을 이곳에서 승인할 수 있습니다.")
                                     .font(.footnote)
                                     .foregroundStyle(.secondary)
                                     .multilineTextAlignment(.center)
@@ -972,6 +975,56 @@ struct ApprovalInboxView: View {
                         Label("잠금", systemImage: "lock.fill")
                     }
                 }
+            }
+        }
+    }
+
+    private var proxyAuthSection: some View {
+        Section {
+            switch model.proxyAuthState {
+            case .waiting(_, let reason):
+                ProgressView("다른 기기의 응답을 기다리는 중")
+                Text(reason)
+                    .font(.subheadline)
+                    .foregroundStyle(.secondary)
+                Button("요청 취소", role: .cancel) {
+                    model.cancelProxyAuthRequest()
+                }
+            default:
+                TextField("사유 (선택)", text: $proxyAuthReason, prompt: Text("예: 본인 확인 대리인증"))
+                    .disabled(!model.cloudKitSyncEnabled)
+                Button {
+                    model.requestProxyAuthFromOtherDevice(reason: proxyAuthReason)
+                } label: {
+                    Label("Mac · 다른 기기에 대리인증 요청", systemImage: "person.2.badge.key.fill")
+                }
+                .disabled(!model.cloudKitSyncEnabled)
+                if case let .approved(deviceName, at) = model.proxyAuthState {
+                    Label {
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text("\(deviceName)에서 승인 완료")
+                                .font(.subheadline.weight(.semibold))
+                            Text(at.formatted(date: .abbreviated, time: .shortened))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                        }
+                    } icon: {
+                        Image(systemName: "checkmark.shield.fill")
+                            .foregroundStyle(.green)
+                    }
+                } else if case let .denied(reason) = model.proxyAuthState {
+                    Label(reason, systemImage: "hand.raised.fill")
+                        .font(.subheadline)
+                } else if case let .failed(reason) = model.proxyAuthState {
+                    Label(reason, systemImage: "exclamationmark.circle")
+                        .font(.subheadline)
+                }
+            }
+        } header: {
+            Text("다른 기기에 대리인증 요청")
+        } footer: {
+            if !model.cloudKitSyncEnabled {
+                Text("대리인증 요청을 보내려면 CloudKit 동기화를 켜세요.")
             }
         }
     }
@@ -1039,12 +1092,17 @@ private struct ApprovalCardView: View {
                     Label(domain, systemImage: "lock.shield.fill")
                         .font(.headline)
                         .foregroundStyle(.primary)
-                    Text(item.request.keys.joined(separator: ", "))
-                        .font(.caption.monospaced())
-                        .foregroundStyle(.secondary)
-                } else {
+                    if !item.request.keys.isEmpty {
+                        Text(item.request.keys.joined(separator: ", "))
+                            .font(.caption.monospaced())
+                            .foregroundStyle(.secondary)
+                    }
+                } else if !item.request.keys.isEmpty {
                     Text(item.request.keys.joined(separator: ", "))
                         .font(.headline.monospaced())
+                } else {
+                    Text(item.request.action.map(Self.displayLabel(forAction:)) ?? "승인 요청")
+                        .font(.headline)
                 }
             }
 
@@ -1087,7 +1145,7 @@ private struct ApprovalCardView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
-            if let cmd = item.request.commandSummary {
+            if let cmd = item.request.commandSummary, cmd != item.request.reason {
                 Text("명령: \(cmd)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
@@ -1138,7 +1196,8 @@ private struct ApprovalCardView: View {
                     .tint(.indigo)
                     .controlSize(.small)
 
-                    if item.request.requiredAuthLevel == .standard && item.request.action != "unlock_mac_vault" {
+                    if item.request.requiredAuthLevel == .standard &&
+                        item.request.action != "unlock_mac_vault" && item.request.action != "proxy_auth" {
                         Button("5분간 허용") {
                             onRespond(.approveForSession, nil)
                         }
@@ -1184,6 +1243,8 @@ private struct ApprovalCardView: View {
             return "key.viewfinder"
         case "unlock_mac_vault":
             return "lock.open.fill"
+        case "proxy_auth":
+            return "person.2.badge.key.fill"
         case "issue_lease":
             return "ticket.fill"
         case "create_sealed_drop":
@@ -1204,6 +1265,7 @@ private struct ApprovalCardView: View {
         case "run", "run_with_broker": return "명령 실행"
         case "request_secret_entry": return "새 시크릿 입력"
         case "unlock_mac_vault": return "Mac 보관함 잠금 해제"
+        case "proxy_auth": return "다른 기기 대리인증"
         case "issue_lease": return "임대 발급"
         case "create_sealed_drop": return "1회 봉투 생성"
         case "mac_ui_app": return "Mac 앱 제어 승인"

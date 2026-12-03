@@ -1681,28 +1681,7 @@ private struct DevicesAndSettingsTab: View {
             if !model.remoteIncomingRequests.isEmpty {
                 Section("도착한 교차 기기 승인 요청 (\(model.remoteIncomingRequests.count))") {
                     ForEach(model.remoteIncomingRequests, id: \.request.id) { env in
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(env.request.keys.joined(separator: ", "))
-                                    .font(.headline.monospaced())
-                                Text(env.request.commandSummary ?? env.request.action ?? "보안 요청")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                                    .lineLimit(1)
-                            }
-                            Spacer()
-                            Button("거절", role: .destructive) {
-                                model.respondToCrossMacRequest(env, approve: false)
-                            }
-                            .buttonStyle(.bordered)
-                            .controlSize(.small)
-
-                            Button("승인") {
-                                model.respondToCrossMacRequest(env, approve: true)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .controlSize(.small)
-                        }
+                        CrossDeviceProxyApprovalCardView(envelope: env, model: model)
                     }
                 }
             }

@@ -17,7 +17,7 @@ struct MenuBarPopoverView: View {
                 }
             }
 
-            if !model.pendingApprovals.isEmpty {
+            if model.pendingApprovalCount > 0 {
                 approvalSection
             }
 
@@ -33,7 +33,12 @@ struct MenuBarPopoverView: View {
             footerBar
         }
         .padding(14)
-        .onAppear { model.refresh() }
+        .onAppear {
+            model.refresh()
+            if model.settings.cloudKitSyncEnabled {
+                model.refreshRemoteRelayRequests(silent: true)
+            }
+        }
     }
 
     private var remoteStatusText: String {
@@ -112,13 +117,21 @@ struct MenuBarPopoverView: View {
 
     private var approvalSection: some View {
         VStack(alignment: .leading, spacing: 8) {
-            Label("대기 중인 승인 요청 (\(model.pendingApprovals.count))", systemImage: "hand.raised.fill")
+            Label("대기 중인 승인 요청 (\(model.pendingApprovalCount))", systemImage: "hand.raised.fill")
                 .font(.subheadline.bold())
                 .foregroundStyle(.orange)
 
-            ForEach(model.pendingApprovals) { item in
-                MacApprovalCardView(item: item, model: model)
+            ScrollView {
+                VStack(spacing: 8) {
+                    ForEach(model.pendingApprovals) { item in
+                        MacApprovalCardView(item: item, model: model)
+                    }
+                    ForEach(model.remoteIncomingRequests, id: \.request.id) { envelope in
+                        CrossDeviceProxyApprovalCardView(envelope: envelope, model: model)
+                    }
+                }
             }
+            .frame(maxHeight: 210)
         }
     }
 
@@ -240,41 +253,67 @@ struct MenuBarPopoverView: View {
     }
 
     private var footerBar: some View {
-                    HStack(spacing: 8) {
-                        Button {
-                            model.openNewSecretComposerTrigger += 1
-                            openWindowTab(0)
-                        } label: {
-                            Label("새 항목", systemImage: "plus")
-                        }
-                        .buttonStyle(.borderedProminent)
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Button {
+                    model.requestProxyAuthFromOtherDevice(reason: "")
+                } label: {
+                    Label("다른 기기에 대리인증", systemImage: "person.2.badge.key.fill")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.pairedDevices.isEmpty || model.isRequestingProxyAuth)
+
+                if model.isRequestingProxyAuth {
+                    ProgressView("응답 대기 중")
                         .controlSize(.small)
-
-                        Button("보관함 열기") {
-                            openWindowTab(0)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Button {
-                            openWindowTab(2)
-                        } label: {
-                            Label("기기 설정", systemImage: "iphone.and.arrow.forward")
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-
-                        Spacer()
-
-                        Button("종료") {
-                            model.ipcServer.stop()
-                            model.swiftailProvider.stop()
-                            NSApp.terminate(nil)
-                        }
-                        .buttonStyle(.borderless)
-                        .foregroundStyle(.secondary)
+                    Button("취소") {
+                        model.cancelProxyAuthRequest()
                     }
-                    .font(.caption)
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                } else if let status = model.proxyAuthStatus, status != model.statusBanner?.text {
+                    Text(status)
+                        .foregroundStyle(.secondary)
+                }
+            }
+            HStack(spacing: 8) {
+                Button {
+                    model.openNewSecretComposerTrigger += 1
+                    openWindowTab(0)
+                } label: {
+                    Label("새 항목", systemImage: "plus")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+
+                Button("Mac KCSecret 열기") {
+                    openWindowTab(0)
+                    model.presentPendingApprovalPanelIfNeeded()
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Button {
+                    openWindowTab(2)
+                } label: {
+                    Label("기기 설정", systemImage: "iphone.and.arrow.forward")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+
+                Spacer()
+
+                Button("종료") {
+                    model.ipcServer.stop()
+                    model.swiftailProvider.stop()
+                    NSApp.terminate(nil)
+                }
+                .buttonStyle(.borderless)
+                .foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
     }
 
     private func openWindowTab(_ tab: Int) {
@@ -285,26 +324,102 @@ struct MenuBarPopoverView: View {
 }
 
 
-/// Approval card shared by the menu-bar popover and the floating Mac approval panel.
-struct MacApprovalCardView: View {
-    let item: PendingApprovalItem
-    @ObservedObject var model: KCSecretMacAppModel
-
-    private var actionInfo: (title: String, icon: String) {
-        switch item.request.action {
+private extension ApprovalRequest {
+    var macApprovalAction: (title: String, icon: String) {
+        switch action {
+        case "proxy_auth":
+            return ("다른 기기 대리인증", "person.2.badge.key.fill")
         case "mac_ui_app":
             return ("Mac 앱 제어 승인", "macwindow.badge.plus")
         case "agent_tool":
             return ("에이전트 도구 실행 승인", "terminal.fill")
-        case let action? where !action.isEmpty:
+        case let action? where !action.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty:
             return (action, "hand.raised.fill")
         default:
             return ("시크릿 접근 승인", "key.fill")
         }
     }
 
+    var macApprovalTitle: String {
+        let names = keys.filter { !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        return names.isEmpty ? macApprovalAction.title : names.joined(separator: ", ")
+    }
+}
+
+struct CrossDeviceProxyApprovalCardView: View {
+    let envelope: HybridApprovalDispatchEnvelope
+    @ObservedObject var model: KCSecretMacAppModel
+
+    private var request: ApprovalRequest { envelope.request }
+
+    private var requesterName: String {
+        let pairedName = model.pairedDevices.first { $0.deviceID == request.requesterDeviceID }?.deviceName
+        return pairedName ?? request.domain ?? "다른 기기"
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Label("다른 기기 대리인증 요청", systemImage: "person.2.badge.key.fill")
+                .font(.caption.bold())
+                .foregroundStyle(.indigo)
+                .padding(.horizontal, 7)
+                .padding(.vertical, 3)
+                .background(.indigo.opacity(0.12), in: Capsule())
+
+            Text(request.macApprovalTitle)
+                .font(.callout.bold())
+            Label(requesterName, systemImage: "desktopcomputer.and.macbook")
+                .font(.caption)
+            if let domain = request.domain, !domain.isEmpty, domain != requesterName {
+                Text("대상 \(domain)")
+                    .font(.caption)
+            }
+            if let caller = request.callerProcess, !caller.isEmpty, caller != requesterName {
+                Text("요청 앱 \(caller)")
+                    .font(.caption)
+            }
+            if let reason = request.reason, !reason.isEmpty {
+                Text(reason)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            if let summary = request.commandSummary, !summary.isEmpty, summary != request.reason {
+                Text(summary)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            HStack(spacing: 6) {
+                Button {
+                    model.respondToCrossMacRequest(envelope, approve: true)
+                } label: {
+                    Label("Mac 인증으로 대리 승인", systemImage: "touchid")
+                }
+                .buttonStyle(.borderedProminent)
+
+                Button("거절", role: .destructive) {
+                    model.respondToCrossMacRequest(envelope, approve: false)
+                }
+                .buttonStyle(.bordered)
+            }
+            .controlSize(.small)
+            .disabled(model.remoteRespondingRequestIDs.contains(request.id))
+        }
+        .padding(10)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+    }
+}
+
+/// Approval card shared by the menu-bar popover and the floating Mac approval panel.
+struct MacApprovalCardView: View {
+    let item: PendingApprovalItem
+    @ObservedObject var model: KCSecretMacAppModel
+
+    private var actionInfo: (title: String, icon: String) { item.request.macApprovalAction }
+
     private var cardTitle: String {
-        item.request.keys.isEmpty ? actionInfo.title : item.request.keys.joined(separator: ", ")
+        item.request.macApprovalTitle
     }
 
     private var showsSessionCache: Bool {

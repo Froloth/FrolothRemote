@@ -10,6 +10,20 @@ import KcSecretStorage
 import Security
 import SwiftUI
 
+private extension ApprovalRequest {
+    static func proxyAuthScopeDigest(domain: String, reason: String) -> String {
+        SHA256.hash(data: Data("proxy_auth|\(domain)|\(reason)".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    var hasValidProxyAuthScope: Bool {
+        guard action == "proxy_auth" else { return true }
+        guard keys.isEmpty, wrappedDEKs.isEmpty, macEphemeralPublicKey == nil,
+              let domain, let reason, commandSummary == reason else { return false }
+        return leaseScopeDigest == Self.proxyAuthScopeDigest(domain: domain, reason: reason)
+    }
+}
+
 enum MacStatusBannerKind: Equatable {
     case info
     case success
@@ -117,8 +131,21 @@ final class KCSecretMacAppModel: ObservableObject {
     @Published var selectedWindowTab: Int = 0
     @Published var searchText: String = ""
     @Published var records: [SecretRecordMetadata] = []
-    @Published var pendingApprovals: [PendingApprovalItem] = []
-    @Published var remoteIncomingRequests: [HybridApprovalDispatchEnvelope] = []
+    @Published private(set) var pendingApprovals: [PendingApprovalItem] = [] {
+        didSet {
+            let previousIDs = Set(oldValue.map(\.id)).union(remoteIncomingRequests.map(\.request.id))
+            updateApprovalPanel(previousRequestIDs: previousIDs)
+        }
+    }
+    @Published private(set) var remoteIncomingRequests: [HybridApprovalDispatchEnvelope] = [] {
+        didSet {
+            let previousIDs = Set(oldValue.map(\.request.id)).union(pendingApprovals.map(\.id))
+            updateApprovalPanel(previousRequestIDs: previousIDs)
+        }
+    }
+    @Published private(set) var remoteRespondingRequestIDs: Set<UUID> = []
+    @Published var proxyAuthStatus: String?
+    @Published private(set) var isRequestingProxyAuth: Bool = false
     @Published var auditEntries: [AuditEntry] = []
     @Published var passkeys: [PasskeyCredentialDescriptor] = []
     @Published var bridgedItems: [LoginKeychainBridgeEntry] = []
@@ -157,6 +184,11 @@ final class KCSecretMacAppModel: ObservableObject {
 
     private var activePairingPrivateKey: Curve25519.KeyAgreement.PrivateKey?
     private let cloudKitRelayFlag: CloudKitRelayFlag
+    private let localHostName = Host.current().localizedName ?? "Mac"
+    private var dismissedPanelRequestIDs: Set<UUID> = []
+    private let proxyAuthQueue = DispatchQueue(label: "dev.oozoofrog.kcsecret.proxy-auth", qos: .userInitiated)
+    private var activeProxyAuthRequestID: UUID?
+    private var proxyAuthWork: (item: DispatchWorkItem, completion: DispatchGroup)?
     private nonisolated(unsafe) var lockObservers: [NSObjectProtocol] = []
     private nonisolated(unsafe) var foregroundObserver: NSObjectProtocol?
     private nonisolated(unsafe) var periodicSyncTask: Task<Void, Never>?
@@ -211,7 +243,7 @@ final class KCSecretMacAppModel: ObservableObject {
         let ckFlag = CloudKitRelayFlag(loadedSettings.cloudKitSyncEnabled)
         self.cloudKitRelayFlag = ckFlag
         let orchestrator = HybridApprovalOrchestrator(
-            pairedDevices: { deviceStore.list() },
+            pairedDevices: { deviceStore.list().filter { $0.deviceID != savedDeviceID } },
             cloudKitRelay: ckRelay,
             requesterDeviceID: savedDeviceID,
             pollInterval: 1.5,
@@ -282,17 +314,7 @@ final class KCSecretMacAppModel: ObservableObject {
 
         queue.setQueueObserver { [weak self] items in
             Task { @MainActor [weak self] in
-                guard let self else { return }
-                let previousIDs = Set(self.pendingApprovals.map(\.id))
-                self.pendingApprovals = items
-                if items.isEmpty {
-                    MacApprovalPanelController.shared.close()
-                } else if !Self.isScreenLocked() {
-                    let hasNew = items.contains { !previousIDs.contains($0.id) }
-                    if hasNew || !MacApprovalPanelController.shared.isVisible {
-                        MacApprovalPanelController.shared.show(model: self)
-                    }
-                }
+                self?.pendingApprovals = items
             }
         }
 
@@ -330,9 +352,22 @@ final class KCSecretMacAppModel: ObservableObject {
                 // Revoke UI automation leases first and explicitly; the existing vault lock below is unchanged.
                 self?.daemonService.revokeUIAppLeases(reason: "Mac screen locked")
                 self?.lock()
+                MacApprovalPanelController.shared.close()
             }
         }
-        self.lockObservers = [wsObs, resignObs, distObs]
+        let unlockObs = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                if self.settings.cloudKitSyncEnabled {
+                    self.refreshRemoteRelayRequests(silent: true)
+                }
+            }
+        }
+        self.lockObservers = [wsObs, resignObs, distObs, unlockObs]
 
         self.foregroundObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification,
@@ -349,6 +384,7 @@ final class KCSecretMacAppModel: ObservableObject {
         Self.shared = self
         if loadedSettings.cloudKitSyncEnabled {
             registerCloudKitSubscriptions()
+            refreshRemoteRelayRequests(silent: true)
             syncVaultNow(silent: true)
         } else {
             Task.detached { [vault] in
@@ -407,7 +443,9 @@ final class KCSecretMacAppModel: ObservableObject {
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: Self.periodicCheckInterval * 1_000_000_000)
                 guard !Task.isCancelled, let self else { return }
-                guard self.settings.cloudKitSyncEnabled, !self.isSyncingCloudKit else { continue }
+                guard self.settings.cloudKitSyncEnabled else { continue }
+                self.refreshRemoteRelayRequests(silent: true)
+                guard !self.isSyncingCloudKit else { continue }
                 let modified = self.currentVaultModificationDate()
                 let changed = modified != self.lastSeenVaultModificationDate
                 let stale = self.lastSyncedAt.map { Date().timeIntervalSince($0) >= Self.periodicPullInterval } ?? true
@@ -451,7 +489,7 @@ final class KCSecretMacAppModel: ObservableObject {
         records = (try? vault.listRecords()) ?? []
         passkeys = passkeyStore.list()
         bridgedItems = loginBridgeStore.list()
-        pairedDevices = deviceKeyStore.list()
+        pairedDevices = deviceKeyStore.list().filter { $0.deviceID != localDeviceID }
         activeLeaseCount = daemonService.leaseRegistry.activeCount()
         auditEntries = auditLog.recentEntries(limit: 100)
         pendingApprovals = approvalQueue.pendingItems()
@@ -755,10 +793,32 @@ final class KCSecretMacAppModel: ObservableObject {
         return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
     }
 
-    /// Surfaces the floating approval panel when approvals are pending and the screen is unlocked.
+    var pendingApprovalCount: Int {
+        pendingApprovals.count + remoteIncomingRequests.count
+    }
+
+    private var activePanelRequestIDs: Set<UUID> {
+        Set(pendingApprovals.map(\.id)).union(remoteIncomingRequests.map(\.request.id))
+    }
+
     func presentPendingApprovalPanelIfNeeded() {
-        guard !pendingApprovals.isEmpty, !Self.isScreenLocked() else { return }
         MacApprovalPanelController.shared.show(model: self)
+    }
+
+    fileprivate func dismissPendingApprovalPanel() {
+        dismissedPanelRequestIDs = activePanelRequestIDs
+    }
+
+    private func updateApprovalPanel(previousRequestIDs: Set<UUID>) {
+        let activeIDs = activePanelRequestIDs
+        dismissedPanelRequestIDs.formIntersection(activeIDs)
+        let controller = MacApprovalPanelController.shared
+        let hasNewRequest = activeIDs.contains { !previousRequestIDs.contains($0) && !dismissedPanelRequestIDs.contains($0) }
+        if activeIDs.isEmpty || Self.isScreenLocked() {
+            controller.close()
+        } else if hasNewRequest {
+            controller.show(model: self)
+        }
     }
 
     func resolveApproval(_ item: PendingApprovalItem, action: ApprovalCardAction) {
@@ -775,6 +835,7 @@ final class KCSecretMacAppModel: ObservableObject {
         cloudKitRelayFlag.enabled = settings.cloudKitSyncEnabled
         if settings.cloudKitSyncEnabled && !wasEnabled {
             registerCloudKitSubscriptions()
+            refreshRemoteRelayRequests(silent: true)
             syncVaultNow(silent: true)
         }
         daemonService.updateSettings(settings)
@@ -840,7 +901,7 @@ final class KCSecretMacAppModel: ObservableObject {
         let syncCloudKit = settings.cloudKitSyncEnabled
         let transport: any CloudKitApprovalRelayTransport = syncCloudKit ? cloudKitRelay : inMemoryRelay
         let myID = localDeviceID
-        let myName = Host.current().localizedName ?? "Mac"
+        let myName = localHostName
         let myKeyProvider = localDeviceKeyProvider
         let store = deviceKeyStore
         Task.detached { [transport] in
@@ -863,10 +924,19 @@ final class KCSecretMacAppModel: ObservableObject {
                 let raws = try transport.fetchPendingApprovalRequests(since: nil)
                 let dec = JSONDecoder()
                 dec.dateDecodingStrategy = .iso8601
-                let decoded = raws.compactMap { try? dec.decode(HybridApprovalDispatchEnvelope.self, from: $0) }
+                let now = Date()
+                let decoded = raws.compactMap { raw -> HybridApprovalDispatchEnvelope? in
+                    guard let envelope = try? dec.decode(HybridApprovalDispatchEnvelope.self, from: raw),
+                          envelope.request.requesterDeviceID != myID,
+                          envelope.request.hasValidProxyAuthScope,
+                          envelope.request.expiresAt > now
+                    else { return nil }
+                    return envelope
+                }
                 await MainActor.run {
+                    guard self.settings.cloudKitSyncEnabled == syncCloudKit else { return }
+                    self.pairedDevices = self.deviceKeyStore.list().filter { $0.deviceID != self.localDeviceID }
                     self.remoteIncomingRequests = decoded
-                    self.refresh()
                     if !silent {
                         self.setBanner(
                             .info,
@@ -884,12 +954,107 @@ final class KCSecretMacAppModel: ObservableObject {
         }
     }
 
+    func requestProxyAuthFromOtherDevice(reason: String) {
+        guard !isRequestingProxyAuth else { return }
+        guard settings.cloudKitSyncEnabled, hybridOrchestrator.isAvailable else {
+            let message = "CloudKit에 연결된 다른 신뢰 기기가 필요합니다."
+            proxyAuthStatus = message
+            setBanner(.error, message)
+            return
+        }
+
+        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedReason = trimmedReason.isEmpty ? "본인 확인 대리인증" : trimmedReason
+        let domain = localHostName
+        let request = ApprovalRequest(
+            keys: [],
+            action: "proxy_auth",
+            domain: domain,
+            reason: cleanedReason,
+            commandSummary: cleanedReason,
+            callerProcess: "KCSecretMac",
+            requiredAuthLevel: .standard,
+            allowRemoteUnlock: true,
+            preferRemoteUnlock: true,
+            requesterDeviceID: localDeviceID,
+            leaseScopeDigest: ApprovalRequest.proxyAuthScopeDigest(domain: domain, reason: cleanedReason)
+        )
+        activeProxyAuthRequestID = request.id
+        isRequestingProxyAuth = true
+        proxyAuthStatus = nil
+        let item = DispatchWorkItem { [weak self, hybridOrchestrator] in
+            let result: (MacStatusBannerKind, String)
+            do {
+                switch try hybridOrchestrator.requestApproval(request) {
+                case .approved(_, _, _, let deviceName):
+                    if let deviceName {
+                        result = (.success, "'\(deviceName)'에서 대리인증 완료")
+                    } else {
+                        result = (.error, "대리인증 응답에서 승인 기기를 확인할 수 없습니다.")
+                    }
+                case .denied:
+                    result = (.info, "다른 기기에서 대리인증 요청을 거절했습니다.")
+                case .timedOut:
+                    result = (.info, "대리인증 요청 시간이 초과되었습니다.")
+                case .unavailable:
+                    result = (.error, "대리인증을 요청할 수 있는 신뢰 기기가 없습니다.")
+                }
+            } catch {
+                result = (.error, "대리인증 요청 실패: \(error.localizedDescription)")
+            }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.activeProxyAuthRequestID == request.id else { return }
+                self.activeProxyAuthRequestID = nil
+                self.proxyAuthWork = nil
+                self.isRequestingProxyAuth = false
+                self.proxyAuthStatus = result.1
+                self.setBanner(result.0, result.1)
+            }
+        }
+        let completion = DispatchGroup()
+        proxyAuthWork = (item, completion)
+        proxyAuthQueue.async(group: completion, execute: item)
+    }
+
+    func cancelProxyAuthRequest() {
+        guard let requestID = activeProxyAuthRequestID, let work = proxyAuthWork else { return }
+        work.item.cancel()
+        activeProxyAuthRequestID = nil
+        proxyAuthWork = nil
+        isRequestingProxyAuth = false
+        proxyAuthStatus = nil
+        setBanner(.info, "대리인증 요청을 취소했습니다.")
+
+        DispatchQueue.global(qos: .userInitiated).async { [hybridOrchestrator, completion = work.completion] in
+            // Cancellation can arrive before the worker registers the request with the arbiter.
+            repeat {
+                hybridOrchestrator.cancelPending(requestID: requestID)
+                if hybridOrchestrator.arbiter.currentDecision(for: requestID) != nil { return }
+            } while completion.wait(timeout: .now() + .milliseconds(20)) == .timedOut
+        }
+    }
+
     func respondToCrossMacRequest(_ envelope: HybridApprovalDispatchEnvelope, approve: Bool) {
+        let requestID = envelope.request.id
+        guard envelope.request.requesterDeviceID != localDeviceID,
+              envelope.request.hasValidProxyAuthScope else { return }
+        guard envelope.request.expiresAt > Date() else {
+            setBanner(.info, "이미 만료된 요청입니다.")
+            return
+        }
+        guard remoteRespondingRequestIDs.insert(requestID).inserted else { return }
         let transport: any CloudKitApprovalRelayTransport = settings.cloudKitSyncEnabled ? cloudKitRelay : inMemoryRelay
         let myID = localDeviceID
         let provider = localDeviceKeyProvider
         Task.detached {
             do {
+                if approve {
+                    guard !Self.isScreenLocked() else { throw LocalAuthError.cancelled }
+                    _ = try SystemLocalAuthenticator().authenticate(reason: envelope.request.displayReason)
+                    guard !Self.isScreenLocked() else { throw LocalAuthError.cancelled }
+                }
+                guard envelope.request.expiresAt > Date() else { throw RemoteApprovalVerificationError.expired }
+
                 var dekBoxes: [HPKEDEKBox]? = nil
                 if approve, let macPub = envelope.request.macEphemeralPublicKey {
                     let digest = CanonicalRequestDigest.compute(for: envelope.request, challengeNonce: envelope.challengeNonce)
@@ -927,12 +1092,25 @@ final class KCSecretMacAppModel: ObservableObject {
                     expectedChangeTag: nil
                 )
                 await MainActor.run {
-                    self.remoteIncomingRequests.removeAll { $0.request.id == envelope.request.id }
-                    self.setBanner(.success, "다른 Mac의 요청에 \(approve ? "승인" : "거절") 응답을 커밋했습니다.")
+                    self.remoteRespondingRequestIDs.remove(requestID)
+                    self.remoteIncomingRequests.removeAll { $0.request.id == requestID }
+                    self.setBanner(.success, "다른 기기에 \(approve ? "승인" : "거절") 응답을 보냈습니다.")
+                }
+            } catch LocalAuthError.cancelled {
+                await MainActor.run {
+                    self.remoteRespondingRequestIDs.remove(requestID)
+                    self.setBanner(.info, "Mac 인증이 취소되었습니다. 요청은 계속 대기 중입니다.")
+                }
+            } catch CloudKitTransportError.serverRecordChanged {
+                await MainActor.run {
+                    self.remoteRespondingRequestIDs.remove(requestID)
+                    self.remoteIncomingRequests.removeAll { $0.request.id == requestID }
+                    self.setBanner(.info, "다른 기기에서 이미 응답했습니다.")
                 }
             } catch {
                 await MainActor.run {
-                    self.setBanner(.error, "교차 Mac 응답 실패: \(error.localizedDescription)")
+                    self.remoteRespondingRequestIDs.remove(requestID)
+                    self.setBanner(.error, "교차 기기 응답 실패: \(error.localizedDescription)")
                 }
             }
         }
@@ -950,7 +1128,7 @@ final class KCSecretMacAppModel: ObservableObject {
         let syncCloudKit = settings.cloudKitSyncEnabled
         let transport: any CloudKitApprovalRelayTransport = syncCloudKit ? cloudKitRelay : inMemoryRelay
         let myID = localDeviceID
-        let myName = Host.current().localizedName ?? "Mac"
+        let myName = localHostName
         let myKeyProvider = localDeviceKeyProvider
         let store = deviceKeyStore
         let shouldPublishSelf = syncCloudKit && (!didPublishTrustedDeviceThisSession || !silent)
@@ -1029,11 +1207,10 @@ final class KCSecretMacAppModel: ObservableObject {
     }
 
     func generatePairingInvite() {
-        let hostName = Host.current().localizedName ?? "Mac"
         let dnsName = swiftailSnapshot.fqdn ?? swiftailProvider.configuration.hostname
         let keyPair = E2EEChannelCrypto.generateKeyPair()
         let invite = PairingInvitePayload(
-            hostDisplayName: hostName,
+            hostDisplayName: localHostName,
             hostDNSName: dnsName,
             hostE2EEPublicKey: keyPair.publicKey.rawRepresentation
         )
@@ -1099,14 +1276,15 @@ private struct NativeGUIEntryAdapter: InteractiveSecretEntryHandler {
 /// Floating, non-activating panel that shows pending approvals so they can be approved with Touch ID,
 /// Apple Watch, or the Mac password without opening the menu-bar popover.
 @MainActor
-final class MacApprovalPanelController {
+final class MacApprovalPanelController: NSObject, NSWindowDelegate {
     static let shared = MacApprovalPanelController()
 
     private var panel: NSPanel?
-
-    var isVisible: Bool { panel?.isVisible ?? false }
+    private weak var model: KCSecretMacAppModel?
 
     func show(model: KCSecretMacAppModel) {
+        guard model.pendingApprovalCount > 0, !KCSecretMacAppModel.isScreenLocked() else { return }
+        self.model = model
         let panel = panel ?? makePanel(model: model)
         self.panel = panel
         if !panel.isVisible { panel.center() }
@@ -1117,6 +1295,10 @@ final class MacApprovalPanelController {
         panel?.orderOut(nil)
     }
 
+    func windowWillClose(_ notification: Notification) {
+        model?.dismissPendingApprovalPanel()
+    }
+
     private func makePanel(model: KCSecretMacAppModel) -> NSPanel {
         let panel = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
@@ -1125,6 +1307,7 @@ final class MacApprovalPanelController {
             defer: false
         )
         panel.title = "kc-secret Mac 승인 요청"
+        panel.delegate = self
         panel.level = .floating
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
@@ -1139,13 +1322,21 @@ private struct MacApprovalPanelView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
-            Text("Touch ID, Apple Watch 또는 Mac 암호로 바로 승인할 수 있습니다 (iPhone과 동시 대기).")
+            Text("Touch ID, Apple Watch 또는 Mac 암호로 승인할 수 있습니다.")
                 .font(.caption)
                 .foregroundStyle(.secondary)
+            if let banner = model.statusBanner {
+                MacStatusBannerView(banner: banner) {
+                    model.dismissBanner()
+                }
+            }
             ScrollView {
                 VStack(spacing: 8) {
                     ForEach(model.pendingApprovals) { item in
                         MacApprovalCardView(item: item, model: model)
+                    }
+                    ForEach(model.remoteIncomingRequests, id: \.request.id) { envelope in
+                        CrossDeviceProxyApprovalCardView(envelope: envelope, model: model)
                     }
                 }
             }
@@ -1164,17 +1355,9 @@ private final class KCSecretMacAppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         Task { @MainActor in
-            guard let model = KCSecretMacAppModel.shared, !model.pendingApprovals.isEmpty else { return }
-            model.presentPendingApprovalPanelIfNeeded()
+            KCSecretMacAppModel.shared?.presentPendingApprovalPanelIfNeeded()
         }
         return true
-    }
-
-    func applicationDidBecomeActive(_ notification: Notification) {
-        Task { @MainActor in
-            guard let model = KCSecretMacAppModel.shared, !model.pendingApprovals.isEmpty else { return }
-            model.presentPendingApprovalPanelIfNeeded()
-        }
     }
 
     func application(_ application: NSApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
@@ -1207,8 +1390,8 @@ struct KCSecretMacApp: App {
                 .frame(width: 380, height: 500)
         } label: {
             Label(
-                model.pendingApprovals.isEmpty ? "kc-secret" : "kc-secret (\(model.pendingApprovals.count))",
-                systemImage: model.pendingApprovals.isEmpty ? "key.fill" : "exclamationmark.shield.fill"
+                model.pendingApprovalCount == 0 ? "kc-secret" : "kc-secret (\(model.pendingApprovalCount))",
+                systemImage: model.pendingApprovalCount == 0 ? "key.fill" : "exclamationmark.shield.fill"
             )
         }
         .menuBarExtraStyle(.window)

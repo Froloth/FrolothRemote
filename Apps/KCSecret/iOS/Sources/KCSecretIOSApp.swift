@@ -6,6 +6,7 @@ import KcSecretDomain
 import KcSecretProtocol
 import KcSecretStorage
 import LocalAuthentication
+import Security
 import SwiftUI
 import UIKit
 import UniformTypeIdentifiers
@@ -13,6 +14,20 @@ import UserNotifications
 #if canImport(WatchConnectivity)
 import WatchConnectivity
 #endif
+
+private extension ApprovalRequest {
+    static func proxyAuthScopeDigest(domain: String, reason: String) -> String {
+        SHA256.hash(data: Data("proxy_auth|\(domain)|\(reason)".utf8))
+            .map { String(format: "%02x", $0) }.joined()
+    }
+
+    var hasValidProxyAuthScope: Bool {
+        guard action == "proxy_auth" else { return true }
+        guard keys.isEmpty, wrappedDEKs.isEmpty, macEphemeralPublicKey == nil,
+              let domain, let reason, commandSummary == reason else { return false }
+        return leaseScopeDigest == Self.proxyAuthScopeDigest(domain: domain, reason: reason)
+    }
+}
 
 enum IOSAppTab: Int, Hashable {
     case vault = 0
@@ -64,6 +79,14 @@ struct IncomingMacApproval: Identifiable, Equatable {
     let macE2EEPublicKey: Data?
 }
 
+enum CrossDeviceProxyAuthState: Equatable {
+    case idle
+    case waiting(requestID: UUID, reason: String)
+    case approved(deviceName: String, at: Date)
+    case denied(reason: String)
+    case failed(reason: String)
+}
+
 @MainActor
 final class KCSecretIOSAppModel: ObservableObject {
     static weak var shared: KCSecretIOSAppModel?
@@ -82,6 +105,7 @@ final class KCSecretIOSAppModel: ObservableObject {
     @Published var selectedTag: String? = nil
     @Published var records: [SecretRecordMetadata] = []
     @Published var incomingApprovals: [IncomingMacApproval] = []
+    @Published var proxyAuthState: CrossDeviceProxyAuthState = .idle
     @Published var pairedDeviceName: String = UIDevice.current.name
     @Published var pairingLinkInput: String = ""
     @Published var pairingSASCode: String?
@@ -100,6 +124,8 @@ final class KCSecretIOSAppModel: ObservableObject {
             if cloudKitSyncEnabled {
                 refresh()
                 syncVaultWithCloudKit(silent: true)
+            } else {
+                cancelProxyAuthRequest()
             }
             pushApprovalsToWatch()
         }
@@ -132,6 +158,7 @@ final class KCSecretIOSAppModel: ObservableObject {
     let deviceID: UUID
     private let defaults: UserDefaults
     private var clipboardClearTask: Task<Void, Never>?
+    private var proxyAuthTask: Task<Void, Never>?
     #if canImport(WatchConnectivity)
     private lazy var watchBridge: IOSWatchConnectivityBridge = IOSWatchConnectivityBridge(owner: self)
     private var watchVaultSyncTimestamp: TimeInterval?
@@ -225,9 +252,10 @@ final class KCSecretIOSAppModel: ObservableObject {
         }
     }
 
-    private struct RelayEnvelopePayload: Codable {
+    private struct RelayEnvelopePayload: Codable, Sendable {
         let request: ApprovalRequest
         let challengeNonce: Data
+        var dispatchedAt: Date? = nil
     }
 
     func refreshIncomingApprovals(
@@ -254,22 +282,26 @@ final class KCSecretIOSAppModel: ObservableObject {
                 let dec = JSONDecoder()
                 dec.dateDecodingStrategy = .iso8601
                 let now = Date()
-                let mapped: [IncomingMacApproval] = raws.compactMap { raw in
+                let pending: [(item: IncomingMacApproval, payload: Data)] = raws.compactMap { raw in
                     guard let env = try? dec.decode(RelayEnvelopePayload.self, from: raw),
+                          env.request.requesterDeviceID != id,
+                          env.request.hasValidProxyAuthScope,
                           env.request.expiresAt > now
                     else { return nil }
-                    return IncomingMacApproval(
+                    let item = IncomingMacApproval(
                         id: env.request.id,
-                        macName: macTitle,
+                        macName: env.request.action == "proxy_auth" ? env.request.domain ?? "다른 기기" : macTitle,
                         request: env.request,
                         challengeNonce: env.challengeNonce,
                         macE2EEPublicKey: env.request.macEphemeralPublicKey
                     )
+                    return (item, raw)
                 }
+                let mapped = pending.map(\.item)
                 await MainActor.run {
                     self.isRefreshingApprovals = false
                     self.incomingApprovals = mapped
-                    self.pushApprovalsToWatch(rawEnvelopes: raws)
+                    self.pushApprovalsToWatch(rawEnvelopes: pending.map(\.payload))
                     if !mapped.isEmpty && self.pendingApprovalPromptFromPush {
                         self.selectedTab = .approvals
                         self.pendingApprovalPromptFromPush = false
@@ -306,6 +338,147 @@ final class KCSecretIOSAppModel: ObservableObject {
                 )
                 try? transport.publishTrustedDevice(descriptor)
             }
+        }
+    }
+
+    func requestProxyAuthFromOtherDevice(reason: String) {
+        guard proxyAuthTask == nil, cloudKitSyncEnabled else { return }
+
+        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanedReason = trimmedReason.isEmpty ? "본인 확인 대리인증" : trimmedReason
+        let requesterID = deviceID
+        let deviceName = UIDevice.current.name
+        let request = ApprovalRequest(
+            keys: [],
+            action: "proxy_auth",
+            domain: deviceName,
+            reason: cleanedReason,
+            commandSummary: cleanedReason,
+            callerProcess: deviceName,
+            requiredAuthLevel: .standard,
+            allowRemoteUnlock: true,
+            preferRemoteUnlock: true,
+            requesterDeviceID: requesterID,
+            leaseScopeDigest: ApprovalRequest.proxyAuthScopeDigest(domain: deviceName, reason: cleanedReason),
+            timeoutSeconds: 90
+        )
+        var nonceBytes = [UInt8](repeating: 0, count: 32)
+        let nonceStatus = SecRandomCopyBytes(kSecRandomDefault, nonceBytes.count, &nonceBytes)
+        guard nonceStatus == errSecSuccess else {
+            let message = "대리인증 요청에 필요한 난수를 생성하지 못했습니다."
+            proxyAuthState = .failed(reason: message)
+            setBanner(.error, message)
+            return
+        }
+
+        let envelope = RelayEnvelopePayload(
+            request: request,
+            challengeNonce: Data(nonceBytes),
+            dispatchedAt: request.createdAt
+        )
+        proxyAuthState = .waiting(requestID: request.id, reason: cleanedReason)
+        let transport = cloudKitRelay
+        proxyAuthTask = Task.detached { [weak self] in
+            var shouldDismiss = false
+            defer {
+                if shouldDismiss { try? transport.dismissApprovalRequest(requestID: request.id) }
+            }
+            let state: CrossDeviceProxyAuthState
+            do {
+                try Task.checkCancellation()
+                let trustedDevices = try transport.fetchTrustedDevices().filter { $0.deviceID != requesterID }
+                if trustedDevices.isEmpty {
+                    state = .failed(reason: "CloudKit에 연결된 다른 신뢰 기기가 없습니다.")
+                } else if Date() >= request.expiresAt {
+                    state = .failed(reason: "대리인증 요청 시간이 초과되었습니다.")
+                } else {
+                    let encoder = JSONEncoder()
+                    encoder.dateEncodingStrategy = .iso8601
+                    let payload = try encoder.encode(envelope)
+                    try Task.checkCancellation()
+                    shouldDismiss = true
+                    try transport.publishApprovalRequest(payload, requestID: request.id)
+                    state = try await Self.waitForProxyAuthResponse(envelope, transport: transport, trustedDevices: trustedDevices)
+                }
+            } catch is CancellationError {
+                return
+            } catch RemoteApprovalVerificationError.expired {
+                state = .failed(reason: "대리인증 요청 시간이 초과되었습니다.")
+            } catch is RemoteApprovalVerificationError, is DecodingError {
+                state = .failed(reason: "대리인증 응답의 서명 또는 요청 정보를 검증하지 못했습니다.")
+            } catch {
+                state = .failed(reason: "대리인증 요청 실패: \(error.localizedDescription)")
+            }
+            await self?.finishProxyAuthRequest(requestID: request.id, state: state)
+        }
+    }
+
+    private nonisolated static func waitForProxyAuthResponse(
+        _ envelope: RelayEnvelopePayload,
+        transport: any CloudKitApprovalRelayTransport,
+        trustedDevices: [DeviceKeyDescriptor]
+    ) async throws -> CrossDeviceProxyAuthState {
+        let request = envelope.request
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        while Date() < request.expiresAt {
+            try Task.checkCancellation()
+            if let response = try transport.fetchApprovalResponse(requestID: request.id) {
+                try Task.checkCancellation()
+                let signed = try decoder.decode(SignedRemoteApprovalResponse.self, from: response.data)
+                func verify(using devices: [DeviceKeyDescriptor]) throws -> CrossDeviceProxyAuthState {
+                    guard let device = devices.first(where: { $0.deviceID == signed.deviceID }) else {
+                        throw RemoteApprovalVerificationError.unknownDevice(signed.deviceID)
+                    }
+                    let decision = try RemoteApprovalVerifier.verify(
+                        response: signed,
+                        expectedRequest: request,
+                        expectedChallengeNonce: envelope.challengeNonce,
+                        pairedDevice: device,
+                        requireCanonicalDigest: true
+                    )
+                    if case let .approved(_, _, at, _) = decision {
+                        return .approved(deviceName: device.deviceName, at: at)
+                    }
+                    return .denied(reason: "'\(device.deviceName)'에서 대리인증 요청을 거절했습니다.")
+                }
+                do {
+                    return try verify(using: trustedDevices)
+                } catch RemoteApprovalVerificationError.unknownDevice {
+                    let refreshedDevices = try transport.fetchTrustedDevices().filter {
+                        $0.deviceID != request.requesterDeviceID
+                    }
+                    try Task.checkCancellation()
+                    return try verify(using: refreshedDevices)
+                }
+            }
+            let remaining = request.expiresAt.timeIntervalSinceNow
+            if remaining > 0 { try await Task.sleep(for: .seconds(min(1.5, remaining))) }
+        }
+        throw RemoteApprovalVerificationError.expired
+    }
+
+    func cancelProxyAuthRequest() {
+        guard case .waiting = proxyAuthState else { return }
+        proxyAuthTask?.cancel()
+        proxyAuthTask = nil
+        proxyAuthState = .idle
+        setBanner(.info, "대리인증 요청을 취소했습니다.")
+    }
+
+    private func finishProxyAuthRequest(requestID: UUID, state: CrossDeviceProxyAuthState) {
+        guard case let .waiting(currentID, _) = proxyAuthState, currentID == requestID else { return }
+        proxyAuthTask = nil
+        proxyAuthState = state
+        switch state {
+        case .approved(let deviceName, _):
+            setBanner(.success, "'\(deviceName)'에서 대리인증이 완료되었습니다.")
+        case .denied(let reason):
+            setBanner(.info, reason)
+        case .failed(let reason):
+            setBanner(.error, reason)
+        case .idle, .waiting:
+            break
         }
     }
 
@@ -656,7 +829,14 @@ final class KCSecretIOSAppModel: ObservableObject {
         action: RemoteApprovalAction,
         newSecret: String? = nil
     ) {
+        guard item.request.requesterDeviceID != deviceID,
+              item.request.hasValidProxyAuthScope,
+              item.request.expiresAt > Date() else { return }
         authenticateWithFaceID(reason: item.request.displayReason) {
+            guard item.request.expiresAt > Date() else {
+                self.setBanner(.info, "이미 만료된 요청입니다.")
+                return
+            }
             let transport: any CloudKitApprovalRelayTransport = self.cloudKitSyncEnabled ? self.cloudKitRelay : self.inMemoryRelay
             let deviceClass: AppleDeviceClass = UIDevice.current.userInterfaceIdiom == .pad ? .iPad : .iPhone
             do {

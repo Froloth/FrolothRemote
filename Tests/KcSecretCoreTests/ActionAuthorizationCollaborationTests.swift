@@ -1,6 +1,7 @@
 import CryptoKit
 import Foundation
 @testable import KcSecretCore
+import KcSecretCrypto
 @testable import KcSecretDomain
 @testable import KcSecretMacRuntime
 @testable import KcSecretProtocol
@@ -511,6 +512,165 @@ struct ActionAuthorizationCollaborationTests {
         #expect(strictDaemon.handle(authorizeRequest(risk: "strict"), peer: peer).ok)
         #expect(strictApprover.recorded.count == 2)
         #expect(strictApprover.recorded.allSatisfy { $0.requiredAuthLevel == .strict })
+    }
+
+    private struct ProxyAuthFixture {
+        let request: ApprovalRequest
+        let nonce = Data(repeating: 0xA5, count: 32)
+        let requesterKey = SoftwareDeviceKeyProvider()
+        let responderKey = SoftwareDeviceKeyProvider()
+        let requester: DeviceKeyDescriptor
+        let responder: DeviceKeyDescriptor
+
+        init() throws {
+            let requesterID = UUID()
+            let domain = "Device A"
+            let reason = "Confirm my identity"
+            let scope = SHA256.hash(data: Data("proxy_auth|\(domain)|\(reason)".utf8))
+                .map { String(format: "%02x", $0) }.joined()
+            requester = DeviceKeyDescriptor(
+                deviceID: requesterID,
+                deviceName: domain,
+                publicKeyX963: try requesterKey.publicKeyX963()
+            )
+            responder = DeviceKeyDescriptor(
+                deviceID: UUID(),
+                deviceName: "Device B",
+                publicKeyX963: try responderKey.publicKeyX963()
+            )
+            request = ApprovalRequest(
+                keys: [],
+                action: "proxy_auth",
+                domain: domain,
+                reason: reason,
+                commandSummary: reason,
+                callerProcess: "KCSecretMac",
+                requiredAuthLevel: .standard,
+                allowRemoteUnlock: true,
+                preferRemoteUnlock: true,
+                requesterDeviceID: requesterID,
+                leaseScopeDigest: scope,
+                timeoutSeconds: 90
+            )
+        }
+
+        func tamperedRequest(commandSummary: String? = nil, leaseScopeDigest: String? = nil) -> ApprovalRequest {
+            ApprovalRequest(
+                id: request.id,
+                keys: request.keys,
+                action: request.action,
+                domain: request.domain,
+                reason: request.reason,
+                commandSummary: commandSummary ?? request.commandSummary,
+                callerProcess: request.callerProcess,
+                requiredAuthLevel: request.requiredAuthLevel,
+                allowRemoteUnlock: request.allowRemoteUnlock,
+                preferRemoteUnlock: request.preferRemoteUnlock,
+                requesterDeviceID: request.requesterDeviceID,
+                leaseScopeDigest: leaseScopeDigest ?? request.leaseScopeDigest,
+                createdAt: request.createdAt,
+                timeoutSeconds: request.expiresAt.timeIntervalSince(request.createdAt)
+            )
+        }
+
+        func sign(_ envelope: HybridApprovalDispatchEnvelope? = nil) throws -> SignedRemoteApprovalResponse {
+            try SignedRemoteApprovalResponse.createWYSIWYSSigned(
+                for: envelope?.request ?? request,
+                deviceID: responder.deviceID,
+                deviceClass: .iPhone,
+                action: .approve,
+                challengeNonce: envelope?.challengeNonce ?? nonce,
+                using: responderKey
+            )
+        }
+
+        func verify(_ response: SignedRemoteApprovalResponse) throws -> ApprovalDecision {
+            try RemoteApprovalVerifier.verify(
+                response: response,
+                expectedRequest: request,
+                expectedChallengeNonce: nonce,
+                pairedDevice: responder,
+                requireCanonicalDigest: true
+            )
+        }
+    }
+
+    @Test("A paired device can sign a wire-round-tripped proxy_auth request")
+    func proxyAuthAcceptsOtherDevice() throws {
+        let fixture = try ProxyAuthFixture()
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        let payload = try encoder.encode(HybridApprovalDispatchEnvelope(
+            request: fixture.request,
+            challengeNonce: fixture.nonce
+        ))
+        let incoming = try decoder.decode(HybridApprovalDispatchEnvelope.self, from: payload)
+        let signed = try fixture.sign(incoming)
+        let response = try decoder.decode(SignedRemoteApprovalResponse.self, from: encoder.encode(signed))
+        let decision = try fixture.verify(response)
+
+        guard case .approved(let method, let cacheEligible, _, let deviceName) = decision else {
+            Issue.record("Expected authorization from Device B")
+            return
+        }
+        #expect(method == .remoteIOSDeviceKey)
+        #expect(!cacheEligible)
+        #expect(deviceName == fixture.responder.deviceName)
+    }
+
+    @Test("proxy_auth rejects a valid signature from the excluded requester")
+    func proxyAuthRejectsSelfApproval() throws {
+        let fixture = try ProxyAuthFixture()
+        let selfSigned = try SignedRemoteApprovalResponse.createWYSIWYSSigned(
+            for: fixture.request,
+            deviceID: fixture.requester.deviceID,
+            deviceClass: .mac,
+            action: .approve,
+            challengeNonce: fixture.nonce,
+            using: fixture.requesterKey
+        )
+        let expected = RemoteApprovalVerificationError.unknownDevice(fixture.requester.deviceID)
+        #expect(throws: expected) { try fixture.verify(selfSigned) }
+
+        let arbiter = ApprovalArbiter(requireCanonicalDigest: true)
+        let trustedDevices = [fixture.requester, fixture.responder]
+            .filter { $0.deviceID != fixture.request.requesterDeviceID }
+        arbiter.registerPendingRequest(fixture.request, challengeNonce: fixture.nonce, pairedDevices: trustedDevices)
+        guard case .rejectedInvalidResponse(let error) = arbiter.submitRemoteResponse(selfSigned) else {
+            Issue.record("The requester's response must never win")
+            return
+        }
+        #expect(error as? RemoteApprovalVerificationError == expected)
+        #expect(arbiter.currentDecision(for: fixture.request.id) == nil)
+    }
+
+    @Test("proxy_auth rejects a response that signs a tampered command summary")
+    func proxyAuthRejectsTamperedCommandSummary() throws {
+        let fixture = try ProxyAuthFixture()
+        let tampered = fixture.tamperedRequest(commandSummary: "A different reason")
+        let signed = try fixture.sign(HybridApprovalDispatchEnvelope(request: tampered, challengeNonce: fixture.nonce))
+        #expect(throws: RemoteApprovalVerificationError.requestDigestMismatch) { try fixture.verify(signed) }
+    }
+
+    @Test("proxy_auth rejects a response that signs a tampered lease scope digest")
+    func proxyAuthRejectsTamperedLeaseScope() throws {
+        let fixture = try ProxyAuthFixture()
+        let tampered = fixture.tamperedRequest(leaseScopeDigest: String(repeating: "0", count: 64))
+        let signed = try fixture.sign(HybridApprovalDispatchEnvelope(request: tampered, challengeNonce: fixture.nonce))
+        #expect(throws: RemoteApprovalVerificationError.requestDigestMismatch) { try fixture.verify(signed) }
+    }
+
+    @Test("proxy_auth rejects a response to a different challenge nonce")
+    func proxyAuthRejectsWrongNonce() throws {
+        let fixture = try ProxyAuthFixture()
+        let envelope = HybridApprovalDispatchEnvelope(
+            request: fixture.request,
+            challengeNonce: Data(repeating: 0x5A, count: 32)
+        )
+        let signed = try fixture.sign(envelope)
+        #expect(throws: RemoteApprovalVerificationError.challengeMismatch) { try fixture.verify(signed) }
     }
 
     @Test("authorize_action never reuses the session approval cache, even when the approver marks decisions cache-eligible")
