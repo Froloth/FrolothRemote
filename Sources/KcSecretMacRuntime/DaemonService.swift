@@ -1,5 +1,6 @@
 #if os(macOS)
 import CoreGraphics
+import CryptoKit
 import Foundation
 import KcSecretCrypto
 import KcSecretDomain
@@ -121,9 +122,34 @@ public final class DaemonService: @unchecked Sendable {
     /// Invoked after a daemon request that may have mutated the vault (save/delete/migrate/remote entry).
     /// Callers MUST treat it as a hint and coalesce; it can fire on any thread.
     public let onVaultDidMutate: (@Sendable () -> Void)?
+    /// Pins `authorize_action`, `consume_action` and `revoke_all_leases` to kernel-attested, Developer-ID-signed
+    /// first-party callers. Ad-hoc signed or unknown peers are rejected before any approval UI is shown.
+    public let privilegedActionPeerPolicy: @Sendable (IPCPeerContext) -> Bool
+
+    public static let privilegedActionSigningIDs: Set<String> = [
+        "com.kakao.mac-cu", "com.oozoofrog.Oozoofrog", "dev.oozoofrog.KCSecretMac",
+    ]
+
+    public static let defaultPrivilegedActionPeerPolicy: @Sendable (IPCPeerContext) -> Bool = { peer in
+        peer.isAppleGenericSigned
+            && !peer.isAdHoc
+            && peer.teamIdentifier == "HY47J4787Q"
+            && privilegedActionSigningIDs.contains(peer.signingIdentifier ?? "")
+    }
 
     private let settingsLock = NSLock()
     private var settings: RemoteSecuritySettings
+
+    /// Revocation epochs. `authorize_action` snapshots them before approval and refuses to issue a lease if a
+    /// revoke happened while the owner was still deciding.
+    private let generationLock = NSLock()
+    private var revokeAllGeneration: UInt64 = 0
+    private var revokeUIAppGeneration: UInt64 = 0
+
+    /// Maps an in-flight `authorize_action` IPC request ID to its `ApprovalRequest.id` so a client disconnect
+    /// can cancel the pending approval prompt. `disconnectedRequestIDs` records disconnects that were observed.
+    private var inFlightApprovals: [UUID: UUID] = [:]
+    private var disconnectedRequestIDs = Set<UUID>()
     private var unlocked: Bool
     private let now: @Sendable () -> Date
 
@@ -148,9 +174,11 @@ public final class DaemonService: @unchecked Sendable {
         settings: RemoteSecuritySettings = RemoteSecuritySettings(),
         initiallyUnlocked: Bool = false,
         now: @escaping @Sendable () -> Date = { Date() },
-        onVaultDidMutate: (@Sendable () -> Void)? = nil
+        onVaultDidMutate: (@Sendable () -> Void)? = nil,
+        privilegedActionPeerPolicy: @escaping @Sendable (IPCPeerContext) -> Bool = DaemonService.defaultPrivilegedActionPeerPolicy
     ) {
         self.onVaultDidMutate = onVaultDidMutate
+        self.privilegedActionPeerPolicy = privilegedActionPeerPolicy
         self.store = store
         self.auditLog = auditLog
         self.cache = cache
@@ -197,6 +225,7 @@ public final class DaemonService: @unchecked Sendable {
         self.unlocked = value
         settingsLock.unlock()
         if !value {
+            bumpGenerations(all: true)
             cache.invalidate()
             leaseRegistry.revokeAll(reason: "daemon_locked")
             masterKeyringStore?.evictCachedKeys()
@@ -394,7 +423,459 @@ public final class DaemonService: @unchecked Sendable {
                 keys: [req.keyName],
                 nextAction: "Start KCSecretMac with RemoteWebHTTPServer attached."
             )
+
+        case .authorizeAction:
+            guard privilegedActionPeerPolicy(peer) else {
+                return rejectUnauthorizedPeer(requestID: request.id, method: "authorize_action", peer: peer)
+            }
+            guard let req = request.authorizeAction else {
+                return .failure(
+                    id: request.id,
+                    exitCode: .invalidUsage,
+                    errorCode: .invalidUsage,
+                    message: "Missing authorize_action payload.",
+                    nextAction: "Provide kind, subject, operation and parametersDigest."
+                )
+            }
+            return handleAuthorizeAction(requestID: request.id, req: req, peer: peer)
+
+        case .consumeAction:
+            guard privilegedActionPeerPolicy(peer) else {
+                return rejectUnauthorizedPeer(requestID: request.id, method: "consume_action", peer: peer)
+            }
+            guard let req = request.consumeAction else {
+                return .failure(
+                    id: request.id,
+                    exitCode: .invalidUsage,
+                    errorCode: .invalidUsage,
+                    message: "Missing consume_action payload.",
+                    nextAction: "Provide leaseId, kind, subject and operation."
+                )
+            }
+            return handleConsumeAction(requestID: request.id, req: req, peer: peer)
+
+        case .revokeAllLeases:
+            guard privilegedActionPeerPolicy(peer) else {
+                return rejectUnauthorizedPeer(requestID: request.id, method: "revoke_all_leases", peer: peer)
+            }
+            // A missing payload defaults to a full revoke; stopping is always cheap and never needs approval.
+            return handleRevokeAllLeases(
+                requestID: request.id,
+                req: request.revokeAllLeases ?? IPCRevokeAllLeasesRequest(),
+                peer: peer
+            )
         }
+    }
+
+    // MARK: - Non-secret Action Authorization (mac-pilot UI automation / agent tools)
+
+    private static let protectedUIAppBundleIDs: Set<String> = [
+        "com.apple.securityagent",
+        "com.apple.localauthentication.uiagent",
+        "com.apple.coreautha",
+        "com.apple.usernotificationcenter",
+        "com.apple.notificationcenterui",
+        "com.apple.loginwindow",
+        "com.apple.systempreferences",
+        "com.apple.keychainaccess",
+        "com.apple.passwords",
+        "com.apple.tcc.authorizationpromptservice",
+        "com.apple.coreservices.uiagent",
+        "com.apple.accessibility.universalaccessauthwarn",
+        "com.apple.security.keychain-circle-notification",
+        "com.apple.authenticationservices.helper",
+        "com.apple.authenticationservicescore.authenticationservicesagent",
+        "com.apple.passwordmanagerbrowserextensionhelper",
+        "com.apple.escrowsecurityalert",
+        "dev.oozoofrog.kcsecretmac",
+        "com.oozoofrog.oozoofrog",
+    ]
+
+    /// Case-insensitive prefixes of OS credential / consent surfaces. `com.apple.safari` is exempt.
+    private static let protectedUIAppBundleIDPrefixes: [String] = [
+        "com.apple.tcc.",
+        "com.apple.localauthentication.",
+        "com.apple.authenticationservices",
+        "com.apple.security.",
+    ]
+
+    static func isProtectedUIAppBundleID(_ rawSubject: String) -> Bool {
+        let id = rawSubject.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if id == "com.apple.safari" || id.hasPrefix("com.apple.safari.") { return false }
+        if protectedUIAppBundleIDs.contains(id) { return true }
+        return protectedUIAppBundleIDPrefixes.contains { id.hasPrefix($0) }
+    }
+
+    // MARK: - Revocation generations & client disconnect
+
+    private func bumpGenerations(all: Bool) {
+        generationLock.lock()
+        if all { revokeAllGeneration &+= 1 }
+        revokeUIAppGeneration &+= 1
+        generationLock.unlock()
+    }
+
+    private func generationSnapshot() -> (all: UInt64, ui: UInt64) {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        return (revokeAllGeneration, revokeUIAppGeneration)
+    }
+
+    /// Called by the IPC server when a client disconnects before its response was written.
+    /// Cancels a pending interactive / remote approval for an in-flight `authorize_action`.
+    public func handleClientDisconnect(_ request: IPCRequestEnvelope) {
+        guard request.method == .authorizeAction else { return }
+        generationLock.lock()
+        if disconnectedRequestIDs.count > 256 { disconnectedRequestIDs.removeAll() }
+        disconnectedRequestIDs.insert(request.id)
+        let approvalID = inFlightApprovals[request.id]
+        generationLock.unlock()
+        if let approvalID {
+            interactiveApproval?.cancelPendingApproval(requestID: approvalID)
+            (remoteChannel as? HybridApprovalOrchestrator)?.cancelPending(requestID: approvalID)
+        }
+    }
+
+    private func registerInFlightApproval(requestID: UUID, approvalID: UUID) -> Bool {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        inFlightApprovals[requestID] = approvalID
+        return !disconnectedRequestIDs.contains(requestID)
+    }
+
+    private func finishInFlightApproval(requestID: UUID) -> Bool {
+        generationLock.lock()
+        defer { generationLock.unlock() }
+        inFlightApprovals[requestID] = nil
+        return disconnectedRequestIDs.remove(requestID) != nil
+    }
+
+    private func rejectUnauthorizedPeer(requestID: UUID, method: String, peer: IPCPeerContext) -> IPCResponseEnvelope {
+        auditLog.record(AuditEntry(
+            timestamp: now(),
+            action: method,
+            keys: [],
+            callerProcess: peer.processName,
+            commandSummary: "peer rejected",
+            outcome: .denied,
+            detail: "privileged action peer policy rejected caller"
+        ))
+        // `AgentErrorCode` has no dedicated peer error; `.leaseDenied` is the closest existing code.
+        return .failure(
+            id: requestID,
+            exitCode: .generalError,
+            errorCode: .leaseDenied,
+            message: "Caller is not an authorized first-party peer for '\(method)'.",
+            nextAction: "Run this request from a signed Oozoofrog, mac-cu or KCSecretMac process."
+        )
+    }
+
+    private func handleAuthorizeAction(
+        requestID: UUID,
+        req: IPCAuthorizeActionRequest,
+        peer: IPCPeerContext
+    ) -> IPCResponseEnvelope {
+        let subject = req.subject.trimmingCharacters(in: .whitespacesAndNewlines)
+        let operation = req.operation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let parametersDigest = req.parametersDigest.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !subject.isEmpty, !operation.isEmpty, !parametersDigest.isEmpty else {
+            return .failure(
+                id: requestID,
+                exitCode: .invalidUsage,
+                errorCode: .invalidUsage,
+                message: "subject, operation and parametersDigest must be non-empty.",
+                nextAction: "Provide the target, the operation name and the SHA-256 digest of the parameters."
+            )
+        }
+        guard req.risk == "standard" || req.risk == "strict" else {
+            return .failure(
+                id: requestID,
+                exitCode: .invalidUsage,
+                errorCode: .invalidUsage,
+                message: "risk must be 'standard' or 'strict'.",
+                nextAction: "Retry with risk set to 'standard' or 'strict'."
+            )
+        }
+
+        if req.kind == .macUIApp {
+            if Self.isProtectedUIAppBundleID(subject) {
+                auditLog.record(AuditEntry(
+                    timestamp: now(),
+                    action: req.kind.rawValue,
+                    keys: [],
+                    callerProcess: peer.processName,
+                    commandSummary: "[\(operation)] protected target \(subject)",
+                    outcome: .denied,
+                    detail: "protected macOS or self-approval target"
+                ))
+                return .failure(
+                    id: requestID,
+                    exitCode: .approvalDenied,
+                    errorCode: .leaseDenied,
+                    message: "'\(subject)' is a protected system or approval app and cannot be automated.",
+                    nextAction: "Ask the owner to perform this step manually."
+                )
+            }
+            if screenLockDetector.isScreenLocked() {
+                return .failure(
+                    id: requestID,
+                    exitCode: .authUnavailable,
+                    errorCode: .authUnavailable,
+                    message: "Mac screen is locked; UI automation cannot be authorized while locked",
+                    nextAction: "Unlock the Mac, then request authorization again."
+                )
+            }
+        }
+
+        let ttlCap = req.kind == .macUIApp ? 1800 : 300
+        let ttl = max(1, min(req.requestedTTLSeconds, ttlCap))
+        let maxUses = req.risk == "strict" ? 1 : min(max(1, req.requestedMaxUses), 100)
+        let scopeMaterial = "\(req.kind.rawValue)|\(subject.lowercased())|\(operation)|\(parametersDigest)|ttl=\(ttl)|uses=\(maxUses)|risk=\(req.risk)"
+        let leaseScopeDigest = SHA256.hash(data: Data(scopeMaterial.utf8)).map { String(format: "%02x", $0) }.joined()
+
+        let currentTime = now()
+        let currentSettings = currentSettings()
+        let isStrict = req.risk == "strict"
+        let cmdSummary = "[\(operation)] \(req.summary) [sha256:\(parametersDigest.prefix(12))]"
+        let approvalReq = ApprovalRequest(
+            keys: [],
+            action: req.kind.rawValue,
+            domain: subject,
+            reason: req.summary,
+            commandSummary: cmdSummary,
+            callerProcess: req.onBehalfOf ?? peer.processName,
+            callerIdentityDigest: peer.identityDigest,
+            requiredAuthLevel: isStrict ? .strict : .standard,
+            allowRemoteUnlock: req.allowRemoteUnlock && currentSettings.allowRemoteIOSUnlock,
+            preferRemoteUnlock: req.preferRemoteUnlock,
+            leaseScopeDigest: leaseScopeDigest,
+            allowWatchHighRiskApprovals: currentSettings.allowWatchHighRiskApprovals,
+            createdAt: currentTime
+        )
+
+        var events: [ApprovalEventPayload] = [
+            ApprovalEventPayload(
+                event: .pending,
+                requestID: approvalReq.id,
+                keys: [],
+                action: req.kind.rawValue,
+                commandSummary: cmdSummary,
+                authLevel: approvalReq.requiredAuthLevel
+            )
+        ]
+
+        let generationsBefore = generationSnapshot()
+        guard registerInFlightApproval(requestID: requestID, approvalID: approvalReq.id) else {
+            _ = finishInFlightApproval(requestID: requestID)
+            return supersededResponse(requestID: requestID, reason: "Client disconnected before approval", events: events)
+        }
+        let decision = evaluateApproval(request: approvalReq, now: currentTime)
+        let clientDisconnected = finishInFlightApproval(requestID: requestID)
+        guard case let .approved(method, _, _, deviceName) = decision else {
+            return makeApprovalFailureResponse(
+                requestID: requestID,
+                approvalReq: approvalReq,
+                decision: decision,
+                actionLabel: req.kind.rawValue,
+                peer: peer,
+                events: &events
+            )
+        }
+        if clientDisconnected {
+            return supersededResponse(requestID: requestID, reason: "Client disconnected before approval", events: events)
+        }
+
+        events.append(ApprovalEventPayload(
+            event: .granted,
+            requestID: approvalReq.id,
+            keys: [],
+            commandSummary: cmdSummary,
+            authLevel: approvalReq.requiredAuthLevel,
+            method: method,
+            deviceName: deviceName
+        ))
+
+        let action: CapabilityActionKind = req.kind == .macUIApp
+            ? .uiApp(bundleIDs: [subject], operations: [operation], parametersDigest: parametersDigest)
+            : .agentTool(tools: [subject], operations: [operation], parametersDigest: parametersDigest)
+        do {
+            // A revoke that landed while the owner was approving supersedes this approval.
+            let generationsNow = generationSnapshot()
+            let superseded = generationsNow.all != generationsBefore.all
+                || (req.kind == .macUIApp && generationsNow.ui != generationsBefore.ui)
+            if superseded {
+                return supersededResponse(requestID: requestID, reason: "Authorization superseded by revoke_all_leases", events: events)
+            }
+            let record = try leaseRegistry.issueLease(
+                keys: [],
+                allowedActions: [action],
+                holderDigest: peer.identityDigest,
+                maxUses: maxUses,
+                ttlSeconds: ttl,
+                maxDepth: 0
+            )
+            auditLog.record(AuditEntry(
+                timestamp: now(),
+                action: req.kind.rawValue,
+                keys: [],
+                callerProcess: req.onBehalfOf ?? peer.processName,
+                commandSummary: "lease=\(record.id.uuidString) \(cmdSummary)",
+                outcome: .approved,
+                authMethod: method,
+                deviceName: deviceName
+            ))
+            return IPCResponseEnvelope(
+                id: requestID,
+                ok: true,
+                exitCode: .ok,
+                actionAuthorized: IPCActionAuthorizedResult(
+                    leaseId: record.id,
+                    kind: req.kind,
+                    subject: subject,
+                    operation: operation,
+                    parametersDigest: parametersDigest,
+                    expiresAt: record.expiresAt,
+                    remainingUses: record.remainingUses,
+                    authMethod: method.rawValue,
+                    approvedByDevice: deviceName
+                ),
+                events: events
+            )
+        } catch let error as CapabilityLeaseError {
+            return leaseFailureResponse(requestID: requestID, error: error, keys: [])
+        } catch {
+            return .failure(
+                id: requestID,
+                exitCode: .generalError,
+                errorCode: .internalError,
+                message: String(describing: error),
+                nextAction: "Retry.",
+                events: events
+            )
+        }
+    }
+
+    private func supersededResponse(
+        requestID: UUID,
+        reason: String,
+        events: [ApprovalEventPayload]
+    ) -> IPCResponseEnvelope {
+        auditLog.record(AuditEntry(
+            timestamp: now(),
+            action: "authorize_action",
+            keys: [],
+            callerProcess: "KCSecretMac",
+            commandSummary: "authorization superseded",
+            outcome: .denied,
+            detail: reason
+        ))
+        return .failure(
+            id: requestID,
+            exitCode: .approvalDenied,
+            errorCode: .approvalDenied,
+            message: reason == "Authorization superseded by revoke_all_leases"
+                ? reason : "Authorization cancelled: \(reason)",
+            nextAction: "Request authorization again if the action is still needed.",
+            events: events
+        )
+    }
+
+    private func handleConsumeAction(
+        requestID: UUID,
+        req: IPCConsumeActionRequest,
+        peer: IPCPeerContext
+    ) -> IPCResponseEnvelope {
+        if req.kind == .macUIApp, screenLockDetector.isScreenLocked() {
+            let revoked = revokeUIAppLeases(reason: "Mac screen locked")
+            return .failure(
+                id: requestID,
+                exitCode: .approvalDenied,
+                errorCode: .leaseRevoked,
+                message: "Mac screen is locked; UI automation leases were revoked (\(revoked)).",
+                nextAction: "Unlock the Mac and request authorization again."
+            )
+        }
+        do {
+            let record = try leaseRegistry.consumeForAction(
+                leaseID: req.leaseId,
+                callerDigest: peer.identityDigest,
+                kind: req.kind,
+                subject: req.subject,
+                operation: req.operation,
+                parametersDigest: req.parametersDigest,
+                now: now()
+            )
+            return IPCResponseEnvelope(
+                id: requestID,
+                ok: true,
+                exitCode: .ok,
+                actionConsumed: IPCActionConsumedResult(
+                    leaseId: record.id,
+                    remainingUses: record.remainingUses,
+                    expiresAt: record.expiresAt
+                )
+            )
+        } catch let err as CapabilityLeaseError {
+            return leaseFailureResponse(requestID: requestID, error: err, keys: [])
+        } catch {
+            return .failure(
+                id: requestID,
+                exitCode: .generalError,
+                errorCode: .internalError,
+                message: String(describing: error),
+                nextAction: "Verify leaseId."
+            )
+        }
+    }
+
+    private func handleRevokeAllLeases(
+        requestID: UUID,
+        req: IPCRevokeAllLeasesRequest,
+        peer: IPCPeerContext
+    ) -> IPCResponseEnvelope {
+        let reason = req.reason ?? (req.uiOnly ? "owner_revoke_ui_leases" : "owner_revoke_all_leases")
+        let revoked: Int
+        bumpGenerations(all: !req.uiOnly)
+        if req.uiOnly {
+            revoked = leaseRegistry.revokeUIAppLeases(reason: reason, now: now())
+        } else {
+            revoked = leaseRegistry.revokeAll(reason: reason, now: now())
+            cache.invalidate()
+        }
+        auditLog.record(AuditEntry(
+            timestamp: now(),
+            action: "revoke_all_leases",
+            keys: [],
+            callerProcess: peer.processName,
+            commandSummary: "revoked=\(revoked) uiOnly=\(req.uiOnly)",
+            outcome: .approved,
+            detail: reason
+        ))
+        return IPCResponseEnvelope(
+            id: requestID,
+            ok: true,
+            exitCode: .ok,
+            revokeAllResult: IPCRevokeAllLeasesResult(revokedCount: revoked, sessionCacheInvalidated: !req.uiOnly)
+        )
+    }
+
+    /// Revokes only UI automation leases (e.g. on Mac screen lock). Secret, CLI and HTTP leases stay valid.
+    @discardableResult
+    public func revokeUIAppLeases(reason: String) -> Int {
+        bumpGenerations(all: false)
+        let revoked = leaseRegistry.revokeUIAppLeases(reason: reason, now: now())
+        if revoked > 0 {
+            auditLog.record(AuditEntry(
+                timestamp: now(),
+                action: "revoke_ui_leases",
+                keys: [],
+                callerProcess: "KCSecretMac",
+                commandSummary: "revoked=\(revoked)",
+                outcome: .approved,
+                detail: reason
+            ))
+        }
+        return revoked
     }
 
     // MARK: - Broker Execution & Secret Resolution Helpers
@@ -866,6 +1347,15 @@ public final class DaemonService: @unchecked Sendable {
         req: IPCLeaseIssueRequest,
         peer: IPCPeerContext
     ) -> IPCResponseEnvelope {
+        if req.allowedActions.contains(where: \.isNonSecret) {
+            return .failure(
+                id: requestID,
+                exitCode: .invalidUsage,
+                errorCode: .invalidUsage,
+                message: "Non-secret action leases must be issued via authorize_action.",
+                nextAction: "Use authorize_action from a signed first-party caller."
+            )
+        }
         let currentTime = now()
         let scan: MetadataScanResult
         do {
@@ -1031,6 +1521,15 @@ public final class DaemonService: @unchecked Sendable {
         req: IPCLeaseDelegateRequest,
         peer: IPCPeerContext
     ) -> IPCResponseEnvelope {
+        if req.allowedActions.contains(where: { $0.isNonSecret }) {
+            return .failure(
+                id: requestID,
+                exitCode: .invalidUsage,
+                errorCode: .invalidUsage,
+                message: "Non-secret action leases cannot be delegated.",
+                nextAction: "Request an action lease directly via authorize_action."
+            )
+        }
         do {
             let child = try leaseRegistry.delegateLease(
                 parentLeaseID: req.parentLeaseID,
@@ -1724,6 +2223,7 @@ public final class DaemonService: @unchecked Sendable {
     private func evaluateApproval(request: ApprovalRequest, now currentTime: Date) -> ApprovalDecision {
         // 1. Short-lived session cache (only when unlocked, `.standard`, non-shell, and scoped to caller).
         if isUnlocked(),
+           !request.keys.isEmpty,
            !request.requiresHighAssuranceApproval,
            cache.isAllApproved(for: request, asOf: currentTime) {
             return .approved(method: .cachedSession, cacheEligible: true, grantedAt: currentTime, deviceName: nil)

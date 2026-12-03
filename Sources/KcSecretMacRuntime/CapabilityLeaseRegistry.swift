@@ -163,11 +163,13 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         maxDepth: Int
     ) throws -> CapabilityLeaseRecord {
         let cleanKeys = Set(keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
-        guard !cleanKeys.isEmpty else {
-            throw CapabilityLeaseError.invalidRequest("At least one key must be bound to the lease.")
-        }
         guard !allowedActions.isEmpty else {
             throw CapabilityLeaseError.invalidRequest("At least one capability action must be bound to the lease.")
+        }
+        // Keyless leases are only valid when EVERY action is non-secret (`.uiApp` / `.agentTool`).
+        // Any secret-bearing action (`.exec`, `.httpProxy`, `.webLogin`, `.webRequest`) requires bound keys.
+        guard !cleanKeys.isEmpty || allowedActions.allSatisfy(\.isNonSecret) else {
+            throw CapabilityLeaseError.invalidRequest("At least one key must be bound to the lease.")
         }
         guard !holderDigest.isEmpty else {
             throw CapabilityLeaseError.invalidRequest("Caller identity digest is required.")
@@ -406,6 +408,66 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         return record
     }
 
+    /// Consumes one use of a non-secret `.uiApp` / `.agentTool` lease. Never touches vault keys.
+    public func consumeForAction(
+        leaseID: UUID,
+        callerDigest: String,
+        kind: IPCActionKind,
+        subject: String,
+        operation: String,
+        parametersDigest: String?,
+        now: Date? = nil
+    ) throws -> CapabilityLeaseRecord {
+        _ = now // wall clock is informational; expiry is enforced on the monotonic clock.
+        lock.lock()
+        defer { lock.unlock() }
+
+        guard var record = leases[leaseID] else {
+            throw CapabilityLeaseError.leaseNotFound(leaseID)
+        }
+        try validateLiveLease(&record, expectedHolder: callerDigest)
+
+        guard record.remainingUses >= 1 else {
+            throw CapabilityLeaseError.leaseExhausted(leaseID)
+        }
+
+        let normalizedSubject = subject.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalizedSubject.isEmpty, !operation.isEmpty else {
+            throw CapabilityLeaseError.invalidRequest("Action subject and operation are required.")
+        }
+
+        // Fail closed: the operation must be listed explicitly (case-sensitive exact match), and a lease bound to a
+        // parameters digest requires the caller to present exactly that digest.
+        func digestMatches(_ bound: String?) -> Bool {
+            guard let bound else { return true }
+            guard let presented = parametersDigest else { return false }
+            return presented.lowercased() == bound.lowercased()
+        }
+        let permitted = record.allowedActions.contains { action in
+            switch (kind, action) {
+            case let (.macUIApp, .uiApp(bundleIDs, operations, boundDigest)):
+                return bundleIDs.contains { $0.lowercased() == normalizedSubject }
+                    && operations.contains(operation)
+                    && digestMatches(boundDigest)
+            case let (.agentTool, .agentTool(tools, operations, boundDigest)):
+                return tools.contains { $0.lowercased() == normalizedSubject }
+                    && operations.contains(operation)
+                    && digestMatches(boundDigest)
+            default:
+                return false
+            }
+        }
+        guard permitted else {
+            throw CapabilityLeaseError.scopeEscalation(
+                "Action '\(kind.rawValue):\(subject)/\(operation)' exceeds lease scope."
+            )
+        }
+
+        record.remainingUses -= 1
+        leases[leaseID] = record
+        return record
+    }
+
     @discardableResult
     public func revokeLease(
         leaseID: UUID,
@@ -452,17 +514,45 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         return revoked
     }
 
-    public func revokeAll(reason: String = "mac_locked") {
+    /// Revokes every live lease. Returns the number of previously active (unexpired, unexhausted, unrevoked) leases revoked.
+    @discardableResult
+    public func revokeAll(reason: String = "mac_locked", now: Date? = nil) -> Int {
+        revokeMatching(reason: reason, now: now) { _ in true }
+    }
+
+    /// Revokes ONLY leases that contain a `.uiApp` action. Secret, CLI and HTTP leases stay untouched.
+    @discardableResult
+    public func revokeUIAppLeases(reason: String = "ui_leases_revoked", now: Date? = nil) -> Int {
+        revokeMatching(reason: reason, now: now) { record in
+            record.allowedActions.contains { action in
+                if case .uiApp = action { return true }
+                return false
+            }
+        }
+    }
+
+    private func revokeMatching(
+        reason: String,
+        now: Date?,
+        where predicate: (CapabilityLeaseRecord) -> Bool
+    ) -> Int {
         lock.lock()
         defer { lock.unlock() }
-        let wallNow = nowWall()
-        for id in leases.keys {
-            if var rec = leases[id], rec.revokedAt == nil {
+        let wallNow = now ?? nowWall()
+        let monoNow = nowMonotonic()
+        var count = 0
+        for id in Array(leases.keys) {
+            if var rec = leases[id], rec.revokedAt == nil, predicate(rec) {
+                // Count only leases that were still usable right before revocation.
+                if rec.remainingUses > 0 && monoNow < rec.monotonicDeadline {
+                    count += 1
+                }
                 rec.revokedAt = wallNow
                 rec.revocationReason = reason
                 leases[id] = rec
             }
         }
+        return count
     }
 
     public func activeCount() -> Int {

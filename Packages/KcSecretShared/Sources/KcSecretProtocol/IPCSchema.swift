@@ -39,6 +39,10 @@ public enum IPCMethod: String, Codable, Equatable, Sendable {
     case createSealedDrop = "create_sealed_drop"
     case bridgeKeychain = "bridge_keychain"
     case startRemoteWebSession = "start_remote_web_session"
+    // Non-secret action authorization (mac-pilot UI automation / agent tools): zero keys, zero plaintext.
+    case authorizeAction = "authorize_action"
+    case consumeAction = "consume_action"
+    case revokeAllLeases = "revoke_all_leases"
 }
 
 public enum CapabilityActionKind: Codable, Equatable, Sendable {
@@ -46,6 +50,20 @@ public enum CapabilityActionKind: Codable, Equatable, Sendable {
     case httpProxy(domains: [String], methods: [String], pathPrefixes: [String])
     case webLogin(domains: [String])
     case webRequest(domains: [String])
+    /// Non-secret: authorizes UI automation of specific macOS apps (bundle IDs) for specific operations,
+    /// optionally bound to a canonical parameters digest. A bound digest MUST be presented on consume.
+    case uiApp(bundleIDs: [String], operations: [String], parametersDigest: String? = nil)
+    /// Non-secret: authorizes agent tool execution for specific operations, optionally bound to a canonical
+    /// parameters digest. A bound digest MUST be presented on consume.
+    case agentTool(tools: [String], operations: [String] = [], parametersDigest: String? = nil)
+
+    /// True when the action never releases vault secret material.
+    public var isNonSecret: Bool {
+        switch self {
+        case .uiApp, .agentTool: return true
+        case .exec, .httpProxy, .webLogin, .webRequest: return false
+        }
+    }
 
     public var summaryDescription: String {
         switch self {
@@ -61,6 +79,16 @@ public enum CapabilityActionKind: Codable, Equatable, Sendable {
             return "web_login(\(domains.joined(separator: ",")))"
         case let .webRequest(domains):
             return "web_request(\(domains.joined(separator: ",")))"
+        case let .uiApp(bundleIDs, operations, parametersDigest):
+            let b = bundleIDs.joined(separator: ",")
+            let o = operations.isEmpty ? "*" : operations.joined(separator: ",")
+            let d = parametersDigest.map { String($0.prefix(12)) }
+            return "ui_app(\(b),ops=\(o)" + (d.map { ",params=\($0)" } ?? "") + ")"
+        case let .agentTool(tools, operations, parametersDigest):
+            let t = tools.joined(separator: ",")
+            let o = operations.isEmpty ? "" : ",ops=\(operations.joined(separator: ","))"
+            let d = parametersDigest.map { String($0.prefix(12)) } ?? "*"
+            return "agent_tool(\(t)\(o),params=\(d))"
         }
     }
 }
@@ -504,6 +532,145 @@ public struct IPCRemoteWebStartResult: Codable, Equatable, Sendable {
     }
 }
 
+// MARK: - Non-secret action authorization (authorize_action / consume_action / revoke_all_leases)
+
+public enum IPCActionKind: String, Codable, Equatable, Sendable {
+    case macUIApp = "mac_ui_app"
+    case agentTool = "agent_tool"
+}
+
+public struct IPCAuthorizeActionRequest: Codable, Equatable, Sendable {
+    public let kind: IPCActionKind
+    /// Bundle ID (`mac_ui_app`) or tool name (`agent_tool`).
+    public let subject: String
+    /// e.g. `observe_and_act`, `exec_tool`.
+    public let operation: String
+    public let summary: String
+    /// Hex SHA-256 of the canonical parameters / input.
+    public let parametersDigest: String
+    public let onBehalfOf: String?
+    public let requestedTTLSeconds: Int
+    public let requestedMaxUses: Int
+    /// `"standard"` | `"strict"`.
+    public let risk: String
+    public let allowRemoteUnlock: Bool
+    public let preferRemoteUnlock: Bool
+
+    public init(
+        kind: IPCActionKind,
+        subject: String,
+        operation: String,
+        summary: String,
+        parametersDigest: String,
+        onBehalfOf: String? = nil,
+        requestedTTLSeconds: Int,
+        requestedMaxUses: Int,
+        risk: String = "standard",
+        allowRemoteUnlock: Bool = true,
+        preferRemoteUnlock: Bool = false
+    ) {
+        self.kind = kind
+        self.subject = subject
+        self.operation = operation
+        self.summary = summary
+        self.parametersDigest = parametersDigest
+        self.onBehalfOf = onBehalfOf
+        self.requestedTTLSeconds = requestedTTLSeconds
+        self.requestedMaxUses = requestedMaxUses
+        self.risk = risk
+        self.allowRemoteUnlock = allowRemoteUnlock
+        self.preferRemoteUnlock = preferRemoteUnlock
+    }
+}
+
+public struct IPCActionAuthorizedResult: Codable, Equatable, Sendable {
+    public let leaseId: UUID
+    public let kind: IPCActionKind
+    public let subject: String
+    public let operation: String
+    public let parametersDigest: String
+    public let expiresAt: Date
+    public let remainingUses: Int
+    public let authMethod: String
+    public let approvedByDevice: String?
+
+    public init(
+        leaseId: UUID,
+        kind: IPCActionKind,
+        subject: String,
+        operation: String,
+        parametersDigest: String,
+        expiresAt: Date,
+        remainingUses: Int,
+        authMethod: String,
+        approvedByDevice: String? = nil
+    ) {
+        self.leaseId = leaseId
+        self.kind = kind
+        self.subject = subject
+        self.operation = operation
+        self.parametersDigest = parametersDigest
+        self.expiresAt = expiresAt
+        self.remainingUses = remainingUses
+        self.authMethod = authMethod
+        self.approvedByDevice = approvedByDevice
+    }
+}
+
+public struct IPCConsumeActionRequest: Codable, Equatable, Sendable {
+    public let leaseId: UUID
+    public let kind: IPCActionKind
+    public let subject: String
+    public let operation: String
+    public let parametersDigest: String?
+
+    public init(
+        leaseId: UUID,
+        kind: IPCActionKind,
+        subject: String,
+        operation: String,
+        parametersDigest: String? = nil
+    ) {
+        self.leaseId = leaseId
+        self.kind = kind
+        self.subject = subject
+        self.operation = operation
+        self.parametersDigest = parametersDigest
+    }
+}
+
+public struct IPCActionConsumedResult: Codable, Equatable, Sendable {
+    public let leaseId: UUID
+    public let remainingUses: Int
+    public let expiresAt: Date
+
+    public init(leaseId: UUID, remainingUses: Int, expiresAt: Date) {
+        self.leaseId = leaseId
+        self.remainingUses = remainingUses
+        self.expiresAt = expiresAt
+    }
+}
+
+public struct IPCRevokeAllLeasesRequest: Codable, Equatable, Sendable {
+    public let reason: String?
+    public let uiOnly: Bool
+
+    public init(reason: String? = nil, uiOnly: Bool = false) {
+        self.reason = reason
+        self.uiOnly = uiOnly
+    }
+}
+
+public struct IPCRevokeAllLeasesResult: Codable, Equatable, Sendable {
+    public let revokedCount: Int
+    public let sessionCacheInvalidated: Bool
+
+    public init(revokedCount: Int, sessionCacheInvalidated: Bool) {
+        self.revokedCount = revokedCount
+        self.sessionCacheInvalidated = sessionCacheInvalidated
+    }
+}
+
 public struct IPCKeyStatusRequest: Codable, Equatable, Sendable {
     public let keyName: String
 
@@ -690,6 +857,9 @@ public struct IPCRequestEnvelope: Codable, Equatable, Sendable {
     public let sealedDropCreate: IPCSealedDropCreateRequest?
     public let bridgeAction: IPCBridgeActionRequest?
     public let remoteWebStart: IPCRemoteWebStartRequest?
+    public let authorizeAction: IPCAuthorizeActionRequest?
+    public let consumeAction: IPCConsumeActionRequest?
+    public let revokeAllLeases: IPCRevokeAllLeasesRequest?
 
     public init(
         id: UUID = UUID(),
@@ -704,7 +874,10 @@ public struct IPCRequestEnvelope: Codable, Equatable, Sendable {
         httpWithLease: IPCHTTPWithLeaseRequest? = nil,
         sealedDropCreate: IPCSealedDropCreateRequest? = nil,
         bridgeAction: IPCBridgeActionRequest? = nil,
-        remoteWebStart: IPCRemoteWebStartRequest? = nil
+        remoteWebStart: IPCRemoteWebStartRequest? = nil,
+        authorizeAction: IPCAuthorizeActionRequest? = nil,
+        consumeAction: IPCConsumeActionRequest? = nil,
+        revokeAllLeases: IPCRevokeAllLeasesRequest? = nil
     ) {
         self.id = id
         self.method = method
@@ -719,6 +892,9 @@ public struct IPCRequestEnvelope: Codable, Equatable, Sendable {
         self.sealedDropCreate = sealedDropCreate
         self.bridgeAction = bridgeAction
         self.remoteWebStart = remoteWebStart
+        self.authorizeAction = authorizeAction
+        self.consumeAction = consumeAction
+        self.revokeAllLeases = revokeAllLeases
     }
 }
 
@@ -738,6 +914,9 @@ public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
     public let sealedDropResult: IPCSealedDropCreateResult?
     public let bridgeResult: IPCBridgeActionResult?
     public let remoteWebResult: IPCRemoteWebStartResult?
+    public let actionAuthorized: IPCActionAuthorizedResult?
+    public let actionConsumed: IPCActionConsumedResult?
+    public let revokeAllResult: IPCRevokeAllLeasesResult?
     public let events: [ApprovalEventPayload]
 
     public init(
@@ -755,6 +934,9 @@ public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
         sealedDropResult: IPCSealedDropCreateResult? = nil,
         bridgeResult: IPCBridgeActionResult? = nil,
         remoteWebResult: IPCRemoteWebStartResult? = nil,
+        actionAuthorized: IPCActionAuthorizedResult? = nil,
+        actionConsumed: IPCActionConsumedResult? = nil,
+        revokeAllResult: IPCRevokeAllLeasesResult? = nil,
         events: [ApprovalEventPayload] = []
     ) {
         self.id = id
@@ -771,6 +953,9 @@ public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
         self.sealedDropResult = sealedDropResult
         self.bridgeResult = bridgeResult
         self.remoteWebResult = remoteWebResult
+        self.actionAuthorized = actionAuthorized
+        self.actionConsumed = actionConsumed
+        self.revokeAllResult = revokeAllResult
         self.events = events
     }
 
@@ -811,6 +996,9 @@ public struct IPCPeerContext: Equatable, Sendable {
     public let executablePath: String?
     public let isAdHoc: Bool
     public let isHardenedRuntime: Bool
+    /// True only when `SecCodeCheckValidity` satisfied the `anchor apple generic` requirement
+    /// (Apple-issued certificate chain). Ad-hoc and self-signed binaries are never Apple-generic signed.
+    public let isAppleGenericSigned: Bool
     public let parentLineage: [ProcessLineageEntry]
 
     public init(
@@ -824,6 +1012,7 @@ public struct IPCPeerContext: Equatable, Sendable {
         executablePath: String? = nil,
         isAdHoc: Bool = false,
         isHardenedRuntime: Bool = false,
+        isAppleGenericSigned: Bool = false,
         parentLineage: [ProcessLineageEntry] = []
     ) {
         self.uid = uid
@@ -836,6 +1025,7 @@ public struct IPCPeerContext: Equatable, Sendable {
         self.executablePath = executablePath
         self.isAdHoc = isAdHoc
         self.isHardenedRuntime = isHardenedRuntime
+        self.isAppleGenericSigned = isAppleGenericSigned
         self.parentLineage = parentLineage
     }
 

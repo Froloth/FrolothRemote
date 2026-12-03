@@ -1188,6 +1188,10 @@ private struct ApprovalCardView: View {
             return "ticket.fill"
         case "create_sealed_drop":
             return "shippingbox.fill"
+        case "mac_ui_app":
+            return "macwindow.badge.plus"
+        case "agent_tool":
+            return "wrench.and.screwdriver.fill"
         default:
             return "key.fill"
         }
@@ -1202,6 +1206,8 @@ private struct ApprovalCardView: View {
         case "unlock_mac_vault": return "Mac 보관함 잠금 해제"
         case "issue_lease": return "임대 발급"
         case "create_sealed_drop": return "1회 봉투 생성"
+        case "mac_ui_app": return "Mac 앱 제어 승인"
+        case "agent_tool": return "에이전트 도구 실행 승인"
         default: return action
         }
     }

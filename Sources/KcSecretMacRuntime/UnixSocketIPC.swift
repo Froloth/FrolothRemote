@@ -171,6 +171,47 @@ public enum UnixSocketIPCConfig {
         return Data(buffer)
     }
 
+    /// Requirement string for a first-party Apple-anchored signature, or nil when an input is not a safe literal.
+    static func appleSignedRequirementString(expectedTeamID: String, expectedSigningID: String) -> String? {
+        let teamAllowed = CharacterSet(charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789")
+        let idAllowed = teamAllowed.union(CharacterSet(charactersIn: ".-_"))
+        guard !expectedTeamID.isEmpty, !expectedSigningID.isEmpty,
+              expectedTeamID.unicodeScalars.allSatisfy({ teamAllowed.contains($0) }),
+              expectedSigningID.unicodeScalars.allSatisfy({ idAllowed.contains($0) }) else {
+            return nil
+        }
+        return "anchor apple generic and certificate leaf[subject.OU] = \"\(expectedTeamID)\" "
+            + "and identifier \"\(expectedSigningID)\""
+    }
+
+    /// Validates `code` against the Apple certificate chain pinned to `expectedTeamID` + `expectedSigningID`.
+    /// Returns false for ad-hoc, self-signed, or differently identified code.
+    public static func verifyAppleSignedRequirement(
+        code: SecCode,
+        expectedTeamID: String,
+        expectedSigningID: String
+    ) -> Bool {
+        guard let text = appleSignedRequirementString(expectedTeamID: expectedTeamID, expectedSigningID: expectedSigningID) else {
+            return false
+        }
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(text as CFString, SecCSFlags(), &requirement) == errSecSuccess,
+              let requirement else {
+            return false
+        }
+        return SecCodeCheckValidity(code, SecCSFlags(), requirement) == errSecSuccess
+    }
+
+    /// True when `code` chains to the Apple root with a generic (Apple Developer / Developer ID) anchor.
+    static func isAppleGenericAnchored(code: SecCode) -> Bool {
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString("anchor apple generic" as CFString, SecCSFlags(), &requirement) == errSecSuccess,
+              let requirement else {
+            return false
+        }
+        return SecCodeCheckValidity(code, SecCSFlags(), requirement) == errSecSuccess
+    }
+
     static func inspectPeer(fd: Int32, expectedUID: uid_t = Darwin.geteuid()) throws -> IPCPeerContext {
         var peerUID: uid_t = 0
         var peerGID: gid_t = 0
@@ -215,6 +256,8 @@ public enum UnixSocketIPCConfig {
                 "SecCodeCheckValidity failed (\(validStatus))"
             )
         }
+
+        let isAppleGenericSigned = isAppleGenericAnchored(code: secCode)
 
         var staticCode: SecStaticCode?
         let staticStatus = SecCodeCopyStaticCode(secCode, [], &staticCode)
@@ -267,6 +310,7 @@ public enum UnixSocketIPCConfig {
             executablePath: resolvedPath,
             isAdHoc: isAdHoc,
             isHardenedRuntime: isHardenedRuntime,
+            isAppleGenericSigned: isAppleGenericSigned,
             parentLineage: lineage
         )
     }
@@ -328,6 +372,9 @@ public final class UnixSocketIPCServer: @unchecked Sendable {
 
     public let socketURL: URL
     private let handler: RequestHandler
+    /// Invoked (at most once per connection) when the client closes or resets its socket while the request
+    /// handler is still running, so long-lived approvals can be cancelled instead of issuing a leaked grant.
+    private let onClientDisconnect: (@Sendable (IPCRequestEnvelope) -> Void)?
     private let queue = DispatchQueue(label: "io.kc-secret.ipc.server", attributes: .concurrent)
     private let stateLock = NSLock()
     private var listenFD: Int32 = -1
@@ -335,9 +382,11 @@ public final class UnixSocketIPCServer: @unchecked Sendable {
 
     public init(
         socketURL: URL = UnixSocketIPCConfig.defaultSocketURL(),
+        onClientDisconnect: (@Sendable (IPCRequestEnvelope) -> Void)? = nil,
         handler: @escaping RequestHandler
     ) {
         self.socketURL = socketURL
+        self.onClientDisconnect = onClientDisconnect
         self.handler = handler
     }
 
@@ -456,7 +505,11 @@ public final class UnixSocketIPCServer: @unchecked Sendable {
     }
 
     private func handleClient(fd: Int32) {
-        defer { Darwin.close(fd) }
+        defer {
+            // Wakes the disconnect monitor and lets the peer observe EOF immediately.
+            _ = Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
 
         var noSigPipe: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
@@ -479,6 +532,10 @@ public final class UnixSocketIPCServer: @unchecked Sendable {
 
         let response: IPCResponseEnvelope
         if let request = try? decoder.decode(IPCRequestEnvelope.self, from: requestData) {
+            let monitor = ClientDisconnectMonitor(fd: fd) { [onClientDisconnect] in
+                onClientDisconnect?(request)
+            }
+            defer { monitor?.stop() }
             response = handler(request, peer)
         } else {
             response = .failure(
@@ -492,6 +549,69 @@ public final class UnixSocketIPCServer: @unchecked Sendable {
 
         if let encoded = try? encoder.encode(response) {
             try? UnixSocketIPCConfig.writeFrame(encoded, to: fd)
+        }
+    }
+}
+
+/// Watches a connected socket for EOF / hangup / reset on a lightweight thread while a request is being handled.
+/// Operates on a `dup`ed descriptor so it never touches the connection's own fd lifetime.
+final class ClientDisconnectMonitor: @unchecked Sendable {
+    private let lock = NSLock()
+    private var stopped = false
+    private let watchFD: Int32
+    private let onDisconnect: @Sendable () -> Void
+
+    init?(fd: Int32, pollIntervalMillis: Int32 = 100, onDisconnect: @escaping @Sendable () -> Void) {
+        let dupFD = Darwin.dup(fd)
+        guard dupFD >= 0 else { return nil }
+        self.watchFD = dupFD
+        self.onDisconnect = onDisconnect
+        Thread.detachNewThread { [self] in
+            run(pollIntervalMillis: pollIntervalMillis)
+        }
+    }
+
+    func stop() {
+        lock.lock()
+        stopped = true
+        lock.unlock()
+    }
+
+    private var isStopped: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stopped
+    }
+
+    private func run(pollIntervalMillis: Int32) {
+        defer { Darwin.close(watchFD) }
+        while !isStopped {
+            var pfd = pollfd(fd: watchFD, events: Int16(POLLIN), revents: 0)
+            let ready = Darwin.poll(&pfd, 1, pollIntervalMillis)
+            if ready < 0 {
+                if errno == EINTR { continue }
+                return
+            }
+            if ready == 0 { continue }
+
+            var disconnected = (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0
+            if !disconnected, (pfd.revents & Int16(POLLIN)) != 0 {
+                var byte: UInt8 = 0
+                let n = Darwin.recv(watchFD, &byte, 1, MSG_PEEK | MSG_DONTWAIT)
+                if n == 0 {
+                    disconnected = true
+                } else if n > 0 {
+                    // Unexpected pipelined bytes: not a disconnect; avoid a hot loop.
+                    Thread.sleep(forTimeInterval: Double(pollIntervalMillis) / 1000)
+                } else if errno != EAGAIN && errno != EINTR {
+                    disconnected = true
+                }
+            }
+            if disconnected {
+                // `stop()` is set before the connection is shut down, so a server-side close never fires this.
+                if !isStopped { onDisconnect() }
+                return
+            }
         }
     }
 }

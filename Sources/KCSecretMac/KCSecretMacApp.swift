@@ -276,7 +276,7 @@ final class KCSecretMacAppModel: ObservableObject {
             }
         )
         self.daemonService = daemon
-        self.ipcServer = UnixSocketIPCServer { request, peer in
+        self.ipcServer = UnixSocketIPCServer(onClientDisconnect: { daemon.handleClientDisconnect($0) }) { request, peer in
             daemon.handle(request, peer: peer)
         }
 
@@ -317,6 +317,8 @@ final class KCSecretMacAppModel: ObservableObject {
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                // Revoke UI automation leases first and explicitly; the existing vault lock below is unchanged.
+                self?.daemonService.revokeUIAppLeases(reason: "Mac screen locked")
                 self?.lock()
             }
         }
