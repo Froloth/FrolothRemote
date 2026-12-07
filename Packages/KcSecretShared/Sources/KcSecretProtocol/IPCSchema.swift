@@ -32,6 +32,7 @@ public enum IPCMethod: String, Codable, Equatable, Sendable {
     case webLoginWithBroker = "web_login_with_broker"
     case webRequestWithBroker = "web_request_with_broker"
     case issueLease = "issue_lease"
+    case listLeases = "list_leases"
     case delegateLease = "delegate_lease"
     case revokeLease = "revoke_lease"
     case execWithLease = "exec_with_lease"
@@ -43,6 +44,9 @@ public enum IPCMethod: String, Codable, Equatable, Sendable {
     case authorizeAction = "authorize_action"
     case consumeAction = "consume_action"
     case revokeAllLeases = "revoke_all_leases"
+    // Broker-executed privileged host permission gates (closed typed enum, .strict remote approval, zeroized sudo)
+    case listHostGates = "list_host_gates"
+    case requestHostGate = "request_host_gate"
 }
 
 public enum CapabilityActionKind: Codable, Equatable, Sendable {
@@ -179,6 +183,21 @@ public struct IPCLeaseIssueRequest: Codable, Equatable, Sendable {
     public let workingDirectory: String?
     public let allowRemoteUnlock: Bool
     public let preferRemoteUnlock: Bool
+    public let permanent: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case keys
+        case allowedActions
+        case maxUses
+        case ttlSeconds
+        case maxDepth
+        case recipientDigest
+        case reason
+        case workingDirectory
+        case allowRemoteUnlock
+        case preferRemoteUnlock
+        case permanent
+    }
 
     public init(
         keys: [String],
@@ -190,7 +209,8 @@ public struct IPCLeaseIssueRequest: Codable, Equatable, Sendable {
         reason: String? = nil,
         workingDirectory: String? = nil,
         allowRemoteUnlock: Bool = true,
-        preferRemoteUnlock: Bool = false
+        preferRemoteUnlock: Bool = false,
+        permanent: Bool = false
     ) {
         self.keys = keys
         self.allowedActions = allowedActions
@@ -202,23 +222,53 @@ public struct IPCLeaseIssueRequest: Codable, Equatable, Sendable {
         self.workingDirectory = workingDirectory
         self.allowRemoteUnlock = allowRemoteUnlock
         self.preferRemoteUnlock = preferRemoteUnlock
+        self.permanent = permanent
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.keys = try c.decode([String].self, forKey: .keys)
+        self.allowedActions = try c.decode([CapabilityActionKind].self, forKey: .allowedActions)
+        self.maxUses = try c.decodeIfPresent(Int.self, forKey: .maxUses) ?? 1
+        self.ttlSeconds = try c.decodeIfPresent(Int.self, forKey: .ttlSeconds) ?? 300
+        self.maxDepth = try c.decodeIfPresent(Int.self, forKey: .maxDepth) ?? 0
+        self.recipientDigest = try c.decodeIfPresent(String.self, forKey: .recipientDigest)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        self.workingDirectory = try c.decodeIfPresent(String.self, forKey: .workingDirectory)
+        self.allowRemoteUnlock = try c.decodeIfPresent(Bool.self, forKey: .allowRemoteUnlock) ?? true
+        self.preferRemoteUnlock = try c.decodeIfPresent(Bool.self, forKey: .preferRemoteUnlock) ?? false
+        self.permanent = try c.decodeIfPresent(Bool.self, forKey: .permanent) ?? false
     }
 }
 
 public struct IPCLeaseIssuedResult: Codable, Equatable, Sendable {
     public let leaseID: UUID
-    public let expiresAt: Date
-    public let remainingUses: Int
+    public let expiresAt: Date?
+    public let remainingUses: Int?
+    public let permanent: Bool
     public let maxDepth: Int
     public let depth: Int
     public let scopeSummary: String
     public let approvedBy: ApprovalAuthMethod
     public let deviceName: String?
 
+    enum CodingKeys: String, CodingKey {
+        case leaseID
+        case expiresAt
+        case remainingUses
+        case permanent
+        case maxDepth
+        case depth
+        case scopeSummary
+        case approvedBy
+        case deviceName
+    }
+
     public init(
         leaseID: UUID,
-        expiresAt: Date,
-        remainingUses: Int,
+        expiresAt: Date?,
+        remainingUses: Int?,
+        permanent: Bool = false,
         maxDepth: Int,
         depth: Int = 0,
         scopeSummary: String,
@@ -228,11 +278,72 @@ public struct IPCLeaseIssuedResult: Codable, Equatable, Sendable {
         self.leaseID = leaseID
         self.expiresAt = expiresAt
         self.remainingUses = remainingUses
+        self.permanent = permanent
         self.maxDepth = maxDepth
         self.depth = depth
         self.scopeSummary = scopeSummary
         self.approvedBy = approvedBy
         self.deviceName = deviceName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.leaseID = try c.decode(UUID.self, forKey: .leaseID)
+        self.expiresAt = try c.decodeIfPresent(Date.self, forKey: .expiresAt)
+        self.remainingUses = try c.decodeIfPresent(Int.self, forKey: .remainingUses)
+        self.permanent = try c.decodeIfPresent(Bool.self, forKey: .permanent) ?? false
+        self.maxDepth = try c.decode(Int.self, forKey: .maxDepth)
+        self.depth = try c.decodeIfPresent(Int.self, forKey: .depth) ?? 0
+        self.scopeSummary = try c.decode(String.self, forKey: .scopeSummary)
+        self.approvedBy = try c.decode(ApprovalAuthMethod.self, forKey: .approvedBy)
+        self.deviceName = try c.decodeIfPresent(String.self, forKey: .deviceName)
+    }
+}
+
+/// Metadata-only active lease descriptor returned by `list_leases`. Contains ZERO plaintext secrets.
+public struct IPCLeaseSummary: Codable, Equatable, Sendable {
+    public let leaseID: UUID
+    public let keys: [String]
+    public let scopeSummary: String
+    public let permanent: Bool
+    public let createdAt: Date
+    public let expiresAt: Date?
+    public let remainingUses: Int?
+    public let usedCount: Int
+    public let depth: Int
+    public let maxDepth: Int
+    public let callerProcess: String?
+    public let reason: String?
+    public let holderDigestPrefix: String
+
+    public init(
+        leaseID: UUID,
+        keys: [String],
+        scopeSummary: String,
+        permanent: Bool,
+        createdAt: Date,
+        expiresAt: Date?,
+        remainingUses: Int?,
+        usedCount: Int,
+        depth: Int,
+        maxDepth: Int,
+        callerProcess: String? = nil,
+        reason: String? = nil,
+        holderDigestPrefix: String
+    ) {
+        self.leaseID = leaseID
+        self.keys = keys
+        self.scopeSummary = scopeSummary
+        self.permanent = permanent
+        self.createdAt = createdAt
+        self.expiresAt = expiresAt
+        self.remainingUses = remainingUses
+        self.usedCount = usedCount
+        self.depth = depth
+        self.maxDepth = maxDepth
+        self.callerProcess = callerProcess
+        self.reason = reason
+        self.holderDigestPrefix = holderDigestPrefix
     }
 }
 
@@ -842,6 +953,99 @@ public struct IPCSecretEntryResult: Codable, Equatable, Sendable {
     }
 }
 
+public struct IPCHostGateRequest: Codable, Equatable, Sendable {
+    public let action: HostGateAction
+    public let reason: String?
+    public let workingDirectory: String?
+    public let allowRemoteUnlock: Bool
+    public let preferRemoteUnlock: Bool
+    public let timeoutSeconds: Int
+    public let adminSecretKeyName: String?
+
+    enum CodingKeys: String, CodingKey {
+        case action
+        case reason
+        case workingDirectory
+        case allowRemoteUnlock
+        case preferRemoteUnlock
+        case timeoutSeconds
+        case adminSecretKeyName
+    }
+
+    public init(
+        action: HostGateAction,
+        reason: String? = nil,
+        workingDirectory: String? = nil,
+        allowRemoteUnlock: Bool = true,
+        preferRemoteUnlock: Bool = false,
+        timeoutSeconds: Int = 95,
+        adminSecretKeyName: String? = nil
+    ) {
+        self.action = action
+        self.reason = reason
+        self.workingDirectory = workingDirectory
+        self.allowRemoteUnlock = allowRemoteUnlock
+        self.preferRemoteUnlock = preferRemoteUnlock
+        self.timeoutSeconds = timeoutSeconds
+        self.adminSecretKeyName = adminSecretKeyName
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.action = try c.decode(HostGateAction.self, forKey: .action)
+        self.reason = try c.decodeIfPresent(String.self, forKey: .reason)
+        self.workingDirectory = try c.decodeIfPresent(String.self, forKey: .workingDirectory)
+        self.allowRemoteUnlock = try c.decodeIfPresent(Bool.self, forKey: .allowRemoteUnlock) ?? true
+        self.preferRemoteUnlock = try c.decodeIfPresent(Bool.self, forKey: .preferRemoteUnlock) ?? false
+        self.timeoutSeconds = try c.decodeIfPresent(Int.self, forKey: .timeoutSeconds) ?? 95
+        self.adminSecretKeyName = try c.decodeIfPresent(String.self, forKey: .adminSecretKeyName)
+    }
+}
+
+public struct IPCHostGateListResult: Codable, Equatable, Sendable {
+    public let status: HostGateStatus
+    public let pendingGates: [PendingHostGateInfo]
+
+    public init(status: HostGateStatus, pendingGates: [PendingHostGateInfo]) {
+        self.status = status
+        self.pendingGates = pendingGates
+    }
+}
+
+public struct IPCHostGateResult: Codable, Equatable, Sendable {
+    public let action: HostGateAction
+    public let alreadySatisfied: Bool
+    public let executed: Bool
+    public let verified: Bool
+    public let beforeStatus: HostGateStatus
+    public let afterStatus: HostGateStatus
+    public let approvedBy: ApprovalAuthMethod?
+    public let deviceName: String?
+    public let redactedOutput: String
+
+    public init(
+        action: HostGateAction,
+        alreadySatisfied: Bool,
+        executed: Bool,
+        verified: Bool,
+        beforeStatus: HostGateStatus,
+        afterStatus: HostGateStatus,
+        approvedBy: ApprovalAuthMethod? = nil,
+        deviceName: String? = nil,
+        redactedOutput: String = ""
+    ) {
+        self.action = action
+        self.alreadySatisfied = alreadySatisfied
+        self.executed = executed
+        self.verified = verified
+        self.beforeStatus = beforeStatus
+        self.afterStatus = afterStatus
+        self.approvedBy = approvedBy
+        self.deviceName = deviceName
+        self.redactedOutput = redactedOutput
+    }
+}
+
 /// Wire request envelope sent from `kc-secret` CLI / MCP to `KCSecretMac` over the local Unix Domain Socket.
 public struct IPCRequestEnvelope: Codable, Equatable, Sendable {
     public let id: UUID
@@ -860,6 +1064,7 @@ public struct IPCRequestEnvelope: Codable, Equatable, Sendable {
     public let authorizeAction: IPCAuthorizeActionRequest?
     public let consumeAction: IPCConsumeActionRequest?
     public let revokeAllLeases: IPCRevokeAllLeasesRequest?
+    public let hostGateRequest: IPCHostGateRequest?
 
     public init(
         id: UUID = UUID(),
@@ -877,7 +1082,8 @@ public struct IPCRequestEnvelope: Codable, Equatable, Sendable {
         remoteWebStart: IPCRemoteWebStartRequest? = nil,
         authorizeAction: IPCAuthorizeActionRequest? = nil,
         consumeAction: IPCConsumeActionRequest? = nil,
-        revokeAllLeases: IPCRevokeAllLeasesRequest? = nil
+        revokeAllLeases: IPCRevokeAllLeasesRequest? = nil,
+        hostGateRequest: IPCHostGateRequest? = nil
     ) {
         self.id = id
         self.method = method
@@ -895,6 +1101,7 @@ public struct IPCRequestEnvelope: Codable, Equatable, Sendable {
         self.authorizeAction = authorizeAction
         self.consumeAction = consumeAction
         self.revokeAllLeases = revokeAllLeases
+        self.hostGateRequest = hostGateRequest
     }
 }
 
@@ -910,6 +1117,7 @@ public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
     public let entryResult: IPCSecretEntryResult?
     public let execResult: IPCExecWithLeaseResult?
     public let leaseIssued: IPCLeaseIssuedResult?
+    public let leases: [IPCLeaseSummary]?
     public let httpResult: IPCHTTPWithLeaseResult?
     public let sealedDropResult: IPCSealedDropCreateResult?
     public let bridgeResult: IPCBridgeActionResult?
@@ -917,6 +1125,8 @@ public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
     public let actionAuthorized: IPCActionAuthorizedResult?
     public let actionConsumed: IPCActionConsumedResult?
     public let revokeAllResult: IPCRevokeAllLeasesResult?
+    public let hostGateListResult: IPCHostGateListResult?
+    public let hostGateResult: IPCHostGateResult?
     public let events: [ApprovalEventPayload]
 
     public init(
@@ -930,6 +1140,7 @@ public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
         entryResult: IPCSecretEntryResult? = nil,
         execResult: IPCExecWithLeaseResult? = nil,
         leaseIssued: IPCLeaseIssuedResult? = nil,
+        leases: [IPCLeaseSummary]? = nil,
         httpResult: IPCHTTPWithLeaseResult? = nil,
         sealedDropResult: IPCSealedDropCreateResult? = nil,
         bridgeResult: IPCBridgeActionResult? = nil,
@@ -937,6 +1148,8 @@ public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
         actionAuthorized: IPCActionAuthorizedResult? = nil,
         actionConsumed: IPCActionConsumedResult? = nil,
         revokeAllResult: IPCRevokeAllLeasesResult? = nil,
+        hostGateListResult: IPCHostGateListResult? = nil,
+        hostGateResult: IPCHostGateResult? = nil,
         events: [ApprovalEventPayload] = []
     ) {
         self.id = id
@@ -949,6 +1162,7 @@ public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
         self.entryResult = entryResult
         self.execResult = execResult
         self.leaseIssued = leaseIssued
+        self.leases = leases
         self.httpResult = httpResult
         self.sealedDropResult = sealedDropResult
         self.bridgeResult = bridgeResult
@@ -956,6 +1170,8 @@ public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
         self.actionAuthorized = actionAuthorized
         self.actionConsumed = actionConsumed
         self.revokeAllResult = revokeAllResult
+        self.hostGateListResult = hostGateListResult
+        self.hostGateResult = hostGateResult
         self.events = events
     }
 

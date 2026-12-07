@@ -27,6 +27,7 @@ public struct SecretRecordMetadata: Equatable, Sendable, Codable {
     public let isDeleted: Bool
     public let lamportClock: UInt64
     public let recordChangeTag: String?
+    public let kind: VaultItemKind?
 
     enum CodingKeys: String, CodingKey {
         case id
@@ -46,6 +47,7 @@ public struct SecretRecordMetadata: Equatable, Sendable, Codable {
         case isDeleted
         case lamportClock
         case recordChangeTag
+        case kind
     }
 
     public init(
@@ -67,6 +69,34 @@ public struct SecretRecordMetadata: Equatable, Sendable, Codable {
         lamportClock: UInt64 = 1,
         recordChangeTag: String? = nil
     ) {
+        self.init(
+            id: id, title: title, envKey: envKey, domain: domain, username: username, tags: tags, notes: notes,
+            policy: policy, byteCount: byteCount, maskedPreview: maskedPreview, version: version,
+            createdAt: createdAt, updatedAt: updatedAt, origin: origin, isDeleted: isDeleted,
+            lamportClock: lamportClock, recordChangeTag: recordChangeTag, kind: nil
+        )
+    }
+
+    public init(
+        id: UUID = UUID(),
+        title: String,
+        envKey: String? = nil,
+        domain: String? = nil,
+        username: String? = nil,
+        tags: [String] = [],
+        notes: String? = nil,
+        policy: SecretPolicy = .persistent,
+        byteCount: Int,
+        maskedPreview: String,
+        version: Int = 1,
+        createdAt: Date,
+        updatedAt: Date,
+        origin: SecretRecordOrigin = .vault,
+        isDeleted: Bool = false,
+        lamportClock: UInt64 = 1,
+        recordChangeTag: String? = nil,
+        kind: VaultItemKind? = nil
+    ) {
         self.id = id
         self.title = title
         self.envKey = envKey
@@ -84,6 +114,7 @@ public struct SecretRecordMetadata: Equatable, Sendable, Codable {
         self.isDeleted = isDeleted
         self.lamportClock = lamportClock
         self.recordChangeTag = recordChangeTag
+        self.kind = kind
     }
 
     public init(from decoder: Decoder) throws {
@@ -105,6 +136,7 @@ public struct SecretRecordMetadata: Equatable, Sendable, Codable {
         self.isDeleted = try c.decodeIfPresent(Bool.self, forKey: .isDeleted) ?? false
         self.lamportClock = try c.decodeIfPresent(UInt64.self, forKey: .lamportClock) ?? UInt64(max(1, self.version))
         self.recordChangeTag = try c.decodeIfPresent(String.self, forKey: .recordChangeTag)
+        self.kind = try c.decodeIfPresent(VaultItemKind.self, forKey: .kind)
     }
 
     public var primaryLookupName: String {

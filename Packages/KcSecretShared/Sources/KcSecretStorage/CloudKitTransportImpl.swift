@@ -196,6 +196,7 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
 
     public let containerIdentifier: String
     private let lock = NSLock()
+    private let zoneSetupLock = NSLock()
     private var _database: CKDatabase?
     private var ensuredZones = false
 
@@ -218,6 +219,14 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
         lock.unlock()
         if already { return }
 
+        zoneSetupLock.lock()
+        defer { zoneSetupLock.unlock() }
+
+        lock.lock()
+        let alreadyAfterWait = ensuredZones
+        lock.unlock()
+        if alreadyAfterWait { return }
+
         let op = CKModifyRecordZonesOperation(
             recordZonesToSave: [CKRecordZone(zoneID: Self.vaultZoneID), CKRecordZone(zoneID: Self.relayZoneID)],
             recordZoneIDsToDelete: nil
@@ -230,7 +239,10 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
             sem.signal()
         }
         database.add(op)
-        _ = sem.wait(timeout: .now() + 15)
+        guard sem.wait(timeout: .now() + 15) == .success else {
+            op.cancel()
+            throw CloudKitTransportError.unavailable("CloudKit 영역 초기화 시간이 초과되었습니다.")
+        }
         if let err = box.error {
             throw CloudKitTransportError.unavailable(err.localizedDescription)
         }
@@ -488,12 +500,20 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
             sem.signal()
         }
         database.add(op)
-        _ = sem.wait(timeout: .now() + 20)
-        if let ckErr = box.error as? CKError, ckErr.code == .serverRecordChanged {
+        guard sem.wait(timeout: .now() + 20) == .success else {
+            throw CloudKitTransportError.unavailable("CloudKit did not confirm the write.")
+        }
+        if let ckErr = box.error as? CKError,
+           ckErr.code == .serverRecordChanged || ckErr.partialErrorsByItemID?.values.contains(where: {
+               ($0 as? CKError)?.code == .serverRecordChanged
+           }) == true {
             throw CloudKitTransportError.serverRecordChanged
         }
         if let err = box.error {
             throw CloudKitTransportError.unavailable(err.localizedDescription)
+        }
+        guard box.saved.count == records.count else {
+            throw CloudKitTransportError.unavailable("CloudKit did not confirm every record write.")
         }
         return box.saved
     }

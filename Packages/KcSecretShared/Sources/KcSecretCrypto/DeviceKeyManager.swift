@@ -108,8 +108,14 @@ public final class SecureEnclaveDeviceKeyProvider: DeviceSigningKeyProvider, @un
     }
 
     public func sign(_ payload: Data) throws -> Data {
+        try sign(payload, authenticationContext: nil)
+    }
+
+    /// Signs `payload` with the Secure Enclave P-256 key, optionally reusing a freshly evaluated
+    /// `LAContext` (`kSecUseAuthenticationContext`) so hardware `.userPresence` does not double-prompt.
+    public func sign(_ payload: Data, authenticationContext: AnyObject?) throws -> Data {
         do {
-            let secKey = try loadOrCreateSecureEnclaveKey()
+            let secKey = try loadOrCreateSecureEnclaveKey(authenticationContext: authenticationContext)
             var error: Unmanaged<CFError>?
             guard let sig = SecKeyCreateSignature(
                 secKey,
@@ -141,7 +147,7 @@ public final class SecureEnclaveDeviceKeyProvider: DeviceSigningKeyProvider, @un
         return created
     }
 
-    private func loadOrCreateSecureEnclaveKey() throws -> SecKey {
+    private func loadOrCreateSecureEnclaveKey(authenticationContext: AnyObject? = nil) throws -> SecKey {
         guard SecureEnclave.isAvailable else {
             throw DeviceKeyError.keyGenerationFailed("Secure Enclave unavailable")
         }
@@ -155,6 +161,9 @@ public final class SecureEnclaveDeviceKeyProvider: DeviceSigningKeyProvider, @un
         ]
         if let accessGroup {
             query[kSecAttrAccessGroup as String] = accessGroup
+        }
+        if let authenticationContext {
+            query[kSecUseAuthenticationContext as String] = authenticationContext
         }
         var item: CFTypeRef?
         let lookupStatus = SecItemCopyMatching(query as CFDictionary, &item)

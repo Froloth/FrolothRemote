@@ -21,6 +21,18 @@ public struct EncryptedVaultRecord: Codable, Equatable, Sendable {
     }
 }
 
+public enum VaultDraftWriteError: LocalizedError {
+    case recordChanged
+    case missingSecret
+
+    public var errorDescription: String? {
+        switch self {
+        case .recordChanged: "편집 중에 보관함 항목이 변경되었습니다."
+        case .missingSecret: "저장할 비밀 값을 입력하세요."
+        }
+    }
+}
+
 struct EncryptedVaultDocument: Codable, Equatable, Sendable {
     static let currentSchemaVersion = 2
 
@@ -102,6 +114,61 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
         origin: SecretRecordOrigin = .vault,
         preservingID existingID: UUID? = nil
     ) throws -> SecretRecordMetadata {
+        try putRecord(
+            title: title, envKey: envKey, secret: secret, domain: domain, username: username, tags: tags,
+            notes: notes, policy: policy, origin: origin, preservingID: existingID, kind: nil
+        )
+    }
+
+    @discardableResult
+    public func putRecord(
+        title: String,
+        envKey: String? = nil,
+        secret: String,
+        domain: String? = nil,
+        username: String? = nil,
+        tags: [String] = [],
+        notes: String? = nil,
+        policy: SecretPolicy = .persistent,
+        origin: SecretRecordOrigin = .vault,
+        preservingID existingID: UUID? = nil,
+        kind: VaultItemKind? = nil
+    ) throws -> SecretRecordMetadata {
+        try writeRecord(
+            title: title, envKey: envKey, secret: secret, domain: domain, username: username,
+            tags: tags, notes: notes, policy: policy, origin: origin, existingID: existingID, kind: kind
+        )
+    }
+
+    /// Saves a feature edit only while the metadata used to construct it is still current.
+    @discardableResult
+    public func saveDraft(
+        _ draft: NormalizedSecretDraft,
+        replacing existing: SecretRecordMetadata?
+    ) throws -> SecretRecordMetadata {
+        try writeRecord(
+            title: draft.title, envKey: draft.envKey, secret: draft.secret, domain: draft.domain,
+            username: draft.username, tags: draft.tags, notes: draft.notes, policy: draft.policy,
+            origin: existing?.origin ?? .vault, existingID: existing?.id ?? UUID(), kind: draft.kind,
+            draftWrite: true, expected: existing
+        )
+    }
+
+    private func writeRecord(
+        title: String,
+        envKey: String?,
+        secret proposedSecret: String?,
+        domain: String?,
+        username: String?,
+        tags: [String],
+        notes: String?,
+        policy: SecretPolicy,
+        origin: SecretRecordOrigin,
+        existingID: UUID?,
+        kind: VaultItemKind?,
+        draftWrite: Bool = false,
+        expected: SecretRecordMetadata? = nil
+    ) throws -> SecretRecordMetadata {
         lock.lock()
         defer { lock.unlock() }
         let writeLock = try acquireVaultWriteLock()
@@ -109,33 +176,46 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
 
         var doc = try loadDocumentLocked()
         let timestamp = now()
-        let (masterKeyID, masterKey) = try keyringStore.activeMasterKey()
 
-        let existingIndex = doc.records.firstIndex { record in
+        let exactIndex = existingID.flatMap { id in
+            doc.records.firstIndex { !$0.metadata.isDeleted && $0.metadata.id == id }
+        }
+        let existingIndex = exactIndex ?? (draftWrite ? nil : doc.records.firstIndex { record in
             guard !record.metadata.isDeleted else { return false }
-            if let existingID, record.metadata.id == existingID {
-                return true
-            }
-            if let envKey, record.metadata.envKey == envKey {
-                return true
-            }
+            if let envKey, record.metadata.envKey == envKey { return true }
             return record.metadata.title == title && record.metadata.envKey == envKey
+        })
+
+        let existingRecord = existingIndex.map { doc.records[$0] }
+        if draftWrite, existingRecord?.metadata != expected {
+            throw VaultDraftWriteError.recordChanged
         }
 
+        let secret: String
+        if let proposedSecret {
+            secret = proposedSecret
+        } else if let existingRecord {
+            secret = try decryptRecord(existingRecord, named: existingRecord.metadata.primaryLookupName)
+        } else {
+            throw VaultDraftWriteError.missingSecret
+        }
+        let (masterKeyID, masterKey) = try keyringStore.activeMasterKey()
         let id: UUID
         let createdAt: Date
         let version: Int
         let lamport: UInt64
         let resolvedDomain: String?
         let resolvedUsername: String?
+        let resolvedKind: VaultItemKind?
         if let idx = existingIndex {
             let old = doc.records[idx].metadata
             id = old.id
             createdAt = old.createdAt
             version = old.version + 1
             lamport = max(old.lamportClock + 1, UInt64(version))
-            resolvedDomain = domain ?? old.domain
-            resolvedUsername = username ?? old.username
+            resolvedDomain = draftWrite ? domain : (domain ?? old.domain)
+            resolvedUsername = draftWrite ? username : (username ?? old.username)
+            resolvedKind = kind ?? old.kind
         } else {
             // Keep the tombstone's ID reserved even if a caller supplies it.
             if let existingID, !doc.records.contains(where: { $0.metadata.id == existingID }) {
@@ -148,6 +228,7 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
             lamport = 1
             resolvedDomain = domain
             resolvedUsername = username
+            resolvedKind = kind
         }
 
         let normalizedDomain = resolvedDomain.flatMap { WebDomainPolicy.normalizeDomain($0, extractFromURL: true) } ?? resolvedDomain
@@ -169,7 +250,8 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
             origin: origin,
             isDeleted: false,
             lamportClock: lamport,
-            recordChangeTag: nil
+            recordChangeTag: nil,
+            kind: resolvedKind
         )
 
         var plaintext = Data(secret.utf8)
@@ -210,21 +292,16 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
     }
 
     public func searchRecords(query: String, tag: String? = nil) throws -> [SecretRecordMetadata] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        let records = try listRecords()
-        return records.filter { meta in
-            if let tag, !meta.tags.contains(where: { $0.caseInsensitiveCompare(tag) == .orderedSame }) {
-                return false
-            }
-            guard !needle.isEmpty else { return true }
-            if meta.title.lowercased().contains(needle) { return true }
-            if let envKey = meta.envKey, envKey.lowercased().contains(needle) { return true }
-            if let domain = meta.domain, domain.lowercased().contains(needle) { return true }
-            if let username = meta.username, username.lowercased().contains(needle) { return true }
-            if meta.tags.contains(where: { $0.lowercased().contains(needle) }) { return true }
-            if let notes = meta.notes, notes.lowercased().contains(needle) { return true }
-            return false
-        }
+        let query = VaultRecordQuery(text: query, tag: tag)
+        return try listRecords().filter(query.matches)
+    }
+
+    public func recordMetadata(id: UUID) throws -> SecretRecordMetadata? {
+        lock.lock()
+        defer { lock.unlock() }
+        return try loadDocumentLocked().records.first {
+            !$0.metadata.isDeleted && $0.metadata.id == id
+        }?.metadata
     }
 
     public func recordMetadata(forLookupName name: String) throws -> SecretRecordMetadata? {
@@ -301,7 +378,8 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
                 origin: existing.origin,
                 isDeleted: existing.isDeleted,
                 lamportClock: existing.lamportClock + 1,
-                recordChangeTag: existing.recordChangeTag
+                recordChangeTag: existing.recordChangeTag,
+                kind: existing.kind
             )
             let payload: EncryptedEnvelope
             do {
@@ -343,10 +421,9 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
 
     /// Unwraps ONLY the 32-byte item DEK on an authenticating remote device without decrypting the secret payload.
     public func unwrapDEK(for recordID: UUID, descriptor: WrappedDEKDescriptor? = nil) throws -> Data? {
-        lock.lock()
-        let doc = try loadDocumentLocked()
-        let foundRecord = doc.records.first(where: { !$0.metadata.isDeleted && $0.metadata.id == recordID })
-        lock.unlock()
+        let foundRecord = try lock.withLock {
+            try loadDocumentLocked().records.first { !$0.metadata.isDeleted && $0.metadata.id == recordID }
+        }
 
         if let record = foundRecord {
             try validateMetadataIntegrity(record)
@@ -354,20 +431,22 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
             let aad = Self.makeEffectiveAAD(for: record)
             return try EnvelopeCrypto.unwrapDEK(record.encryptedPayload, masterKey: key, aad: aad)
         }
-        if let descriptor {
-            let dummy = EncryptedEnvelope(
-                version: descriptor.aadHeader == nil ? EncryptedEnvelope.currentVersion : EncryptedEnvelope.v2Version,
-                masterKeyID: descriptor.masterKeyID,
-                aadHeader: descriptor.aadHeader,
-                wrappedDEK: descriptor.wrappedDEK,
-                ciphertext: Data()
-            )
-            let key = try resolveMasterKey(for: dummy)
-            let aad = descriptor.aadHeader?.canonicalBytes()
-                ?? Data("\(descriptor.recordID.uuidString)|1|\(descriptor.lookupName)".utf8)
-            return try EnvelopeCrypto.unwrapDEK(dummy, masterKey: key, aad: aad)
-        }
-        return nil
+        return try descriptor.map(unwrapRequestedDEK)
+    }
+
+    /// Opens the exact wrap the requester signed into its approval scope.
+    func unwrapRequestedDEK(_ descriptor: WrappedDEKDescriptor) throws -> Data {
+        let envelope = EncryptedEnvelope(
+            version: descriptor.aadHeader == nil ? EncryptedEnvelope.currentVersion : EncryptedEnvelope.v2Version,
+            masterKeyID: descriptor.masterKeyID,
+            aadHeader: descriptor.aadHeader,
+            wrappedDEK: descriptor.wrappedDEK,
+            ciphertext: Data()
+        )
+        let key = try resolveMasterKey(for: envelope)
+        let aad = descriptor.aadHeader?.canonicalBytes()
+            ?? Data("\(descriptor.recordID.uuidString)|1|\(descriptor.lookupName)".utf8)
+        return try EnvelopeCrypto.unwrapDEK(envelope, masterKey: key, aad: aad)
     }
 
     /// Opens a single record on a locked Mac using ONLY the 32-byte DEK returned inside an HPKE approval box.
@@ -535,16 +614,34 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
     }
 
     public func get(name: String) throws -> String? {
+        try getActiveRecord(named: name) { $0.envKey == name || $0.title == name }
+    }
+
+    public func get(id: UUID) throws -> String? {
+        try getActiveRecord(named: id.uuidString) { $0.id == id }
+    }
+
+    /// Reads only the version whose policy was authorized by the caller.
+    public func get(id: UUID, ifUnchangedFrom expected: SecretRecordMetadata) throws -> String? {
+        try getActiveRecord(named: id.uuidString) { $0.id == id && $0 == expected }
+    }
+
+    private func getActiveRecord(
+        named name: String,
+        matching matches: (SecretRecordMetadata) -> Bool
+    ) throws -> String? {
         lock.lock()
         defer { lock.unlock() }
 
         let doc = try loadDocumentLocked()
-        guard let record = doc.records.first(where: {
-            !$0.metadata.isDeleted && ($0.metadata.envKey == name || $0.metadata.title == name)
-        }) else {
+        guard let record = doc.records.first(where: { !$0.metadata.isDeleted && matches($0.metadata) }) else {
             return nil
         }
 
+        return try decryptRecord(record, named: name)
+    }
+
+    private func decryptRecord(_ record: EncryptedVaultRecord, named name: String) throws -> String {
         try validateMetadataIntegrity(record)
         let masterKey = try resolveMasterKey(for: record.encryptedPayload)
         let aad = Self.makeEffectiveAAD(for: record)
@@ -574,6 +671,21 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
 
     @discardableResult
     public func delete(name: String) throws -> Bool {
+        try deleteActiveRecords { $0.envKey == name || $0.title == name }
+    }
+
+    @discardableResult
+    public func delete(id: UUID) throws -> Bool {
+        try deleteActiveRecords { $0.id == id }
+    }
+
+    /// Atomically tombstones a one-time item only while it is the version that was read.
+    @discardableResult
+    public func delete(id: UUID, ifUnchangedFrom expected: SecretRecordMetadata) throws -> Bool {
+        try deleteActiveRecords { $0.id == id && $0 == expected }
+    }
+
+    private func deleteActiveRecords(matching matches: (SecretRecordMetadata) -> Bool) throws -> Bool {
         lock.lock()
         defer { lock.unlock() }
         let writeLock = try acquireVaultWriteLock()
@@ -582,7 +694,7 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
         var doc = try loadDocumentLocked()
         let matchingIndices = doc.records.indices.filter { index in
             let metadata = doc.records[index].metadata
-            return !metadata.isDeleted && (metadata.envKey == name || metadata.title == name)
+            return !metadata.isDeleted && matches(metadata)
         }
         guard !matchingIndices.isEmpty else { return false }
 
@@ -607,7 +719,8 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
                 updatedAt: timestamp,
                 origin: existing.origin,
                 isDeleted: true,
-                lamportClock: existing.lamportClock + 1
+                lamportClock: existing.lamportClock + 1,
+                kind: existing.kind
             )
             let payload: EncryptedEnvelope
             do {
@@ -665,7 +778,8 @@ public final class EncryptedVaultStore: SecretStore, @unchecked Sendable {
             updatedAt: copy.updatedAt,
             origin: original.origin,
             isDeleted: copy.isDeleted,
-            lamportClock: copy.lamportClock
+            lamportClock: copy.lamportClock,
+            kind: original.kind
         )
         return EncryptedVaultRecord(metadata: metadata, encryptedPayload: loser.encryptedPayload)
     }

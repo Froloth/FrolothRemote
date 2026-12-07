@@ -213,8 +213,23 @@ public struct ApprovalRequest: Equatable, Sendable, Codable {
         self.expiresAt = try c.decode(Date.self, forKey: .expiresAt)
     }
 
+    public var isPermanentLease: Bool {
+        actionKind == .issueLease && (leaseScopeDigest?.contains("|permanent=true|") == true)
+    }
+
+    /// True when the approving device must collect a one-time secret (e.g. secret entry or Mac admin
+    /// password for a host permission gate) and return it E2EE-sealed to `macEphemeralPublicKey`.
+    public var requiresEphemeralSecretInput: Bool {
+        actionKind == .requestSecretEntry
+            || (actionKind == .hostGate && keys.isEmpty && macEphemeralPublicKey != nil)
+    }
+
     public var requiresHighAssuranceApproval: Bool {
-        requiredAuthLevel == .strict || action == "sealed_drop" || isPlaintextEquivalentExec
+        requiredAuthLevel == .strict
+            || actionKind == .sealedDrop || actionKind == .createSealedDrop
+            || actionKind == .hostGate
+            || isPlaintextEquivalentExec
+            || isPermanentLease
     }
 
     public var displayReason: String {
@@ -230,6 +245,9 @@ public struct ApprovalRequest: Equatable, Sendable, Codable {
         }
         if let domain, !domain.isEmpty {
             prefix += " on \(domain)"
+        }
+        if isPermanentLease {
+            prefix = "[영구 리스 · 만료 없음 · 횟수 제한 없음] \(prefix)"
         }
         if isPlaintextEquivalentExec {
             prefix = "[HIGH RISK: Plaintext-Equivalent Shell/Interpreter] \(prefix)"

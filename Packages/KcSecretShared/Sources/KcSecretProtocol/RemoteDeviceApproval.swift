@@ -188,6 +188,8 @@ public enum RemoteApprovalVerificationError: Error, Equatable, CustomStringConve
     case invalidSignature
     case expired
     case watchHighRiskDisallowed
+    case missingEncryptedSecret
+    case invalidActionForRequest
 
     public var description: String {
         switch self {
@@ -207,6 +209,10 @@ public enum RemoteApprovalVerificationError: Error, Equatable, CustomStringConve
             return "Remote approval request expired."
         case .watchHighRiskDisallowed:
             return "Apple Watch wrist-detection cannot approve .strict, --once, or Sealed Drop requests unless explicitly opted in."
+        case .missingEncryptedSecret:
+            return "Remote approval is missing the required E2EE encrypted secret payload."
+        case .invalidActionForRequest:
+            return "Remote approval action is not permitted for this request type."
         }
     }
 }
@@ -243,12 +249,31 @@ public enum RemoteApprovalVerifier {
             throw RemoteApprovalVerificationError.missingCanonicalDigest
         }
 
-        // Enforce watchOS policy: default OFF for .strict / --once / Sealed Drop / shell-equivalent exec.
-        if response.deviceClass == .watch,
-           response.action != .deny,
-           expectedRequest.requiresHighAssuranceApproval,
-           !expectedRequest.allowWatchHighRiskApprovals {
-            throw RemoteApprovalVerificationError.watchHighRiskDisallowed
+        // Enforce watchOS policy:
+        // - Ephemeral secret-entry requests can NEVER be approved on Watch (no password entry surface).
+        // - High-assurance requests remain default OFF on Watch unless explicitly opted in.
+        if response.deviceClass == .watch, response.action != .deny {
+            if expectedRequest.requiresEphemeralSecretInput || response.action == .submitSecret {
+                throw RemoteApprovalVerificationError.watchHighRiskDisallowed
+            }
+            if expectedRequest.requiresHighAssuranceApproval, !expectedRequest.allowWatchHighRiskApprovals {
+                throw RemoteApprovalVerificationError.watchHighRiskDisallowed
+            }
+        }
+
+        // Fail closed: prevent a secret-less `.approve` from an older/incapable device from winning
+        // the race on an ephemeral-secret request (or `.submitSecret` on non-secret requests).
+        if response.action != .deny {
+            if expectedRequest.requiresEphemeralSecretInput {
+                guard response.action == .submitSecret else {
+                    throw RemoteApprovalVerificationError.invalidActionForRequest
+                }
+                guard response.encryptedSecret != nil else {
+                    throw RemoteApprovalVerificationError.missingEncryptedSecret
+                }
+            } else if response.action == .submitSecret {
+                throw RemoteApprovalVerificationError.invalidActionForRequest
+            }
         }
 
         let transcript = SignedRemoteApprovalResponse.canonicalTranscript(

@@ -49,6 +49,7 @@ let package = Package(
         .executableTarget(
             name: "KCSecretMac",
             dependencies: [
+                .product(name: "KcSecretAppCore", package: "KcSecretShared"),
                 .product(name: "KcSecretDomain", package: "KcSecretShared"),
                 .product(name: "KcSecretCrypto", package: "KcSecretShared"),
                 .product(name: "KcSecretStorage", package: "KcSecretShared"),
@@ -63,6 +64,7 @@ let package = Package(
             name: "KcSecretCoreTests",
             dependencies: [
                 "KcSecretCore",
+                .product(name: "KcSecretAppCore", package: "KcSecretShared"),
                 .product(name: "KcSecretDomain", package: "KcSecretShared"),
                 .product(name: "KcSecretCrypto", package: "KcSecretShared"),
                 .product(name: "KcSecretStorage", package: "KcSecretShared"),
