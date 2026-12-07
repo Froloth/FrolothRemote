@@ -17,6 +17,14 @@ public struct HybridApprovalDispatchEnvelope: Codable, Equatable, Sendable {
         self.challengeNonce = challengeNonce
         self.dispatchedAt = dispatchedAt
     }
+
+    public init(from decoder: Decoder) throws {
+        let shared = try ApprovalRelayEnvelope(from: decoder)
+        self.init(
+            request: shared.request, challengeNonce: shared.challengeNonce,
+            dispatchedAt: shared.dispatchedAt ?? shared.request.createdAt
+        )
+    }
 }
 
 /// Coordinates simultaneous Any-One-Device-Wins approval fan-out across:
@@ -147,6 +155,90 @@ public final class HybridApprovalOrchestrator: RemoteApprovalChannel, @unchecked
         return arbiter.currentDecision(for: request.id) ?? (.timedOut, nil)
     }
 
+    /// Asynchronously waits for the first valid response and cancels the pending request with its task.
+    public func requestApprovalAsync(
+        _ request: ApprovalRequest,
+        timeoutSeconds: TimeInterval? = nil
+    ) async throws -> (decision: ApprovalDecision, response: SignedRemoteApprovalResponse?) {
+        try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            let devices = pairedDevicesProvider()
+            guard !devices.isEmpty else {
+                return (.unavailable("No paired Apple devices registered."), nil)
+            }
+
+            let nonce = try TOTPAuth.randomBytes(count: 32)
+            let relay = activeCloudKitRelay()
+            let requestID = request.id
+            let dismissPeers = swiftailDismisser
+            let dispatchFinished = DispatchGroup()
+            let dismissalFinished = DispatchGroup()
+            dispatchFinished.enter()
+            dismissalFinished.enter()
+            arbiter.registerPendingRequest(
+                request, challengeNonce: nonce, pairedDevices: devices,
+                onDismissLosingDevices: { losers, winner in
+                    // If cancellation arrives during dispatch, dismiss only after that dispatch returns.
+                    dispatchFinished.notify(queue: .global()) {
+                        defer { dismissalFinished.leave() }
+                        try? relay?.dismissApprovalRequest(requestID: requestID)
+                        dismissPeers?(requestID, losers, winner)
+                    }
+                }
+            )
+
+            func dispatch() throws {
+                defer { dispatchFinished.leave() }
+                try Task.checkCancellation()
+                if let relay {
+                    let payload = try ApprovalRelayCodec.encode(ApprovalRelayEnvelope(
+                        request: request, challengeNonce: nonce, dispatchedAt: request.createdAt
+                    ))
+                    do {
+                        try relay.publishApprovalRequest(payload, requestID: requestID)
+                    } catch {
+                        fputs("[kc-secret] CloudKit publishApprovalRequest failed for \(requestID.uuidString): \(error.localizedDescription)\n", stderr)
+                    }
+                }
+                try Task.checkCancellation()
+                swiftailDispatcher?(HybridApprovalDispatchEnvelope(
+                    request: request, challengeNonce: nonce, dispatchedAt: request.createdAt
+                ))
+            }
+
+            do {
+                try dispatch()
+                let maxWait = min(timeoutSeconds ?? defaultTimeoutSeconds, max(0.05, request.expiresAt.timeIntervalSinceNow))
+                let deadline = Date().addingTimeInterval(maxWait)
+                let decoder = JSONDecoder()
+                decoder.dateDecodingStrategy = .iso8601
+                while Date() < deadline {
+                    try Task.checkCancellation()
+                    if let existing = arbiter.currentDecision(for: requestID) { return existing }
+                    if let data = try? relay?.fetchApprovalResponse(requestID: requestID)?.data,
+                       let response = try? decoder.decode(SignedRemoteApprovalResponse.self, from: data) {
+                        try Task.checkCancellation()
+                        _ = arbiter.submitRemoteResponse(response)
+                        if let winner = arbiter.currentDecision(for: requestID) { return winner }
+                    }
+                    try await Task.sleep(for: .seconds(max(0.001, min(pollInterval, deadline.timeIntervalSinceNow))))
+                }
+
+                try Task.checkCancellation()
+                cancelPending(requestID: requestID)
+                return arbiter.currentDecision(for: requestID) ?? (.timedOut, nil)
+            } catch {
+                cancelPending(requestID: requestID)
+                await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
+                    dismissalFinished.notify(queue: .global()) { continuation.resume() }
+                }
+                throw error
+            }
+        } onCancel: {
+            self.cancelPending(requestID: request.id)
+        }
+    }
+
     /// Zero-Key-When-Locked path:
     /// When the Mac daemon has no cached/unlocked Master Key, generates an ephemeral X25519 keypair,
     /// attaches wrapped DEK descriptors for ONLY the requested keys, races remote devices for approval + HPKE-sealed DEKs,
@@ -162,6 +254,7 @@ public final class HybridApprovalOrchestrator: RemoteApprovalChannel, @unchecked
         callerIdentityDigest: String? = nil,
         workingDirectory: String? = nil,
         requiredAuthLevel: SecretAuthLevel = .standard,
+        leaseScopeDigest: String? = nil,
         isPlaintextEquivalentExec: Bool = false,
         allowWatchHighRiskApprovals: Bool = false,
         timeoutSeconds: TimeInterval? = nil
@@ -189,6 +282,7 @@ public final class HybridApprovalOrchestrator: RemoteApprovalChannel, @unchecked
             preferRemoteUnlock: true,
             requesterDeviceID: requesterDeviceID,
             macEphemeralPublicKey: macEphemeralPrivate.publicKey.rawRepresentation,
+            leaseScopeDigest: leaseScopeDigest,
             wrappedDEKs: descriptors,
             isPlaintextEquivalentExec: isPlaintextEquivalentExec,
             allowWatchHighRiskApprovals: allowWatchHighRiskApprovals

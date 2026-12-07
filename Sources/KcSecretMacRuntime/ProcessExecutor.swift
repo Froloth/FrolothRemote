@@ -1,5 +1,6 @@
 import Darwin
 import Foundation
+import KcSecretCrypto
 import KcSecretDomain
 
 public struct FileDescriptorSecret: Equatable, Sendable {
@@ -35,6 +36,10 @@ public struct SecretDelivery: Equatable, Sendable {
         values.append(contentsOf: fileDescriptors.map(\.secret))
         if let stdinSecret {
             values.append(stdinSecret)
+            let trimmed = stdinSecret.trimmingCharacters(in: .newlines)
+            if !trimmed.isEmpty && trimmed != stdinSecret {
+                values.append(trimmed)
+            }
         }
         return values
     }
@@ -93,12 +98,33 @@ public struct RedactingProcessExecutor: ProcessExecutor {
     }
 
     public func execute(command: String, arguments: [String], delivery: SecretDelivery) throws -> Int32 {
+        try execute(command: command, arguments: arguments, delivery: delivery, workingDirectory: nil, onSpawn: nil)
+    }
+
+    public func execute(
+        command: String,
+        arguments: [String],
+        delivery: SecretDelivery,
+        workingDirectory: String? = nil,
+        onSpawn: ((pid_t) -> Void)? = nil
+    ) throws -> Int32 {
+        try execute(
+            command: command, arguments: arguments, delivery: delivery,
+            workingDirectory: workingDirectory, onSpawn: onSpawn, beforeReap: nil
+        )
+    }
+
+    func execute(
+        command: String,
+        arguments: [String],
+        delivery: SecretDelivery,
+        workingDirectory: String?,
+        onSpawn: ((pid_t) -> Void)?,
+        beforeReap: (() -> Void)?
+    ) throws -> Int32 {
         let stdoutPipe = try Self.makePipe()
         let stderrPipe = try Self.makePipe()
         var stdinPipe: (read: Int32, write: Int32)?
-        if delivery.stdinSecret != nil {
-            stdinPipe = try Self.makePipe()
-        }
 
         var fdPipes: [(envVar: String, secret: String, read: Int32, write: Int32)] = []
         var closeAllOnError = true
@@ -119,14 +145,36 @@ public struct RedactingProcessExecutor: ProcessExecutor {
             }
         }
 
+        if delivery.stdinSecret != nil {
+            stdinPipe = try Self.makePipe(suppressWriteSIGPIPE: true)
+        }
         for fdSecret in delivery.fileDescriptors {
-            let pair = try Self.makePipe()
+            let pair = try Self.makePipe(suppressWriteSIGPIPE: true)
             fdPipes.append((fdSecret.envVar, fdSecret.secret, pair.read, pair.write))
         }
 
         var fileActions: posix_spawn_file_actions_t?
         posix_spawn_file_actions_init(&fileActions)
         defer { posix_spawn_file_actions_destroy(&fileActions) }
+
+        var isDirectory: ObjCBool = false
+        if let workingDirectory, !workingDirectory.isEmpty,
+           FileManager.default.fileExists(atPath: workingDirectory, isDirectory: &isDirectory),
+           isDirectory.boolValue {
+            let status = workingDirectory.withCString {
+                #if compiler(>=6.2)
+                if #available(macOS 26.0, *) {
+                    return posix_spawn_file_actions_addchdir(&fileActions, $0)
+                }
+                #endif
+                return posix_spawn_file_actions_addchdir_np(&fileActions, $0)
+            }
+            guard status == 0 else {
+                throw ProcessExecutionError.spawnFailed(
+                    command: command, errno: status, message: String(cString: strerror(status))
+                )
+            }
+        }
 
         posix_spawn_file_actions_adddup2(&fileActions, stdoutPipe.write, STDOUT_FILENO)
         posix_spawn_file_actions_adddup2(&fileActions, stderrPipe.write, STDERR_FILENO)
@@ -142,7 +190,20 @@ public struct RedactingProcessExecutor: ProcessExecutor {
         var spawnAttrs: posix_spawnattr_t?
         posix_spawnattr_init(&spawnAttrs)
         defer { posix_spawnattr_destroy(&spawnAttrs) }
-        let flags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)
+        var flags = Int16(POSIX_SPAWN_CLOEXEC_DEFAULT)
+        if beforeReap != nil {
+            // A broker child should receive SIGTERM even if the daemon inherited a different disposition or mask.
+            var defaultSignals = sigset_t()
+            sigemptyset(&defaultSignals)
+            sigaddset(&defaultSignals, SIGTERM)
+            posix_spawnattr_setsigdefault(&spawnAttrs, &defaultSignals)
+
+            var signalMask = sigset_t()
+            pthread_sigmask(SIG_SETMASK, nil, &signalMask)
+            sigdelset(&signalMask, SIGTERM)
+            posix_spawnattr_setsigmask(&spawnAttrs, &signalMask)
+            flags |= Int16(POSIX_SPAWN_SETSIGDEF | POSIX_SPAWN_SETSIGMASK)
+        }
         posix_spawnattr_setflags(&spawnAttrs, flags)
 
         var mergedEnv = ProcessInfo.processInfo.environment
@@ -186,6 +247,7 @@ public struct RedactingProcessExecutor: ProcessExecutor {
         }
 
         closeAllOnError = false
+        onSpawn?(childPID)
 
         // Parent closes child-side ends immediately.
         Darwin.close(stdoutPipe.write)
@@ -203,10 +265,11 @@ public struct RedactingProcessExecutor: ProcessExecutor {
         // Feed stdin secret (if configured) and close write end.
         if let stdinPipe, let stdinSecret = delivery.stdinSecret {
             let writeFD = stdinPipe.write
-            let payload = Data(stdinSecret.utf8)
             ioGroup.enter()
             ioQueue.async {
+                var payload = Data(stdinSecret.utf8)
                 defer {
+                    MemoryZeroizer.zeroize(&payload)
                     Darwin.close(writeFD)
                     ioGroup.leave()
                 }
@@ -217,10 +280,12 @@ public struct RedactingProcessExecutor: ProcessExecutor {
         // Feed anonymous secret FDs and close their write ends so readers see EOF.
         for entry in fdPipes {
             let writeFD = entry.write
-            let payload = Data(entry.secret.utf8)
+            let secret = entry.secret
             ioGroup.enter()
             ioQueue.async {
+                var payload = Data(secret.utf8)
                 defer {
+                    MemoryZeroizer.zeroize(&payload)
                     Darwin.close(writeFD)
                     ioGroup.leave()
                 }
@@ -250,6 +315,13 @@ public struct RedactingProcessExecutor: ProcessExecutor {
             Self.pumpRedacted(from: stderrPipe.read, redactor: redactor, sink: stderrSink)
         }
 
+        if let beforeReap {
+            // Keep the PID reserved until the caller stops tracking it for cancellation.
+            var info = siginfo_t()
+            while Darwin.waitid(P_PID, id_t(childPID), &info, WEXITED | WNOWAIT) < 0, errno == EINTR {}
+            beforeReap()
+        }
+
         var status: Int32 = 0
         while waitpid(childPID, &status, 0) < 0 {
             if errno == EINTR {
@@ -268,7 +340,7 @@ public struct RedactingProcessExecutor: ProcessExecutor {
         return 128 + signal
     }
 
-    private static func makePipe() throws -> (read: Int32, write: Int32) {
+    private static func makePipe(suppressWriteSIGPIPE: Bool = false) throws -> (read: Int32, write: Int32) {
         var fds: [Int32] = [0, 0]
         if Darwin.pipe(&fds) != 0 {
             let code = errno
@@ -276,6 +348,12 @@ public struct RedactingProcessExecutor: ProcessExecutor {
                 errno: code,
                 message: String(cString: strerror(code))
             )
+        }
+        if suppressWriteSIGPIPE, Darwin.fcntl(fds[1], F_SETNOSIGPIPE, 1) == -1 {
+            let code = errno
+            Darwin.close(fds[0])
+            Darwin.close(fds[1])
+            throw ProcessExecutionError.pipeFailed(errno: code, message: String(cString: strerror(code)))
         }
         return (fds[0], fds[1])
     }

@@ -223,6 +223,9 @@ public final class AppRunner {
         case let .lease(sub):
             return try handleLease(sub)
 
+        case let .gate(sub):
+            return try handleGate(sub)
+
         case let .drop(sub):
             return try handleDrop(sub)
 
@@ -2053,6 +2056,11 @@ public final class AppRunner {
                     "kc-secret request <KEY> --gui --reason \"...\"",
                     "kc-secret remote-request <KEY> --json",
                     "kc-secret lease issue --keys <K> --exec <BIN> --uses 1 --ttl 300 --json",
+                    "kc-secret lease issue --keys <K> --exec <BIN> --permanent --reason \"...\" --json",
+                    "kc-secret lease list --json",
+                    "kc-secret lease revoke <UUID> --json",
+                    "kc-secret gate list --json",
+                    "kc-secret gate request --action xcode-mcp-allow-folder --path <DIR> --reason \"...\" --json",
                     "kc-secret run -k <KEY> -- <COMMAND>",
                     "kc-secret bridge list --json",
                     "kc-secret drop create <KEY> --mode link --json",
@@ -2127,7 +2135,7 @@ public final class AppRunner {
 
     private func handleLease(_ sub: LeaseSubcommand) throws -> Int32 {
         switch sub {
-        case let .issue(keys, actions, maxUses, ttlSeconds, maxDepth, recipientDigest, reason, preferRemote, jsonOutput):
+        case let .issue(keys, actions, maxUses, ttlSeconds, maxDepth, recipientDigest, reason, preferRemote, permanent, jsonOutput):
             guard let client = requireReachableDaemonClient(jsonOutput: jsonOutput) else {
                 return AgentExitCode.daemonUnavailable.rawValue
             }
@@ -2143,22 +2151,72 @@ public final class AppRunner {
                     reason: reason,
                     workingDirectory: FileManager.default.currentDirectoryPath,
                     allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
-                    preferRemoteUnlock: preferRemote
+                    preferRemoteUnlock: preferRemote,
+                    permanent: permanent
                 )
             ))
             guard resp.ok, let lease = resp.leaseIssued else { return emitDaemonFailure(resp, jsonOutput: jsonOutput) }
             if jsonOutput {
+                let expiresAtValue: Any = lease.expiresAt.map { Self.formatDate($0) } ?? NSNull()
+                let remainingUsesValue: Any = lease.remainingUses.map { $0 as Any } ?? NSNull()
                 output.writeStdout(Self.encodeJSONLine([
                     "ok": true,
                     "lease_id": lease.leaseID.uuidString,
-                    "expires_at": Self.formatDate(lease.expiresAt),
-                    "remaining_uses": lease.remainingUses,
+                    "permanent": lease.permanent,
+                    "expires_at": expiresAtValue,
+                    "remaining_uses": remainingUsesValue,
                     "max_depth": lease.maxDepth,
                     "depth": lease.depth,
                     "scope": lease.scopeSummary,
                 ]))
+            } else if lease.permanent {
+                output.writeStdout("Issued permanent lease \(lease.leaseID.uuidString) (no expiration, unlimited uses, depth=\(lease.depth)/\(lease.maxDepth))")
             } else {
-                output.writeStdout("Issued lease \(lease.leaseID.uuidString) (\(lease.remainingUses) use(s), depth=\(lease.depth)/\(lease.maxDepth))")
+                output.writeStdout("Issued lease \(lease.leaseID.uuidString) (\(lease.remainingUses ?? 0) use(s), depth=\(lease.depth)/\(lease.maxDepth))")
+            }
+            return 0
+
+        case let .list(jsonOutput):
+            guard let client = requireReachableDaemonClient(jsonOutput: jsonOutput) else {
+                return AgentExitCode.daemonUnavailable.rawValue
+            }
+            let resp = try client.send(IPCRequestEnvelope(method: .listLeases))
+            guard resp.ok else { return emitDaemonFailure(resp, jsonOutput: jsonOutput) }
+            let leases = resp.leases ?? []
+            if jsonOutput {
+                let items: [[String: Any]] = leases.map { lease in
+                    var dict: [String: Any] = [
+                        "lease_id": lease.leaseID.uuidString,
+                        "keys": lease.keys,
+                        "scope": lease.scopeSummary,
+                        "permanent": lease.permanent,
+                        "created_at": Self.formatDate(lease.createdAt),
+                        "expires_at": lease.expiresAt.map { Self.formatDate($0) } ?? NSNull(),
+                        "remaining_uses": lease.remainingUses.map { $0 as Any } ?? NSNull(),
+                        "used_count": lease.usedCount,
+                        "depth": lease.depth,
+                        "max_depth": lease.maxDepth,
+                        "holder_prefix": lease.holderDigestPrefix,
+                    ]
+                    if let proc = lease.callerProcess { dict["caller_process"] = proc }
+                    if let reason = lease.reason { dict["reason"] = reason }
+                    return dict
+                }
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "count": leases.count,
+                    "leases": items,
+                ]))
+            } else if leases.isEmpty {
+                output.writeStdout("No active capability leases.")
+            } else {
+                for lease in leases {
+                    let kind = lease.permanent
+                        ? "PERMANENT (no expiration, unlimited, used=\(lease.usedCount))"
+                        : "uses=\(lease.remainingUses ?? 0), expires=\(lease.expiresAt.map(Self.formatDate) ?? "none")"
+                    let proc = lease.callerProcess.map { " caller=\($0)" } ?? ""
+                    output.writeStdout("\(lease.leaseID.uuidString)  [\(kind)]  \(lease.scopeSummary)\(proc)")
+                }
             }
             return 0
 
@@ -2179,16 +2237,19 @@ public final class AppRunner {
             ))
             guard resp.ok, let lease = resp.leaseIssued else { return emitDaemonFailure(resp, jsonOutput: jsonOutput) }
             if jsonOutput {
+                let expiresAtValue: Any = lease.expiresAt.map { Self.formatDate($0) } ?? NSNull()
+                let remainingUsesValue: Any = lease.remainingUses.map { $0 as Any } ?? NSNull()
                 output.writeStdout(Self.encodeJSONLine([
                     "ok": true,
                     "lease_id": lease.leaseID.uuidString,
-                    "expires_at": Self.formatDate(lease.expiresAt),
-                    "remaining_uses": lease.remainingUses,
+                    "permanent": lease.permanent,
+                    "expires_at": expiresAtValue,
+                    "remaining_uses": remainingUsesValue,
                     "depth": lease.depth,
                     "scope": lease.scopeSummary,
                 ]))
             } else {
-                output.writeStdout("Delegated lease \(lease.leaseID.uuidString) (\(lease.remainingUses) use(s), depth=\(lease.depth))")
+                output.writeStdout("Delegated lease \(lease.leaseID.uuidString) (\(lease.remainingUses ?? 0) use(s), depth=\(lease.depth))")
             }
             return 0
 
@@ -2270,6 +2331,119 @@ public final class AppRunner {
             }
             return 0
         }
+    }
+
+    private func handleGate(_ sub: GateSubcommand) throws -> Int32 {
+        switch sub {
+        case let .list(jsonOutput):
+            guard let client = requireReachableDaemonClient(jsonOutput: jsonOutput) else {
+                return AgentExitCode.daemonUnavailable.rawValue
+            }
+            let resp = try client.send(IPCRequestEnvelope(method: .listHostGates))
+            guard resp.ok, let result = resp.hostGateListResult else {
+                return emitDaemonFailure(resp, jsonOutput: jsonOutput)
+            }
+            if jsonOutput {
+                output.writeStdout(Self.encodeJSONLine([
+                    "ok": true,
+                    "status": Self.encodeHostGateStatus(result.status),
+                    "pending_count": result.pendingGates.count,
+                    "pending_gates": result.pendingGates.map { Self.encodePendingHostGate($0) },
+                ]))
+            } else {
+                output.writeStdout("Xcode MCP permission: \(result.status.permissionState) (enabled=\(result.status.isEnabled), folders=\(result.status.permittedFolders.count), agents=\(result.status.permittedAgentsCount))")
+                for folder in result.status.permittedFolders {
+                    output.writeStdout("  permitted folder: \(folder)")
+                }
+                if result.pendingGates.isEmpty {
+                    output.writeStdout("Pending host gate requests: 0")
+                } else {
+                    output.writeStdout("Pending host gate requests: \(result.pendingGates.count)")
+                    for item in result.pendingGates {
+                        output.writeStdout("  \(item.requestID.uuidString)  \(item.action.displaySummary)  expires=\(Self.formatDate(item.expiresAt))")
+                    }
+                }
+            }
+            return 0
+
+        case let .request(action, reason, preferRemote, timeoutSeconds, adminKeyName, jsonOutput):
+            guard let client = requireReachableDaemonClient(jsonOutput: jsonOutput) else {
+                return AgentExitCode.daemonUnavailable.rawValue
+            }
+            let resp = try client.send(IPCRequestEnvelope(
+                method: .requestHostGate,
+                hostGateRequest: IPCHostGateRequest(
+                    action: action,
+                    reason: reason,
+                    workingDirectory: FileManager.default.currentDirectoryPath,
+                    allowRemoteUnlock: remoteSettings.allowRemoteIOSUnlock,
+                    preferRemoteUnlock: preferRemote,
+                    timeoutSeconds: timeoutSeconds,
+                    adminSecretKeyName: adminKeyName
+                )
+            ))
+            guard resp.ok, let result = resp.hostGateResult else {
+                return emitDaemonFailure(resp, jsonOutput: jsonOutput)
+            }
+            if jsonOutput {
+                var payload: [String: Any] = [
+                    "ok": true,
+                    "action": result.action.actionIdentifier,
+                    "scope_digest": result.action.scopeDigest,
+                    "already_satisfied": result.alreadySatisfied,
+                    "executed": result.executed,
+                    "verified": result.verified,
+                    "before_status": Self.encodeHostGateStatus(result.beforeStatus),
+                    "after_status": Self.encodeHostGateStatus(result.afterStatus),
+                    "redacted_output": result.redactedOutput,
+                ]
+                if let path = result.action.canonicalFolderPath {
+                    payload["canonical_folder_path"] = path
+                }
+                if let by = result.approvedBy {
+                    payload["approved_by"] = by.rawValue
+                }
+                if let dev = result.deviceName {
+                    payload["device_name"] = dev
+                }
+                output.writeStdout(Self.encodeJSONLine(payload))
+            } else if result.alreadySatisfied {
+                output.writeStdout("Host gate already satisfied: \(result.action.displaySummary)")
+            } else {
+                let by = result.approvedBy?.rawValue ?? "approved"
+                output.writeStdout("Host gate approved (\(by)) and verified: \(result.action.displaySummary)")
+            }
+            return 0
+        }
+    }
+
+    private static func encodeHostGateStatus(_ status: HostGateStatus) -> [String: Any] {
+        var dict: [String: Any] = [
+            "permission_state": status.permissionState,
+            "is_enabled": status.isEnabled,
+            "permitted_folders": status.permittedFolders,
+            "permitted_agents_count": status.permittedAgentsCount,
+            "captured_at": Self.formatDate(status.capturedAt),
+        ]
+        if let server = status.serverState {
+            dict["server_state"] = server
+        }
+        return dict
+    }
+
+    private static func encodePendingHostGate(_ item: PendingHostGateInfo) -> [String: Any] {
+        var dict: [String: Any] = [
+            "request_id": item.requestID.uuidString,
+            "action": item.action.actionIdentifier,
+            "scope_digest": item.scopeDigest,
+            "created_at": Self.formatDate(item.createdAt),
+            "expires_at": Self.formatDate(item.expiresAt),
+            "before_status": Self.encodeHostGateStatus(item.beforeStatus),
+        ]
+        if let path = item.action.canonicalFolderPath { dict["canonical_folder_path"] = path }
+        if let proc = item.callerProcess { dict["caller_process"] = proc }
+        if let reason = item.reason { dict["reason"] = reason }
+        return dict
     }
 
     private func handleDrop(_ sub: DropSubcommand) throws -> Int32 {

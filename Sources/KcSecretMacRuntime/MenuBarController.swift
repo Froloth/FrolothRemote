@@ -1,5 +1,6 @@
 #if os(macOS)
 import Foundation
+import KcSecretCrypto
 import KcSecretDomain
 import KcSecretProtocol
 import KcSecretStorage
@@ -33,6 +34,7 @@ public final class ApprovalQueueController: InteractiveApprovalHandler, @uncheck
         let item: PendingApprovalItem
         let semaphore: DispatchSemaphore
         var decision: ApprovalDecision?
+        var secretBytes: Data?
     }
 
     private let lock = NSLock()
@@ -68,29 +70,100 @@ public final class ApprovalQueueController: InteractiveApprovalHandler, @uncheck
     }
 
     public func requestInteractiveApproval(_ request: ApprovalRequest) -> ApprovalDecision {
+        var (decision, secretBytes) = requestInteractiveApprovalWithSecret(request)
+        if secretBytes != nil {
+            MemoryZeroizer.zeroize(&secretBytes!)
+        }
+        return decision
+    }
+
+    public func requestInteractiveApprovalWithSecret(
+        _ request: ApprovalRequest
+    ) -> (decision: ApprovalDecision, secretBytes: Data?) {
         let item = PendingApprovalItem(request: request)
         let semaphore = DispatchSemaphore(value: 0)
 
         lock.lock()
-        slots[item.id] = PendingSlot(item: item, semaphore: semaphore, decision: nil)
+        slots[item.id] = PendingSlot(item: item, semaphore: semaphore, decision: nil, secretBytes: nil)
         let snapshot = slots.values.map(\.item).sorted { $0.request.createdAt < $1.request.createdAt }
         lock.unlock()
 
         onQueueChanged?(snapshot)
 
-        let waitResult = semaphore.wait(timeout: .now() + timeoutSeconds)
+        let effectiveTimeout = min(timeoutSeconds, max(0.05, request.expiresAt.timeIntervalSinceNow))
+        let waitResult = semaphore.wait(timeout: .now() + effectiveTimeout)
 
         lock.lock()
-        let resolved = slots.removeValue(forKey: item.id)?.decision
+        var slot = slots.removeValue(forKey: item.id)
         let remaining = slots.values.map(\.item).sorted { $0.request.createdAt < $1.request.createdAt }
         lock.unlock()
 
         onQueueChanged?(remaining)
 
         if waitResult == .timedOut {
+            if slot?.secretBytes != nil {
+                MemoryZeroizer.zeroize(&slot!.secretBytes!)
+            }
+            return (.timedOut, nil)
+        }
+        let decision = slot?.decision ?? .denied(reason: "Approval dismissed.")
+        guard decision.isApproved else {
+            if slot?.secretBytes != nil {
+                MemoryZeroizer.zeroize(&slot!.secretBytes!)
+            }
+            return (decision, nil)
+        }
+        return (decision, slot?.secretBytes)
+    }
+
+    /// Resolves a pending ephemeral-secret request (such as a `.hostGate` admin password prompt)
+    /// directly in memory. Takes ownership of `secretBytes` and immediately zeroizes the caller's buffer.
+    @discardableResult
+    public func resolveWithSecret(requestID: UUID, secretBytes: inout Data) -> ApprovalDecision {
+        defer { MemoryZeroizer.zeroize(&secretBytes) }
+
+        guard !secretBytes.isEmpty else {
+            return .denied(reason: "Empty secret cannot be submitted.")
+        }
+
+        lock.lock()
+        guard let slot = slots[requestID] else {
+            lock.unlock()
             return .timedOut
         }
-        return resolved ?? .denied(reason: "Approval dismissed.")
+        let request = slot.item.request
+        lock.unlock()
+
+        guard request.requiresEphemeralSecretInput else {
+            return .denied(reason: "Request does not accept ephemeral secret submission.")
+        }
+
+        // For local host-gate admin password entry, PAM (`sudo -S -k`) verifies the submitted password
+        // directly; skip redundant LAContext double-prompting on non-Touch-ID Macs.
+        var ownedCopy = Data(secretBytes)
+        let decision: ApprovalDecision = .approved(
+            method: .localPasscode,
+            cacheEligible: false,
+            grantedAt: now(),
+            deviceName: nil
+        )
+
+        lock.lock()
+        if var activeSlot = slots[requestID] {
+            if activeSlot.secretBytes != nil {
+                MemoryZeroizer.zeroize(&activeSlot.secretBytes!)
+            }
+            activeSlot.decision = decision
+            activeSlot.secretBytes = ownedCopy
+            slots[requestID] = activeSlot
+            activeSlot.semaphore.signal()
+            lock.unlock()
+            return decision
+        } else {
+            lock.unlock()
+            MemoryZeroizer.zeroize(&ownedCopy)
+            return .timedOut
+        }
     }
 
     /// Resolves a pending approval card from the UI after verifying Touch ID / system password when approving.
@@ -141,6 +214,10 @@ public final class ApprovalQueueController: InteractiveApprovalHandler, @uncheck
     public func cancelPendingApproval(requestID: UUID) {
         lock.lock()
         if var activeSlot = slots[requestID] {
+            if activeSlot.secretBytes != nil {
+                MemoryZeroizer.zeroize(&activeSlot.secretBytes!)
+                activeSlot.secretBytes = nil
+            }
             activeSlot.decision = .denied(reason: "Resolved on another device.")
             slots[requestID] = activeSlot
             activeSlot.semaphore.signal()

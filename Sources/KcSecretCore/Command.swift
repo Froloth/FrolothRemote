@@ -162,8 +162,10 @@ public enum LeaseSubcommand: Equatable, Sendable {
         recipientDigest: String?,
         reason: String?,
         preferRemote: Bool,
+        permanent: Bool,
         jsonOutput: Bool
     )
+    case list(jsonOutput: Bool)
     case delegate(
         parentLeaseID: UUID,
         keys: [String],
@@ -215,6 +217,18 @@ public enum BridgeSubcommand: Equatable, Sendable {
     case enroll(vaultKeyName: String, service: String, account: String, itemClass: String, jsonOutput: Bool)
     case remove(vaultKeyName: String, jsonOutput: Bool)
     case syncDrift(jsonOutput: Bool)
+}
+
+public enum GateSubcommand: Equatable, Sendable {
+    case list(jsonOutput: Bool)
+    case request(
+        action: HostGateAction,
+        reason: String?,
+        preferRemote: Bool,
+        timeoutSeconds: Int,
+        adminKeyName: String?,
+        jsonOutput: Bool
+    )
 }
 
 public enum CLICommand: Equatable, Sendable {
@@ -293,6 +307,7 @@ public enum CLICommand: Equatable, Sendable {
     )
     case mcp
     case lease(LeaseSubcommand)
+    case gate(GateSubcommand)
     case drop(DropSubcommand)
     case bridge(BridgeSubcommand)
     case webLogin(WebLoginCommand)
@@ -331,6 +346,8 @@ public enum CLIParseError: Error, Equatable, CustomStringConvertible {
     case invalidDomain(String)
     case invalidHTTPMethod(String)
     case invalidKeyValuePair(option: String, value: String)
+    case conflictingOptions(String, String)
+    case invalidGateAction(String)
 
     public var exitCode: Int32 { 2 }
 
@@ -380,6 +397,10 @@ public enum CLIParseError: Error, Equatable, CustomStringConvertible {
             return "Invalid --method value '\(raw)'. Expected one of: GET, POST, PUT, PATCH, DELETE, HEAD."
         case let .invalidKeyValuePair(option, value):
             return "Invalid '\(option)' value '\(value)'. Expected 'KEY=VALUE' format."
+        case let .conflictingOptions(lhs, rhs):
+            return "Options '\(lhs)' and '\(rhs)' cannot be used together."
+        case let .invalidGateAction(raw):
+            return "Invalid --action value '\(raw)'. Expected one of: xcode-mcp-approve, xcode-mcp-allow-folder."
         }
     }
 }
@@ -397,11 +418,14 @@ public enum CLIParser {
       kc-secret set <KEY_NAME> [--gui] [--domain <HOST>] [--username <USER>] [--ttl <SEC>] [--once]
       kc-secret import-clipboard <KEY_NAME> [--prefix <PREFIX>] [--keep-clipboard] [--domain <HOST>] [--username <USER>] [--ttl <SEC>] [--once]
       kc-secret run [DELIVERY OPTIONS]... [--standalone-local] -- <COMMAND> [ARGS...]
-      kc-secret lease issue --keys <K1,K2> (--exec <PATH>... | --http-domain <HOST>...) [--allow-shell] [--uses <N>] [--ttl <SEC>] [--max-depth <N>] [--reason <TEXT>] [--json]
+      kc-secret lease issue --keys <K1,K2> (--exec <PATH>... | --http-domain <HOST>...) [--allow-shell] ([--uses <N>] [--ttl <SEC>] | --permanent) [--max-depth <N>] [--reason <TEXT>] [--json]
+      kc-secret lease list [--json]
       kc-secret lease delegate <PARENT_UUID> --keys <K1,...> (--exec <PATH>... | --http-domain <HOST>...) [--uses <N>] [--ttl <SEC>] [--to <DIGEST>] [--json]
       kc-secret lease revoke <UUID> [--json]
       kc-secret lease exec <UUID> [DELIVERY OPTIONS]... -- <COMMAND> [ARGS...]
       kc-secret lease http <UUID> --key <KEY> --domain <HOST> --url <URL> [--method <METHOD>] [--header-name <H>] [--raw-header] [--body <DATA>] [--json]
+      kc-secret gate list [--json]
+      kc-secret gate request --action <xcode-mcp-approve|xcode-mcp-allow-folder> [--path <DIR>] [--timeframe always|24h] [--reason <TEXT>] [--remote] [--timeout <SEC>] [--admin-key <KEY>] [--json]
       kc-secret drop create <KEY_NAME> [--mode link|peer] [--recipient-key <B64>] [--hint <TEXT>] [--ttl <SEC>] [--reason <TEXT>] [--json]
       kc-secret bridge (list | enroll --key <VAULT_KEY> --service <SVC> --account <ACCT> [--class genp|inet] | remove --key <VAULT_KEY> | sync-drift) [--json]
       kc-secret mcp
@@ -470,6 +494,8 @@ public enum CLIParser {
             return .mcp
         case "lease":
             return try parseLease(rest)
+        case "gate":
+            return try parseGate(rest)
         case "drop":
             return try parseDrop(rest)
         case "bridge":
@@ -1595,6 +1621,9 @@ public enum CLIParser {
             var httpPaths: [String] = []
             var maxUses = 1
             var ttlSeconds = 300
+            var usesSpecified = false
+            var ttlSpecified = false
+            var permanent = false
             var maxDepth = 0
             var recipientDigest: String?
             var reason: String?
@@ -1606,6 +1635,7 @@ public enum CLIParser {
                 switch arg {
                 case "--help", "-h": return .help
                 case "--allow-shell": allowShell = true; idx += 1
+                case "--permanent": permanent = true; idx += 1
                 case "--remote": preferRemote = true; idx += 1
                 case "--json": jsonOutput = true; idx += 1
                 case "--keys":
@@ -1629,10 +1659,10 @@ public enum CLIParser {
                     httpPaths.append(rest[idx + 1]); idx += 2
                 case "--uses":
                     guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
-                    maxUses = try parsePositiveInt(rest[idx + 1]); idx += 2
+                    maxUses = try parsePositiveInt(rest[idx + 1]); usesSpecified = true; idx += 2
                 case "--ttl":
                     guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
-                    ttlSeconds = try parsePositiveInt(rest[idx + 1]); idx += 2
+                    ttlSeconds = try parsePositiveInt(rest[idx + 1]); ttlSpecified = true; idx += 2
                 case "--max-depth":
                     guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
                     guard let val = Int(rest[idx + 1]), val >= 0 else { throw CLIParseError.unexpectedArgument(rest[idx + 1]) }
@@ -1646,6 +1676,12 @@ public enum CLIParser {
                 default:
                     throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
                 }
+            }
+            if permanent && usesSpecified {
+                throw CLIParseError.conflictingOptions("--permanent", "--uses")
+            }
+            if permanent && ttlSpecified {
+                throw CLIParseError.conflictingOptions("--permanent", "--ttl")
             }
             guard !keys.isEmpty else { throw CLIParseError.missingRequiredOption("--keys", subcommand: "lease issue") }
             var actions: [CapabilityActionKind] = []
@@ -1661,8 +1697,21 @@ public enum CLIParser {
                 recipientDigest: recipientDigest,
                 reason: reason,
                 preferRemote: preferRemote,
+                permanent: permanent,
                 jsonOutput: jsonOutput
             ))
+
+        case "list":
+            var jsonOutput = false
+            for arg in rest {
+                switch arg {
+                case "--help", "-h": return .help
+                case "--json": jsonOutput = true
+                default:
+                    throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
+                }
+            }
+            return .lease(.list(jsonOutput: jsonOutput))
 
         case "delegate":
             guard let idRaw = rest.first, let parentID = UUID(uuidString: idRaw) else {
@@ -1849,6 +1898,103 @@ public enum CLIParser {
 
         default:
             throw CLIParseError.unknownSubcommand("lease \(sub)")
+        }
+    }
+
+    private static func parseGate(_ args: [String]) throws -> CLICommand {
+        guard let sub = args.first else { throw CLIParseError.missingSubcommand }
+        if sub == "--help" || sub == "-h" { return .help }
+        let rest = Array(args.dropFirst())
+
+        switch sub {
+        case "list":
+            var jsonOutput = false
+            for arg in rest {
+                switch arg {
+                case "--help", "-h": return .help
+                case "--json": jsonOutput = true
+                default:
+                    throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
+                }
+            }
+            return .gate(.list(jsonOutput: jsonOutput))
+
+        case "request":
+            var actionRaw: String?
+            var folderPath: String?
+            var timeframe: HostGateTimeframe = .always
+            var reason: String?
+            var preferRemote = false
+            var timeoutSeconds = 95
+            var adminKeyName: String?
+            var jsonOutput = false
+            var idx = 0
+            while idx < rest.count {
+                let arg = rest[idx]
+                switch arg {
+                case "--help", "-h": return .help
+                case "--remote": preferRemote = true; idx += 1
+                case "--json": jsonOutput = true; idx += 1
+                case "--action":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    actionRaw = rest[idx + 1]; idx += 2
+                case "--path":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    folderPath = rest[idx + 1]; idx += 2
+                case "--timeframe":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    switch rest[idx + 1].lowercased() {
+                    case "always": timeframe = .always
+                    case "24h", "for-24-hours", "24-hours": timeframe = .for24Hours
+                    default: throw CLIParseError.unexpectedArgument(rest[idx + 1])
+                    }
+                    idx += 2
+                case "--reason":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    reason = rest[idx + 1]; idx += 2
+                case "--timeout":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    guard let val = Int(rest[idx + 1]), val > 0 else {
+                        throw CLIParseError.invalidTimeout(rest[idx + 1])
+                    }
+                    timeoutSeconds = val; idx += 2
+                case "--admin-key":
+                    guard idx + 1 < rest.count else { throw CLIParseError.missingOptionValue(arg) }
+                    try validateKey(rest[idx + 1])
+                    adminKeyName = rest[idx + 1]; idx += 2
+                default:
+                    throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
+                }
+            }
+            guard let raw = actionRaw else {
+                throw CLIParseError.missingRequiredOption("--action", subcommand: "gate request")
+            }
+            let action: HostGateAction
+            switch raw {
+            case "xcode-mcp-approve", "xcode_mcp_approve":
+                if folderPath != nil {
+                    throw CLIParseError.conflictingOptions("--action xcode-mcp-approve", "--path")
+                }
+                action = .xcodeMcpApprove
+            case "xcode-mcp-allow-folder", "xcode_mcp_allow_folder":
+                guard let path = folderPath, !path.isEmpty else {
+                    throw CLIParseError.missingRequiredOption("--path", subcommand: "gate request")
+                }
+                action = .xcodeMcpAllowFolder(canonicalFolderPath: path, timeframe: timeframe)
+            default:
+                throw CLIParseError.invalidGateAction(raw)
+            }
+            return .gate(.request(
+                action: action,
+                reason: reason,
+                preferRemote: preferRemote,
+                timeoutSeconds: timeoutSeconds,
+                adminKeyName: adminKeyName,
+                jsonOutput: jsonOutput
+            ))
+
+        default:
+            throw CLIParseError.unknownSubcommand("gate \(sub)")
         }
     }
 

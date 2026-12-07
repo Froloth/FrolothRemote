@@ -1,6 +1,7 @@
 #if os(macOS)
 import CoreGraphics
 import CryptoKit
+import Darwin
 import Foundation
 import KcSecretCrypto
 import KcSecretDomain
@@ -52,10 +53,15 @@ public struct MacScreenLockDetector: ScreenLockDetector {
 /// (e.g. `KCSecretMac` menu bar approval card with [Touch ID로 승인] / [5분간 허용] / [거절]).
 public protocol InteractiveApprovalHandler: Sendable {
     func requestInteractiveApproval(_ request: ApprovalRequest) -> ApprovalDecision
+    func requestInteractiveApprovalWithSecret(_ request: ApprovalRequest) -> (decision: ApprovalDecision, secretBytes: Data?)
     func cancelPendingApproval(requestID: UUID)
 }
 
 public extension InteractiveApprovalHandler {
+    func requestInteractiveApprovalWithSecret(_ request: ApprovalRequest) -> (decision: ApprovalDecision, secretBytes: Data?) {
+        (requestInteractiveApproval(request), nil)
+    }
+
     func cancelPendingApproval(requestID: UUID) {}
 }
 
@@ -114,6 +120,7 @@ public final class DaemonService: @unchecked Sendable {
     public let leaseRegistry: CapabilityLeaseRegistry
     public let loginBridgeStore: LoginKeychainBridgeStore?
     public let sealedDropService: SealedDropService
+    public let hostGateBroker: HostGateBroker
     public let processExecutor: (any ProcessExecutor)?
     public let webHTTPClient: any WebHTTPClient
     public let masterKeyringStore: (any MasterKeyringStore)?
@@ -122,6 +129,8 @@ public final class DaemonService: @unchecked Sendable {
     /// Invoked after a daemon request that may have mutated the vault (save/delete/migrate/remote entry).
     /// Callers MUST treat it as a hint and coalesce; it can fire on any thread.
     public let onVaultDidMutate: (@Sendable () -> Void)?
+    /// Invoked after active capability leases change (issue/delegate/revoke/lock).
+    public let onLeaseDidMutate: (@Sendable () -> Void)?
     /// Pins `authorize_action`, `consume_action` and `revoke_all_leases` to kernel-attested, Developer-ID-signed
     /// first-party callers. Ad-hoc signed or unknown peers are rejected before any approval UI is shown.
     public let privilegedActionPeerPolicy: @Sendable (IPCPeerContext) -> Bool
@@ -146,10 +155,13 @@ public final class DaemonService: @unchecked Sendable {
     private var revokeAllGeneration: UInt64 = 0
     private var revokeUIAppGeneration: UInt64 = 0
 
-    /// Maps an in-flight `authorize_action` IPC request ID to its `ApprovalRequest.id` so a client disconnect
-    /// can cancel the pending approval prompt. `disconnectedRequestIDs` records disconnects that were observed.
+    // Protected by generationLock. The disconnect marker lives across approval and process execution.
+    private var activeDisconnectableRequestIDs = Set<UUID>()
     private var inFlightApprovals: [UUID: UUID] = [:]
+    private var inFlightChildPIDs: [UUID: pid_t] = [:]
     private var disconnectedRequestIDs = Set<UUID>()
+    private let pendingHostGatesLock = NSLock()
+    private var pendingHostGates: [UUID: PendingHostGateInfo] = [:]
     private var unlocked: Bool
     private let now: @Sendable () -> Date
 
@@ -166,6 +178,7 @@ public final class DaemonService: @unchecked Sendable {
         leaseRegistry: CapabilityLeaseRegistry = CapabilityLeaseRegistry(),
         loginBridgeStore: LoginKeychainBridgeStore? = nil,
         sealedDropService: SealedDropService = SealedDropService(),
+        hostGateBroker: HostGateBroker = HostGateBroker(),
         processExecutor: (any ProcessExecutor)? = nil,
         webHTTPClient: any WebHTTPClient = URLSessionWebHTTPClient(),
         masterKeyringStore: (any MasterKeyringStore)? = nil,
@@ -175,9 +188,11 @@ public final class DaemonService: @unchecked Sendable {
         initiallyUnlocked: Bool = false,
         now: @escaping @Sendable () -> Date = { Date() },
         onVaultDidMutate: (@Sendable () -> Void)? = nil,
+        onLeaseDidMutate: (@Sendable () -> Void)? = nil,
         privilegedActionPeerPolicy: @escaping @Sendable (IPCPeerContext) -> Bool = DaemonService.defaultPrivilegedActionPeerPolicy
     ) {
         self.onVaultDidMutate = onVaultDidMutate
+        self.onLeaseDidMutate = onLeaseDidMutate
         self.privilegedActionPeerPolicy = privilegedActionPeerPolicy
         self.store = store
         self.auditLog = auditLog
@@ -191,6 +206,7 @@ public final class DaemonService: @unchecked Sendable {
         self.leaseRegistry = leaseRegistry
         self.loginBridgeStore = loginBridgeStore
         self.sealedDropService = sealedDropService
+        self.hostGateBroker = hostGateBroker
         self.processExecutor = processExecutor
         self.webHTTPClient = webHTTPClient
         self.masterKeyringStore = masterKeyringStore
@@ -227,8 +243,9 @@ public final class DaemonService: @unchecked Sendable {
         if !value {
             bumpGenerations(all: true)
             cache.invalidate()
-            leaseRegistry.revokeAll(reason: "daemon_locked")
+            leaseRegistry.revokeAll(reason: "daemon_locked", includePermanent: false)
             masterKeyringStore?.evictCachedKeys()
+            notifyLeaseMutated()
         }
     }
 
@@ -237,7 +254,23 @@ public final class DaemonService: @unchecked Sendable {
         onVaultDidMutate?()
     }
 
+    private func notifyLeaseMutated() {
+        onLeaseDidMutate?()
+    }
+
     public func handle(_ request: IPCRequestEnvelope, peer: IPCPeerContext) -> IPCResponseEnvelope {
+        let tracksDisconnect = Self.tracksClientDisconnect(for: request.method)
+        if tracksDisconnect {
+            generationLock.withLock { _ = activeDisconnectableRequestIDs.insert(request.id) }
+        }
+        defer {
+            if tracksDisconnect {
+                generationLock.withLock {
+                    activeDisconnectableRequestIDs.remove(request.id)
+                    disconnectedRequestIDs.remove(request.id)
+                }
+            }
+        }
         switch request.method {
         case .ping:
             return IPCResponseEnvelope(id: request.id, ok: true, exitCode: .ok)
@@ -329,6 +362,9 @@ public final class DaemonService: @unchecked Sendable {
                 )
             }
             return handleIssueLease(requestID: request.id, req: req, peer: peer)
+
+        case .listLeases:
+            return handleListLeases(requestID: request.id, peer: peer)
 
         case .delegateLease:
             guard let req = request.leaseDelegate else {
@@ -464,6 +500,21 @@ public final class DaemonService: @unchecked Sendable {
                 req: request.revokeAllLeases ?? IPCRevokeAllLeasesRequest(),
                 peer: peer
             )
+
+        case .listHostGates:
+            return handleListHostGates(requestID: request.id, peer: peer)
+
+        case .requestHostGate:
+            guard let req = request.hostGateRequest else {
+                return .failure(
+                    id: request.id,
+                    exitCode: .invalidUsage,
+                    errorCode: .invalidUsage,
+                    message: "Missing request_host_gate payload.",
+                    nextAction: "Run 'kc-secret gate request --action <xcode-mcp-approve|xcode-mcp-allow-folder> [--path <dir>]'."
+                )
+            }
+            return handleRequestHostGate(requestID: request.id, req: req, peer: peer)
         }
     }
 
@@ -521,14 +572,28 @@ public final class DaemonService: @unchecked Sendable {
         return (revokeAllGeneration, revokeUIAppGeneration)
     }
 
-    /// Called by the IPC server when a client disconnects before its response was written.
-    /// Cancels a pending interactive / remote approval for an in-flight `authorize_action`.
+    private static func tracksClientDisconnect(for method: IPCMethod) -> Bool {
+        switch method {
+        case .authorizeAction, .runWithBroker, .execWithLease, .requestHostGate: true
+        default: false
+        }
+    }
+
+    /// Cancels the request's pending approval or child process when the IPC client disconnects.
     public func handleClientDisconnect(_ request: IPCRequestEnvelope) {
-        guard request.method == .authorizeAction else { return }
+        guard Self.tracksClientDisconnect(for: request.method) else { return }
         generationLock.lock()
-        if disconnectedRequestIDs.count > 256 { disconnectedRequestIDs.removeAll() }
-        disconnectedRequestIDs.insert(request.id)
+        if disconnectedRequestIDs.count > 256 {
+            disconnectedRequestIDs.formIntersection(activeDisconnectableRequestIDs)
+        }
+        guard disconnectedRequestIDs.insert(request.id).inserted else {
+            generationLock.unlock()
+            return
+        }
         let approvalID = inFlightApprovals[request.id]
+        if let pid = inFlightChildPIDs[request.id] {
+            terminateChildLocked(requestID: request.id, pid: pid)
+        }
         generationLock.unlock()
         if let approvalID {
             interactiveApproval?.cancelPendingApproval(requestID: approvalID)
@@ -536,18 +601,48 @@ public final class DaemonService: @unchecked Sendable {
         }
     }
 
+    private func registerInFlightChild(requestID: UUID, pid: pid_t) {
+        generationLock.withLock {
+            inFlightChildPIDs[requestID] = pid
+            if disconnectedRequestIDs.contains(requestID) {
+                terminateChildLocked(requestID: requestID, pid: pid)
+            }
+        }
+    }
+
+    private func clearInFlightChild(requestID: UUID) {
+        generationLock.withLock { inFlightChildPIDs[requestID] = nil }
+    }
+
+    private func terminateChildLocked(requestID: UUID, pid: pid_t) {
+        guard Darwin.kill(pid, SIGTERM) == 0 else { return }
+        DispatchQueue.global().asyncAfter(deadline: .now() + .seconds(2)) { [weak self] in
+            guard let self else { return }
+            generationLock.withLock {
+                if inFlightChildPIDs[requestID] == pid {
+                    _ = Darwin.kill(pid, SIGKILL)
+                }
+            }
+        }
+    }
+
+    private func clientDisconnected(requestID: UUID) -> Bool {
+        generationLock.withLock { disconnectedRequestIDs.contains(requestID) }
+    }
+
     private func registerInFlightApproval(requestID: UUID, approvalID: UUID) -> Bool {
         generationLock.lock()
         defer { generationLock.unlock() }
+        guard !disconnectedRequestIDs.contains(requestID) else { return false }
         inFlightApprovals[requestID] = approvalID
-        return !disconnectedRequestIDs.contains(requestID)
+        return true
     }
 
     private func finishInFlightApproval(requestID: UUID) -> Bool {
         generationLock.lock()
         defer { generationLock.unlock() }
         inFlightApprovals[requestID] = nil
-        return disconnectedRequestIDs.remove(requestID) != nil
+        return disconnectedRequestIDs.contains(requestID)
     }
 
     private func rejectUnauthorizedPeer(requestID: UUID, method: String, peer: IPCPeerContext) -> IPCResponseEnvelope {
@@ -724,6 +819,7 @@ public final class DaemonService: @unchecked Sendable {
                 authMethod: method,
                 deviceName: deviceName
             ))
+            notifyLeaseMutated()
             return IPCResponseEnvelope(
                 id: requestID,
                 ok: true,
@@ -734,8 +830,8 @@ public final class DaemonService: @unchecked Sendable {
                     subject: subject,
                     operation: operation,
                     parametersDigest: parametersDigest,
-                    expiresAt: record.expiresAt,
-                    remainingUses: record.remainingUses,
+                    expiresAt: record.expiresAt ?? currentTime,
+                    remainingUses: record.remainingUses ?? 0,
                     authMethod: method.rawValue,
                     approvedByDevice: deviceName
                 ),
@@ -811,8 +907,8 @@ public final class DaemonService: @unchecked Sendable {
                 exitCode: .ok,
                 actionConsumed: IPCActionConsumedResult(
                     leaseId: record.id,
-                    remainingUses: record.remainingUses,
-                    expiresAt: record.expiresAt
+                    remainingUses: record.remainingUses ?? 0,
+                    expiresAt: record.expiresAt ?? now()
                 )
             )
         } catch let err as CapabilityLeaseError {
@@ -839,9 +935,10 @@ public final class DaemonService: @unchecked Sendable {
         if req.uiOnly {
             revoked = leaseRegistry.revokeUIAppLeases(reason: reason, now: now())
         } else {
-            revoked = leaseRegistry.revokeAll(reason: reason, now: now())
+            revoked = leaseRegistry.revokeAll(reason: reason, now: now(), includePermanent: true)
             cache.invalidate()
         }
+        notifyLeaseMutated()
         auditLog.record(AuditEntry(
             timestamp: now(),
             action: "revoke_all_leases",
@@ -1128,6 +1225,9 @@ public final class DaemonService: @unchecked Sendable {
                 authLevel: requiredLevel
             )
         ]
+        guard registerInFlightApproval(requestID: requestID, approvalID: approvalReq.id) else {
+            return brokerExecutionDisconnectedResponse(requestID: requestID, events: events)
+        }
 
         // Zero-Key-When-Locked path: when Mac is locked & HybridApprovalOrchestrator is present,
         // unwrap ONLY the requested item DEKs via ephemeral X25519 + HPKE from the winning Apple device.
@@ -1155,7 +1255,7 @@ public final class DaemonService: @unchecked Sendable {
                 }
             } else {
                 do {
-                    let lockedRes = try orchestrator.resolveLockedSecretsViaHPKE(
+                    let lockedRes = try trackingLockedApproval(orchestrator, requestID: requestID).resolveLockedSecretsViaHPKE(
                         keys: scan.uniqueKeys,
                         vault: vault,
                         action: "run_with_broker",
@@ -1180,6 +1280,9 @@ public final class DaemonService: @unchecked Sendable {
             decision = evaluateApproval(request: approvalReq, now: currentTime)
         }
 
+        guard !finishInFlightApproval(requestID: requestID) else {
+            return brokerExecutionDisconnectedResponse(requestID: requestID, events: events)
+        }
         guard case let .approved(method, _, _, deviceName) = decision else {
             return makeApprovalFailureResponse(
                 requestID: requestID,
@@ -1203,12 +1306,14 @@ public final class DaemonService: @unchecked Sendable {
 
         do {
             let execResult = try executeWithSecretBindings(
+                requestID: requestID,
                 uniqueKeys: scan.uniqueKeys,
                 envBindings: req.envBindings,
                 fdBindings: req.fdBindings,
                 stdinKey: req.stdinKey,
                 command: req.command,
                 arguments: req.arguments,
+                workingDirectory: req.workingDirectory,
                 approvedBy: method,
                 deviceName: deviceName,
                 preResolvedSecrets: hpkePreResolved
@@ -1237,6 +1342,8 @@ public final class DaemonService: @unchecked Sendable {
                 execResult: execResult,
                 events: events
             )
+        } catch is BrokerClientDisconnected {
+            return brokerExecutionDisconnectedResponse(requestID: requestID, events: events)
         } catch let missing as BrokerMissingKeyError {
             return .failure(
                 id: requestID,
@@ -1274,17 +1381,63 @@ public final class DaemonService: @unchecked Sendable {
         let keyName: String
     }
 
+    private struct BrokerClientDisconnected: Error {}
+
+    private func brokerExecutionDisconnectedResponse(
+        requestID: UUID,
+        events: [ApprovalEventPayload] = []
+    ) -> IPCResponseEnvelope {
+        .failure(
+            id: requestID,
+            exitCode: .approvalDenied,
+            errorCode: .approvalDenied,
+            message: "Client disconnected before broker execution.",
+            nextAction: "Retry the command if it is still needed.",
+            events: events
+        )
+    }
+
+    private func trackingLockedApproval(
+        _ orchestrator: HybridApprovalOrchestrator,
+        requestID: UUID
+    ) -> HybridApprovalOrchestrator {
+        // HPKE creates its own approval ID. Track it when the shared arbiter can cancel it.
+        HybridApprovalOrchestrator(
+            arbiter: orchestrator.arbiter,
+            pairedDevices: orchestrator.pairedDevicesProvider,
+            cloudKitRelay: orchestrator.cloudKitRelay,
+            swiftailDispatcher: { envelope in
+                let approvalID = envelope.request.id
+                guard self.registerInFlightApproval(requestID: requestID, approvalID: approvalID) else {
+                    orchestrator.cancelPending(requestID: approvalID)
+                    return
+                }
+                orchestrator.swiftailDispatcher?(envelope)
+            },
+            swiftailDismisser: orchestrator.swiftailDismisser,
+            requesterDeviceID: orchestrator.requesterDeviceID,
+            pollInterval: orchestrator.pollInterval,
+            defaultTimeoutSeconds: orchestrator.defaultTimeoutSeconds,
+            cloudKitRelayProvider: orchestrator.cloudKitRelayProvider
+        )
+    }
+
     private func executeWithSecretBindings(
+        requestID: UUID,
         uniqueKeys: [String],
         envBindings: [IPCEnvBinding],
         fdBindings: [IPCFDBinding],
         stdinKey: String?,
         command: String,
         arguments: [String],
+        workingDirectory: String?,
         approvedBy: ApprovalAuthMethod?,
         deviceName: String?,
         preResolvedSecrets: [String: String]? = nil
     ) throws -> IPCExecWithLeaseResult {
+        defer { clearInFlightChild(requestID: requestID) }
+        guard !clientDisconnected(requestID: requestID) else { throw BrokerClientDisconnected() }
+
         var resolved: [String: String] = [:]
         for key in uniqueKeys {
             if let pre = preResolvedSecrets?[key] {
@@ -1313,8 +1466,26 @@ public final class DaemonService: @unchecked Sendable {
             stdinSecret: stdinSecret
         )
 
+        guard !clientDisconnected(requestID: requestID) else { throw BrokerClientDisconnected() }
+
+        func execute(_ executor: RedactingProcessExecutor) throws -> Int32 {
+            try executor.execute(
+                command: command,
+                arguments: arguments,
+                delivery: delivery,
+                workingDirectory: workingDirectory,
+                onSpawn: { self.registerInFlightChild(requestID: requestID, pid: $0) },
+                beforeReap: { self.clearInFlightChild(requestID: requestID) }
+            )
+        }
+
         if let processExecutor {
-            let exitCode = try processExecutor.execute(command: command, arguments: arguments, delivery: delivery)
+            let exitCode: Int32
+            if let redactingExecutor = processExecutor as? RedactingProcessExecutor {
+                exitCode = try execute(redactingExecutor)
+            } else {
+                exitCode = try processExecutor.execute(command: command, arguments: arguments, delivery: delivery)
+            }
             return IPCExecWithLeaseResult(
                 childExitCode: exitCode,
                 redactedStdout: "",
@@ -1330,7 +1501,7 @@ public final class DaemonService: @unchecked Sendable {
             writeStdoutData: { chunk in stdoutBuf.append(chunk) },
             writeStderrData: { chunk in stderrBuf.append(chunk) }
         )
-        let exitCode = try redactingExec.execute(command: command, arguments: arguments, delivery: delivery)
+        let exitCode = try execute(redactingExec)
         return IPCExecWithLeaseResult(
             childExitCode: exitCode,
             redactedStdout: stdoutBuf.stringValue(),
@@ -1338,6 +1509,739 @@ public final class DaemonService: @unchecked Sendable {
             approvedBy: approvedBy,
             deviceName: deviceName
         )
+    }
+
+    // MARK: - Host Permission Gates (Xcode MCP / Zeroized Sudo)
+
+    public func currentPendingHostGates() -> [PendingHostGateInfo] {
+        pendingHostGatesLock.lock()
+        defer { pendingHostGatesLock.unlock() }
+        return pendingHostGates.values.sorted { $0.createdAt > $1.createdAt }
+    }
+
+    private func handleListHostGates(
+        requestID: UUID,
+        peer: IPCPeerContext
+    ) -> IPCResponseEnvelope {
+        do {
+            let status = try hostGateBroker.inspectStatus()
+            let pending = currentPendingHostGates()
+            return IPCResponseEnvelope(
+                id: requestID,
+                ok: true,
+                exitCode: .ok,
+                hostGateListResult: IPCHostGateListResult(status: status, pendingGates: pending)
+            )
+        } catch let error as HostGateBrokerError {
+            return .failure(
+                id: requestID,
+                exitCode: .generalError,
+                errorCode: .internalError,
+                message: error.description,
+                nextAction: "Verify Xcode command-line tools ('/usr/bin/xcrun mcp-server status')."
+            )
+        } catch {
+            return .failure(
+                id: requestID,
+                exitCode: .generalError,
+                errorCode: .internalError,
+                message: String(describing: error),
+                nextAction: "Verify Xcode command-line tools."
+            )
+        }
+    }
+
+    private func handleRequestHostGate(
+        requestID: UUID,
+        req: IPCHostGateRequest,
+        peer: IPCPeerContext
+    ) -> IPCResponseEnvelope {
+        let canonicalAction: HostGateAction
+        do {
+            canonicalAction = try hostGateBroker.validateAction(req.action)
+        } catch let err as HostGateValidationError {
+            return .failure(
+                id: requestID,
+                exitCode: .invalidUsage,
+                errorCode: .invalidUsage,
+                message: err.description,
+                nextAction: "Pass an existing non-system directory path without traversal segments."
+            )
+        } catch {
+            return .failure(
+                id: requestID,
+                exitCode: .invalidUsage,
+                errorCode: .invalidUsage,
+                message: String(describing: error),
+                nextAction: "Check host gate action arguments."
+            )
+        }
+
+        let beforeStatus: HostGateStatus
+        do {
+            beforeStatus = try hostGateBroker.inspectStatus()
+        } catch let err as HostGateBrokerError {
+            return .failure(
+                id: requestID,
+                exitCode: .generalError,
+                errorCode: .internalError,
+                message: err.description,
+                nextAction: "Verify '/usr/bin/xcrun mcp-server status' works locally."
+            )
+        } catch {
+            return .failure(
+                id: requestID,
+                exitCode: .generalError,
+                errorCode: .internalError,
+                message: String(describing: error),
+                nextAction: "Verify '/usr/bin/xcrun mcp-server status'."
+            )
+        }
+
+        if beforeStatus.isSatisfied(for: canonicalAction) {
+            auditLog.record(AuditEntry(
+                timestamp: now(),
+                action: "host_gate",
+                keys: [],
+                callerProcess: peer.processName,
+                commandSummary: canonicalAction.displaySummary,
+                outcome: .approved,
+                detail: "already_satisfied"
+            ))
+            return IPCResponseEnvelope(
+                id: requestID,
+                ok: true,
+                exitCode: .ok,
+                hostGateResult: IPCHostGateResult(
+                    action: canonicalAction,
+                    alreadySatisfied: true,
+                    executed: false,
+                    verified: true,
+                    beforeStatus: beforeStatus,
+                    afterStatus: beforeStatus
+                )
+            )
+        }
+
+        let explicitAdminKey = (req.adminSecretKeyName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
+            $0.isEmpty ? nil : $0
+        }
+        let currentTime = now()
+        let currentSettings = currentSettings()
+        let boundedTimeout = TimeInterval(max(15, min(req.timeoutSeconds, 180)))
+        let stateSummary = "현재 상태: permission=\(beforeStatus.permissionState), permitted_folders=\(beforeStatus.permittedFolders.count)"
+        let targetDetail = canonicalAction.canonicalFolderPath.map { "대상 경로: \($0)" } ?? "대상: Xcode MCP 권한 활성화"
+        let callerReason = req.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let orchestrator = remoteChannel as? HybridApprovalOrchestrator
+
+        // Default mode: ephemeral zero-storage admin password delivery (remote E2EE or local SecureField).
+        // Only uses a pre-stored Vault key when the caller explicitly opts in via `--admin-key` / `adminSecretKeyName`.
+        if let adminKeyName = explicitAdminKey {
+            return handleVaultKeyHostGate(
+                requestID: requestID,
+                req: req,
+                peer: peer,
+                canonicalAction: canonicalAction,
+                beforeStatus: beforeStatus,
+                adminKeyName: adminKeyName,
+                currentTime: currentTime,
+                currentSettings: currentSettings,
+                boundedTimeout: boundedTimeout,
+                targetDetail: targetDetail,
+                stateSummary: stateSummary,
+                callerReason: callerReason,
+                orchestrator: orchestrator
+            )
+        }
+
+        guard !clientDisconnected(requestID: requestID) else {
+            return brokerExecutionDisconnectedResponse(requestID: requestID)
+        }
+
+        let effectiveReason = [
+            "[호스트 권한 게이트 · .strict 1회 E2EE 관리자 암호 전달]",
+            targetDetail,
+            stateSummary,
+            callerReason.isEmpty ? nil : "사유: \(callerReason)",
+        ].compactMap { $0 }.joined(separator: " | ")
+
+        let macEphemeralPrivate = E2EEChannelCrypto.generateKeyPair()
+        let approvalReq = ApprovalRequest(
+            keys: [],
+            action: ApprovalActionKind.hostGate.rawValue,
+            reason: effectiveReason,
+            commandSummary: canonicalAction.displaySummary,
+            callerProcess: peer.processName,
+            callerIdentityDigest: peer.identityDigest,
+            workingDirectory: req.workingDirectory,
+            requiredAuthLevel: .strict,
+            allowRemoteUnlock: req.allowRemoteUnlock && currentSettings.allowRemoteIOSUnlock,
+            preferRemoteUnlock: req.preferRemoteUnlock,
+            requesterDeviceID: orchestrator?.requesterDeviceID,
+            macEphemeralPublicKey: macEphemeralPrivate.publicKey.rawRepresentation,
+            leaseScopeDigest: canonicalAction.scopeDigest,
+            allowWatchHighRiskApprovals: false,
+            createdAt: currentTime,
+            timeoutSeconds: boundedTimeout
+        )
+
+        let pendingInfo = PendingHostGateInfo(
+            requestID: approvalReq.id,
+            action: canonicalAction,
+            scopeDigest: canonicalAction.scopeDigest,
+            callerProcess: peer.processName,
+            reason: req.reason,
+            createdAt: approvalReq.createdAt,
+            expiresAt: approvalReq.expiresAt,
+            beforeStatus: beforeStatus
+        )
+        pendingHostGatesLock.withLock { pendingHostGates[approvalReq.id] = pendingInfo }
+        defer { pendingHostGatesLock.withLock { _ = pendingHostGates.removeValue(forKey: approvalReq.id) } }
+
+        guard registerInFlightApproval(requestID: requestID, approvalID: approvalReq.id) else {
+            return brokerExecutionDisconnectedResponse(requestID: requestID)
+        }
+        defer { _ = finishInFlightApproval(requestID: requestID) }
+
+        var events: [ApprovalEventPayload] = [
+            ApprovalEventPayload(
+                event: .pending,
+                requestID: approvalReq.id,
+                keys: [],
+                action: ApprovalActionKind.hostGate.rawValue,
+                commandSummary: canonicalAction.displaySummary,
+                authLevel: .strict
+            )
+        ]
+
+        var (decision, localSecretBytes, remoteSignedResponse) = evaluateEphemeralSecretApproval(
+            request: approvalReq,
+            timeoutSeconds: boundedTimeout
+        )
+        defer {
+            if localSecretBytes != nil {
+                MemoryZeroizer.zeroize(&localSecretBytes!)
+            }
+        }
+
+        guard !clientDisconnected(requestID: requestID) else {
+            return brokerExecutionDisconnectedResponse(requestID: requestID, events: events)
+        }
+
+        guard case let .approved(method, _, _, deviceName) = decision else {
+            return makeApprovalFailureResponse(
+                requestID: requestID,
+                approvalReq: approvalReq,
+                decision: decision,
+                actionLabel: ApprovalActionKind.hostGate.rawValue,
+                peer: peer,
+                events: &events
+            )
+        }
+
+        var passwordBytes = Data()
+        defer { MemoryZeroizer.zeroize(&passwordBytes) }
+
+        if let localBytes = localSecretBytes, !localBytes.isEmpty {
+            passwordBytes = localBytes
+            MemoryZeroizer.zeroize(&localSecretBytes!)
+            localSecretBytes = nil
+        } else if let sealedBox = remoteSignedResponse?.encryptedSecret {
+            do {
+                passwordBytes = try EphemeralSecretHandoffCodec.openBytes(
+                    sealedBox,
+                    recipientPrivateKey: macEphemeralPrivate,
+                    requestID: approvalReq.id,
+                    allowLegacyRawUTF8: false
+                )
+            } catch {
+                return .failure(
+                    id: requestID,
+                    exitCode: .approvalDenied,
+                    errorCode: .approvalDenied,
+                    message: "Failed to decrypt remote E2EE admin password payload.",
+                    nextAction: "Retry host gate approval from a paired iPhone, iPad, or Mac.",
+                    events: events
+                )
+            }
+        } else {
+            return makeApprovalFailureResponse(
+                requestID: requestID,
+                approvalReq: approvalReq,
+                decision: .denied(reason: "Approval response did not include an ephemeral admin password."),
+                actionLabel: ApprovalActionKind.hostGate.rawValue,
+                peer: peer,
+                events: &events
+            )
+        }
+
+        guard !passwordBytes.isEmpty else {
+            return makeApprovalFailureResponse(
+                requestID: requestID,
+                approvalReq: approvalReq,
+                decision: .denied(reason: "Submitted admin password was empty."),
+                actionLabel: ApprovalActionKind.hostGate.rawValue,
+                peer: peer,
+                events: &events
+            )
+        }
+
+        events.append(ApprovalEventPayload(
+            event: .granted,
+            requestID: approvalReq.id,
+            keys: [],
+            commandSummary: canonicalAction.displaySummary,
+            authLevel: .strict,
+            method: method,
+            deviceName: deviceName
+        ))
+
+        return executeApprovedHostGate(
+            requestID: requestID,
+            peer: peer,
+            canonicalAction: canonicalAction,
+            beforeStatus: beforeStatus,
+            auditKeys: [],
+            method: method,
+            deviceName: deviceName,
+            passwordBytes: &passwordBytes,
+            events: events
+        )
+    }
+
+    private func handleVaultKeyHostGate(
+        requestID: UUID,
+        req: IPCHostGateRequest,
+        peer: IPCPeerContext,
+        canonicalAction: HostGateAction,
+        beforeStatus: HostGateStatus,
+        adminKeyName: String,
+        currentTime: Date,
+        currentSettings: RemoteSecuritySettings,
+        boundedTimeout: TimeInterval,
+        targetDetail: String,
+        stateSummary: String,
+        callerReason: String,
+        orchestrator: HybridApprovalOrchestrator?
+    ) -> IPCResponseEnvelope {
+        let scan: MetadataScanResult
+        do {
+            scan = try scanMetadata(keys: [adminKeyName], asOf: currentTime)
+        } catch {
+            return .failure(
+                id: requestID,
+                exitCode: .generalError,
+                errorCode: .internalError,
+                message: String(describing: error),
+                keys: [adminKeyName],
+                nextAction: "Run 'kc-secret doctor --json'."
+            )
+        }
+
+        if !scan.expiredKeys.isEmpty {
+            return .failure(
+                id: requestID,
+                exitCode: .secretExpired,
+                errorCode: .secretExpired,
+                message: "Admin secret key expired: \(adminKeyName)",
+                keys: [adminKeyName],
+                nextAction: "Omit --admin-key for ephemeral remote password delivery, or update '\(adminKeyName)'."
+            )
+        }
+        if !scan.missingKeys.isEmpty {
+            return .failure(
+                id: requestID,
+                exitCode: .missingSecret,
+                errorCode: .missingSecret,
+                message: "Admin secret key '\(adminKeyName)' is not stored in the encrypted vault.",
+                keys: [adminKeyName],
+                nextAction: "Omit --admin-key to enter the admin password ephemerally on Mac/iPhone/iPad, or run 'kc-secret request \(adminKeyName) --gui'."
+            )
+        }
+
+        guard !clientDisconnected(requestID: requestID) else {
+            return brokerExecutionDisconnectedResponse(requestID: requestID)
+        }
+
+        let effectiveReason = [
+            "[호스트 권한 게이트 · .strict 1회 승인]",
+            targetDetail,
+            stateSummary,
+            callerReason.isEmpty ? nil : "사유: \(callerReason)",
+        ].compactMap { $0 }.joined(separator: " | ")
+
+        let approvalReq = ApprovalRequest(
+            keys: [adminKeyName],
+            action: ApprovalActionKind.hostGate.rawValue,
+            reason: effectiveReason,
+            commandSummary: canonicalAction.displaySummary,
+            callerProcess: peer.processName,
+            callerIdentityDigest: peer.identityDigest,
+            workingDirectory: req.workingDirectory,
+            requiredAuthLevel: .strict,
+            allowRemoteUnlock: req.allowRemoteUnlock && currentSettings.allowRemoteIOSUnlock,
+            preferRemoteUnlock: req.preferRemoteUnlock,
+            requesterDeviceID: orchestrator?.requesterDeviceID,
+            leaseScopeDigest: canonicalAction.scopeDigest,
+            allowWatchHighRiskApprovals: currentSettings.allowWatchHighRiskApprovals,
+            createdAt: currentTime,
+            timeoutSeconds: boundedTimeout
+        )
+
+        let pendingInfo = PendingHostGateInfo(
+            requestID: approvalReq.id,
+            action: canonicalAction,
+            scopeDigest: canonicalAction.scopeDigest,
+            callerProcess: peer.processName,
+            reason: req.reason,
+            createdAt: approvalReq.createdAt,
+            expiresAt: approvalReq.expiresAt,
+            beforeStatus: beforeStatus
+        )
+        pendingHostGatesLock.withLock { pendingHostGates[approvalReq.id] = pendingInfo }
+        defer { pendingHostGatesLock.withLock { _ = pendingHostGates.removeValue(forKey: approvalReq.id) } }
+
+        guard registerInFlightApproval(requestID: requestID, approvalID: approvalReq.id) else {
+            return brokerExecutionDisconnectedResponse(requestID: requestID)
+        }
+        defer { _ = finishInFlightApproval(requestID: requestID) }
+
+        var events: [ApprovalEventPayload] = [
+            ApprovalEventPayload(
+                event: .pending,
+                requestID: approvalReq.id,
+                keys: [adminKeyName],
+                action: ApprovalActionKind.hostGate.rawValue,
+                commandSummary: canonicalAction.displaySummary,
+                authLevel: .strict
+            )
+        ]
+
+        let decision: ApprovalDecision
+        var hpkePreResolved: [String: String]?
+        if !isUnlocked(),
+           req.allowRemoteUnlock,
+           currentSettings.allowRemoteIOSUnlock,
+           let orchestrator,
+           orchestrator.isAvailable,
+           let vaultStore = resolveEncryptedVaultStore() {
+            let missingDEKs = missingVaultDEKKeys(for: [adminKeyName], in: vaultStore)
+            if !missingDEKs.isEmpty {
+                decision = evaluateApproval(request: approvalReq, now: currentTime)
+            } else {
+                do {
+                    let lockedRes = try orchestrator.resolveLockedSecretsViaHPKE(
+                        keys: [adminKeyName],
+                        vault: vaultStore,
+                        action: ApprovalActionKind.hostGate.rawValue,
+                        reason: effectiveReason,
+                        commandSummary: canonicalAction.displaySummary,
+                        callerProcess: peer.processName,
+                        callerIdentityDigest: peer.identityDigest,
+                        workingDirectory: req.workingDirectory,
+                        requiredAuthLevel: .strict,
+                        leaseScopeDigest: canonicalAction.scopeDigest,
+                        allowWatchHighRiskApprovals: currentSettings.allowWatchHighRiskApprovals,
+                        timeoutSeconds: boundedTimeout
+                    )
+                    decision = lockedRes.decision
+                    if !lockedRes.secrets.isEmpty {
+                        hpkePreResolved = lockedRes.secrets
+                    }
+                } catch {
+                    decision = .unavailable("Locked-Mac HPKE host gate approval failed: \(error.localizedDescription)")
+                }
+            }
+        } else {
+            decision = evaluateApproval(request: approvalReq, now: currentTime)
+        }
+
+        guard !clientDisconnected(requestID: requestID) else {
+            return brokerExecutionDisconnectedResponse(requestID: requestID, events: events)
+        }
+
+        guard case let .approved(method, _, _, deviceName) = decision else {
+            return makeApprovalFailureResponse(
+                requestID: requestID,
+                approvalReq: approvalReq,
+                decision: decision,
+                actionLabel: ApprovalActionKind.hostGate.rawValue,
+                peer: peer,
+                events: &events
+            )
+        }
+
+        events.append(ApprovalEventPayload(
+            event: .granted,
+            requestID: approvalReq.id,
+            keys: [adminKeyName],
+            commandSummary: canonicalAction.displaySummary,
+            authLevel: .strict,
+            method: method,
+            deviceName: deviceName
+        ))
+
+        do {
+            let secretOpt: String?
+            if let pre = hpkePreResolved?[adminKeyName] {
+                secretOpt = pre
+            } else {
+                secretOpt = try store.get(name: adminKeyName)
+            }
+            guard let secret = secretOpt, !secret.isEmpty else {
+                return .failure(
+                    id: requestID,
+                    exitCode: .missingSecret,
+                    errorCode: .missingSecret,
+                    message: "Admin secret key not found: \(adminKeyName)",
+                    keys: [adminKeyName],
+                    nextAction: "Omit --admin-key for ephemeral remote delivery or store '\(adminKeyName)'.",
+                    events: events
+                )
+            }
+
+            var passwordBytes = Data(secret.utf8)
+            defer { MemoryZeroizer.zeroize(&passwordBytes) }
+            return executeApprovedHostGate(
+                requestID: requestID,
+                peer: peer,
+                canonicalAction: canonicalAction,
+                beforeStatus: beforeStatus,
+                auditKeys: [adminKeyName],
+                method: method,
+                deviceName: deviceName,
+                passwordBytes: &passwordBytes,
+                events: events
+            )
+        } catch {
+            return .failure(
+                id: requestID,
+                exitCode: .generalError,
+                errorCode: .internalError,
+                message: String(describing: error),
+                keys: [adminKeyName],
+                nextAction: "Retry host gate approval.",
+                events: events
+            )
+        }
+    }
+
+    private func executeApprovedHostGate(
+        requestID: UUID,
+        peer: IPCPeerContext,
+        canonicalAction: HostGateAction,
+        beforeStatus: HostGateStatus,
+        auditKeys: [String],
+        method: ApprovalAuthMethod,
+        deviceName: String?,
+        passwordBytes: inout Data,
+        events: [ApprovalEventPayload]
+    ) -> IPCResponseEnvelope {
+        defer { MemoryZeroizer.zeroize(&passwordBytes) }
+        do {
+            let executed = try hostGateBroker.executeApproved(
+                action: canonicalAction,
+                adminPasswordBytes: &passwordBytes
+            )
+
+            auditLog.record(AuditEntry(
+                timestamp: now(),
+                action: ApprovalActionKind.hostGate.rawValue,
+                keys: auditKeys,
+                callerProcess: peer.processName,
+                commandSummary: canonicalAction.displaySummary,
+                outcome: executed.verified ? .approved : .denied,
+                authMethod: method,
+                deviceName: deviceName,
+                detail: "verified=\(executed.verified)"
+            ))
+
+            guard executed.verified else {
+                return .failure(
+                    id: requestID,
+                    exitCode: .generalError,
+                    errorCode: .internalError,
+                    message: HostGateBrokerError.postVerificationFailed(action: canonicalAction.actionIdentifier).description,
+                    keys: auditKeys,
+                    nextAction: "Inspect '/usr/bin/xcrun mcp-server status' on the host Mac.",
+                    events: events
+                )
+            }
+
+            return IPCResponseEnvelope(
+                id: requestID,
+                ok: true,
+                exitCode: .ok,
+                hostGateResult: IPCHostGateResult(
+                    action: canonicalAction,
+                    alreadySatisfied: false,
+                    executed: true,
+                    verified: executed.verified,
+                    beforeStatus: beforeStatus,
+                    afterStatus: executed.afterStatus,
+                    approvedBy: method,
+                    deviceName: deviceName,
+                    redactedOutput: executed.redactedOutput
+                ),
+                events: events
+            )
+        } catch let err as HostGateBrokerError {
+            auditLog.record(AuditEntry(
+                timestamp: now(),
+                action: ApprovalActionKind.hostGate.rawValue,
+                keys: auditKeys,
+                callerProcess: peer.processName,
+                commandSummary: canonicalAction.displaySummary,
+                outcome: .denied,
+                authMethod: method,
+                deviceName: deviceName,
+                detail: err.description
+            ))
+            let exitCode: AgentExitCode = (err == .sudoAuthenticationFailed || err == .emptyAdminPassword || err == .invalidAdminPassword)
+                ? .approvalDenied : .generalError
+            let errorCode: AgentErrorCode = (exitCode == .approvalDenied) ? .approvalDenied : .internalError
+            let nextAction = (err == .sudoAuthenticationFailed)
+                ? "The submitted Mac admin password was rejected by sudo. Re-run the host gate request and enter the correct admin password."
+                : "Verify sudoers access and retry host gate approval."
+            return .failure(
+                id: requestID,
+                exitCode: exitCode,
+                errorCode: errorCode,
+                message: err.description,
+                keys: auditKeys,
+                nextAction: nextAction,
+                events: events
+            )
+        } catch {
+            return .failure(
+                id: requestID,
+                exitCode: .generalError,
+                errorCode: .internalError,
+                message: String(describing: error),
+                keys: auditKeys,
+                nextAction: "Retry host gate approval.",
+                events: events
+            )
+        }
+    }
+
+    /// Evaluates an ephemeral-secret approval request (zero Vault access). Races local `SecureField`
+    /// entry and remote `HybridApprovalOrchestrator` when both are available, and strictly zeroizes
+    /// any losing local buffer.
+    private func evaluateEphemeralSecretApproval(
+        request: ApprovalRequest,
+        timeoutSeconds: TimeInterval
+    ) -> (decision: ApprovalDecision, localSecretBytes: Data?, remoteResponse: SignedRemoteApprovalResponse?) {
+        let orchestrator = remoteChannel as? HybridApprovalOrchestrator
+        let remoteReady = request.allowRemoteUnlock
+            && currentSettings().allowRemoteIOSUnlock
+            && (orchestrator?.isAvailable ?? false)
+
+        if request.preferRemoteUnlock || screenLockDetector.isScreenLocked() || interactiveApproval == nil {
+            if remoteReady, let orchestrator {
+                if let result = try? orchestrator.requestApprovalWithSignedResponse(request, timeoutSeconds: timeoutSeconds) {
+                    return (result.decision, nil, result.response)
+                }
+            }
+            let reason = request.preferRemoteUnlock
+                ? "Remote host gate approval was requested (--remote), but no paired iPhone/iPad/Mac approval channel is available."
+                : "No local UI or paired remote device is available to submit the one-time admin password."
+            return (.unavailable(reason), nil, nil)
+        }
+
+        guard let interactiveApproval else {
+            return (.unavailable("Interactive approval handler unavailable."), nil, nil)
+        }
+
+        if remoteReady, let orchestrator {
+            return raceLocalAndRemoteApprovalWithPayload(
+                request: request,
+                interactiveApproval: interactiveApproval,
+                orchestrator: orchestrator,
+                timeoutSeconds: timeoutSeconds
+            )
+        }
+
+        let local = interactiveApproval.requestInteractiveApprovalWithSecret(request)
+        return (local.decision, local.secretBytes, nil)
+    }
+
+    private func raceLocalAndRemoteApprovalWithPayload(
+        request: ApprovalRequest,
+        interactiveApproval: any InteractiveApprovalHandler,
+        orchestrator: HybridApprovalOrchestrator,
+        timeoutSeconds: TimeInterval
+    ) -> (decision: ApprovalDecision, localSecretBytes: Data?, remoteResponse: SignedRemoteApprovalResponse?) {
+        final class RaceState: @unchecked Sendable {
+            let lock = NSLock()
+            var winner: (ApprovalDecision, Data?, SignedRemoteApprovalResponse?)?
+            var fallback: ApprovalDecision?
+            var completedCount = 0
+        }
+        let state = RaceState()
+        let sem = DispatchSemaphore(value: 0)
+        let reqID = request.id
+
+        let finish: @Sendable (ApprovalDecision, Data?, SignedRemoteApprovalResponse?, Bool) -> Void = {
+            decision, localSecret, remoteResp, fromLocal in
+            var mutableLocal = localSecret
+            var shouldSignal = false
+            var cancelOther = false
+
+            state.lock.lock()
+            state.completedCount += 1
+            if state.winner == nil {
+                switch decision {
+                case .approved, .denied:
+                    state.winner = (decision, mutableLocal, remoteResp)
+                    mutableLocal = nil
+                    shouldSignal = true
+                    cancelOther = true
+                case .timedOut, .unavailable:
+                    if state.fallback == nil {
+                        state.fallback = decision
+                    }
+                    if state.completedCount >= 2 {
+                        state.winner = (state.fallback ?? decision, nil, nil)
+                        shouldSignal = true
+                    }
+                }
+            }
+            state.lock.unlock()
+
+            // Immediately zeroize any losing local secret buffer so it never lingers in memory.
+            if mutableLocal != nil {
+                MemoryZeroizer.zeroize(&mutableLocal!)
+            }
+
+            if cancelOther {
+                if fromLocal {
+                    orchestrator.cancelPending(requestID: reqID)
+                } else {
+                    interactiveApproval.cancelPendingApproval(requestID: reqID)
+                }
+            }
+            if shouldSignal {
+                sem.signal()
+            }
+        }
+
+        DispatchQueue.global(qos: .userInitiated).async {
+            let local = interactiveApproval.requestInteractiveApprovalWithSecret(request)
+            finish(local.decision, local.secretBytes, nil, true)
+        }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let remote = (try? orchestrator.requestApprovalWithSignedResponse(request, timeoutSeconds: timeoutSeconds))
+                ?? (.unavailable("Remote approval channel failed."), nil)
+            finish(remote.decision, nil, remote.response, false)
+        }
+
+        sem.wait()
+        state.lock.lock()
+        let resolved = state.winner ?? (.timedOut, nil, nil)
+        state.winner = nil
+        state.lock.unlock()
+        return resolved
     }
 
     // MARK: - Capability Lease Handlers
@@ -1399,14 +2303,32 @@ public final class DaemonService: @unchecked Sendable {
             }
             return false
         }
-        let requiredLevel: SecretAuthLevel = (scan.requiresStrict || includesShellExec) ? .strict : .standard
+        let requiredLevel: SecretAuthLevel = (req.permanent || scan.requiresStrict || includesShellExec) ? .strict : .standard
         let currentSettings = currentSettings()
         let scopeDesc = req.allowedActions.map(\.summaryDescription).joined(separator: ";")
-        let leaseScopeDigest = "\(scopeDesc)|uses=\(req.maxUses)|ttl=\(req.ttlSeconds)|depth=\(req.maxDepth)"
-        let cmdSummary = "lease(\(scopeDesc),uses=\(req.maxUses),ttl=\(req.ttlSeconds)s,depth=\(req.maxDepth))"
-        let effectiveReason: String? = includesShellExec
-            ? ("[HIGH-RISK SHELL/INTERPRETER LEASE] " + (req.reason ?? ""))
-            : req.reason
+        let leaseScopeDigest: String
+        let cmdSummary: String
+        if req.permanent {
+            leaseScopeDigest = "\(scopeDesc)|permanent=true|uses=unlimited|ttl=none|depth=\(req.maxDepth)"
+            cmdSummary = "영구 리스 · 만료 없음 · 횟수 제한 없음 | lease(\(scopeDesc),permanent=true,depth=\(req.maxDepth))"
+        } else {
+            leaseScopeDigest = "\(scopeDesc)|uses=\(req.maxUses)|ttl=\(req.ttlSeconds)|depth=\(req.maxDepth)"
+            cmdSummary = "lease(\(scopeDesc),uses=\(req.maxUses),ttl=\(req.ttlSeconds)s,depth=\(req.maxDepth))"
+        }
+        var reasonPrefixes: [String] = []
+        if req.permanent {
+            reasonPrefixes.append("[영구 리스 · 만료 없음 · 횟수 제한 없음]")
+        }
+        if includesShellExec {
+            reasonPrefixes.append("[HIGH-RISK SHELL/INTERPRETER LEASE]")
+        }
+        let effectiveReason: String?
+        if reasonPrefixes.isEmpty {
+            effectiveReason = req.reason
+        } else {
+            let base = req.reason?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            effectiveReason = base.isEmpty ? reasonPrefixes.joined(separator: " ") : "\(reasonPrefixes.joined(separator: " ")) \(base)"
+        }
 
         let approvalReq = ApprovalRequest(
             keys: scan.uniqueKeys,
@@ -1465,8 +2387,12 @@ public final class DaemonService: @unchecked Sendable {
                 holderDigest: req.recipientDigest ?? peer.identityDigest,
                 maxUses: req.maxUses,
                 ttlSeconds: req.ttlSeconds,
-                maxDepth: req.maxDepth
+                maxDepth: req.maxDepth,
+                permanent: req.permanent,
+                callerProcess: peer.processName,
+                reason: req.reason
             )
+            notifyLeaseMutated()
             auditLog.record(AuditEntry(
                 timestamp: now(),
                 action: "issue_lease",
@@ -1475,7 +2401,8 @@ public final class DaemonService: @unchecked Sendable {
                 commandSummary: record.id.uuidString,
                 outcome: .approved,
                 authMethod: method,
-                deviceName: deviceName
+                deviceName: deviceName,
+                detail: record.isPermanent ? "permanent=true" : nil
             ))
             return IPCResponseEnvelope(
                 id: requestID,
@@ -1485,6 +2412,7 @@ public final class DaemonService: @unchecked Sendable {
                     leaseID: record.id,
                     expiresAt: record.expiresAt,
                     remainingUses: record.remainingUses,
+                    permanent: record.isPermanent,
                     maxDepth: record.maxDepth,
                     depth: record.depth,
                     scopeSummary: record.scopeSummary,
@@ -1548,6 +2476,7 @@ public final class DaemonService: @unchecked Sendable {
                 commandSummary: "parent=\(req.parentLeaseID.uuidString)->child=\(child.id.uuidString)",
                 outcome: .approved
             ))
+            notifyLeaseMutated()
             return IPCResponseEnvelope(
                 id: requestID,
                 ok: true,
@@ -1556,6 +2485,7 @@ public final class DaemonService: @unchecked Sendable {
                     leaseID: child.id,
                     expiresAt: child.expiresAt,
                     remainingUses: child.remainingUses,
+                    permanent: child.isPermanent,
                     maxDepth: child.maxDepth,
                     depth: child.depth,
                     scopeSummary: child.scopeSummary,
@@ -1576,6 +2506,35 @@ public final class DaemonService: @unchecked Sendable {
         }
     }
 
+    private func handleListLeases(
+        requestID: UUID,
+        peer: IPCPeerContext
+    ) -> IPCResponseEnvelope {
+        let summaries = leaseRegistry.activeLeases().map { rec in
+            IPCLeaseSummary(
+                leaseID: rec.id,
+                keys: rec.allowedKeys.sorted(),
+                scopeSummary: rec.scopeSummary,
+                permanent: rec.isPermanent,
+                createdAt: rec.createdAt,
+                expiresAt: rec.expiresAt,
+                remainingUses: rec.remainingUses,
+                usedCount: rec.usedCount,
+                depth: rec.depth,
+                maxDepth: rec.maxDepth,
+                callerProcess: rec.callerProcess,
+                reason: rec.reason,
+                holderDigestPrefix: String(rec.holderDigest.prefix(12))
+            )
+        }
+        return IPCResponseEnvelope(
+            id: requestID,
+            ok: true,
+            exitCode: .ok,
+            leases: summaries
+        )
+    }
+
     private func handleRevokeLease(
         requestID: UUID,
         req: IPCLeaseRevokeRequest,
@@ -1583,6 +2542,7 @@ public final class DaemonService: @unchecked Sendable {
     ) -> IPCResponseEnvelope {
         do {
             let revokedIDs = try leaseRegistry.revokeLease(leaseID: req.leaseID, callerDigest: peer.identityDigest)
+            notifyLeaseMutated()
             auditLog.record(AuditEntry(
                 timestamp: now(),
                 action: "revoke_lease",
@@ -1592,6 +2552,73 @@ public final class DaemonService: @unchecked Sendable {
                 outcome: .approved
             ))
             return IPCResponseEnvelope(id: requestID, ok: true, exitCode: .ok)
+        } catch CapabilityLeaseError.callerIdentityMismatch {
+            // Another process (e.g. the human owner's terminal) requested revoking a lease held by a different caller.
+            // Require explicit .strict owner approval before revoking a lease held by another caller lineage.
+            let target = leaseRegistry.lease(id: req.leaseID)
+            let currentTime = now()
+            let currentSettings = currentSettings()
+            let targetLabel = target?.isPermanent == true ? "영구 리스" : "활성 리스"
+            let approvalReq = ApprovalRequest(
+                keys: target.map { $0.allowedKeys.sorted() } ?? [],
+                action: "revoke_lease",
+                reason: "다른 프로세스가 보유한 \(targetLabel) 폐기 승인",
+                commandSummary: "\(targetLabel) 폐기 (\(req.leaseID.uuidString))",
+                callerProcess: peer.processName,
+                callerIdentityDigest: peer.identityDigest,
+                requiredAuthLevel: .strict,
+                allowRemoteUnlock: currentSettings.allowRemoteIOSUnlock,
+                preferRemoteUnlock: false,
+                allowWatchHighRiskApprovals: currentSettings.allowWatchHighRiskApprovals,
+                createdAt: currentTime
+            )
+            var events: [ApprovalEventPayload] = [
+                ApprovalEventPayload(
+                    event: .pending,
+                    requestID: approvalReq.id,
+                    keys: approvalReq.keys,
+                    action: "revoke_lease",
+                    commandSummary: approvalReq.commandSummary,
+                    authLevel: .strict
+                )
+            ]
+            let decision = evaluateApproval(request: approvalReq, now: currentTime)
+            guard case let .approved(method, _, _, deviceName) = decision else {
+                return makeApprovalFailureResponse(
+                    requestID: requestID,
+                    approvalReq: approvalReq,
+                    decision: decision,
+                    actionLabel: "revoke_lease",
+                    peer: peer,
+                    events: &events
+                )
+            }
+            do {
+                let revokedIDs = try leaseRegistry.revokeLease(leaseID: req.leaseID, callerDigest: nil, reason: "owner_revoked_via_cli")
+                notifyLeaseMutated()
+                auditLog.record(AuditEntry(
+                    timestamp: now(),
+                    action: "revoke_lease",
+                    keys: approvalReq.keys,
+                    callerProcess: peer.processName,
+                    commandSummary: "revoked=\(revokedIDs.count) root=\(req.leaseID.uuidString)",
+                    outcome: .approved,
+                    authMethod: method,
+                    deviceName: deviceName,
+                    detail: "owner_override"
+                ))
+                return IPCResponseEnvelope(id: requestID, ok: true, exitCode: .ok, events: events)
+            } catch let err as CapabilityLeaseError {
+                return leaseFailureResponse(requestID: requestID, error: err, keys: approvalReq.keys)
+            } catch {
+                return .failure(
+                    id: requestID,
+                    exitCode: .generalError,
+                    errorCode: .internalError,
+                    message: String(describing: error),
+                    nextAction: "Verify leaseID."
+                )
+            }
         } catch let err as CapabilityLeaseError {
             return leaseFailureResponse(requestID: requestID, error: err, keys: [])
         } catch {
@@ -1625,6 +2652,10 @@ public final class DaemonService: @unchecked Sendable {
             )
         }
 
+        guard !clientDisconnected(requestID: requestID) else {
+            return brokerExecutionDisconnectedResponse(requestID: requestID)
+        }
+
         do {
             _ = try leaseRegistry.consumeForExecution(
                 leaseID: req.leaseID,
@@ -1647,12 +2678,14 @@ public final class DaemonService: @unchecked Sendable {
 
         do {
             let execResult = try executeWithSecretBindings(
+                requestID: requestID,
                 uniqueKeys: uniqueKeys,
                 envBindings: req.envBindings,
                 fdBindings: req.fdBindings,
                 stdinKey: req.stdinKey,
                 command: req.command,
                 arguments: req.arguments,
+                workingDirectory: req.workingDirectory,
                 approvedBy: .cachedSession,
                 deviceName: nil
             )
@@ -1670,6 +2703,8 @@ public final class DaemonService: @unchecked Sendable {
                 exitCode: .ok,
                 execResult: execResult
             )
+        } catch is BrokerClientDisconnected {
+            return brokerExecutionDisconnectedResponse(requestID: requestID)
         } catch let missing as BrokerMissingKeyError {
             return .failure(
                 id: requestID,
@@ -2410,11 +3445,11 @@ public final class DaemonService: @unchecked Sendable {
                     )
                 }
 
-                var secretData = try E2EEChannelCrypto.openFromPeer(
+                var secretData = try EphemeralSecretHandoffCodec.openBytes(
                     sealedBox,
                     recipientPrivateKey: macEphemeralPrivate,
-                    contextInfo: Data("kc-secret-ios-handoff-v3".utf8),
-                    aad: Data(approvalReq.id.uuidString.utf8)
+                    requestID: approvalReq.id,
+                    allowLegacyRawUTF8: true
                 )
                 defer { MemoryZeroizer.zeroize(&secretData) }
                 guard let remoteSecret = String(data: secretData, encoding: .utf8), !remoteSecret.isEmpty else {

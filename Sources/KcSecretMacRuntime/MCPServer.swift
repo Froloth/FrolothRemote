@@ -263,6 +263,7 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
             let keys = try requiredStringArray(arguments, key: "keys")
             let rawActions = arguments["allowedActions"] as? [[String: Any]] ?? []
             let actions = try parseActions(rawActions)
+            let permanent = arguments["permanent"] as? Bool ?? false
             let req = IPCLeaseIssueRequest(
                 keys: keys,
                 allowedActions: actions,
@@ -273,7 +274,8 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
                 reason: arguments["reason"] as? String,
                 workingDirectory: arguments["workingDirectory"] as? String,
                 allowRemoteUnlock: arguments["allowRemoteUnlock"] as? Bool ?? true,
-                preferRemoteUnlock: arguments["preferRemoteUnlock"] as? Bool ?? false
+                preferRemoteUnlock: arguments["preferRemoteUnlock"] as? Bool ?? false,
+                permanent: permanent
             )
             let response = try sendOrThrow(IPCRequestEnvelope(method: .issueLease, leaseIssue: req))
             guard let lease = response.leaseIssued else {
@@ -400,16 +402,113 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
             if let dev = drop.deviceName { out["deviceName"] = dev }
             return out
 
+        case "list_pending_host_gates":
+            let response = try sendOrThrow(IPCRequestEnvelope(method: .listHostGates))
+            guard let list = response.hostGateListResult else {
+                throw MCPToolFailure(code: "invalid_response", message: "Missing hostGateListResult from daemon.", nextAction: nil)
+            }
+            return [
+                "status": encodeHostGateStatus(list.status),
+                "pendingCount": list.pendingGates.count,
+                "pendingGates": list.pendingGates.map { encodePendingHostGate($0) },
+            ]
+
+        case "request_host_gate_approval":
+            let actionRaw = try requiredString(arguments, key: "action")
+            let action: HostGateAction
+            switch actionRaw {
+            case "xcode-mcp-approve", "xcode_mcp_approve":
+                if let p = arguments["path"] as? String, !p.isEmpty {
+                    throw MCPToolFailure(code: "invalid_usage", message: "Action 'xcode-mcp-approve' does not accept 'path'.", nextAction: nil)
+                }
+                action = .xcodeMcpApprove
+            case "xcode-mcp-allow-folder", "xcode_mcp_allow_folder":
+                let path = try requiredString(arguments, key: "path")
+                let timeframe: HostGateTimeframe
+                if let tfRaw = arguments["timeframe"] as? String {
+                    switch tfRaw.lowercased() {
+                    case "always": timeframe = .always
+                    case "24h", "for-24-hours", "24-hours": timeframe = .for24Hours
+                    default:
+                        throw MCPToolFailure(code: "invalid_usage", message: "Invalid timeframe '\(tfRaw)'. Expected 'always' or '24h'.", nextAction: nil)
+                    }
+                } else {
+                    timeframe = .always
+                }
+                action = .xcodeMcpAllowFolder(canonicalFolderPath: path, timeframe: timeframe)
+            default:
+                throw MCPToolFailure(
+                    code: "invalid_usage",
+                    message: "Unsupported host gate action '\(actionRaw)'. Expected 'xcode-mcp-approve' or 'xcode-mcp-allow-folder'.",
+                    nextAction: nil
+                )
+            }
+            let req = IPCHostGateRequest(
+                action: action,
+                reason: arguments["reason"] as? String,
+                workingDirectory: arguments["workingDirectory"] as? String,
+                allowRemoteUnlock: arguments["allowRemoteUnlock"] as? Bool ?? true,
+                preferRemoteUnlock: arguments["preferRemoteUnlock"] as? Bool ?? false,
+                timeoutSeconds: arguments["timeoutSeconds"] as? Int ?? 95,
+                adminSecretKeyName: arguments["adminSecretKeyName"] as? String
+            )
+            let response = try sendOrThrow(IPCRequestEnvelope(method: .requestHostGate, hostGateRequest: req))
+            guard let gateRes = response.hostGateResult else {
+                throw MCPToolFailure(code: "invalid_response", message: "Missing hostGateResult from daemon.", nextAction: nil)
+            }
+            var out: [String: Any] = [
+                "action": gateRes.action.actionIdentifier,
+                "scopeDigest": gateRes.action.scopeDigest,
+                "alreadySatisfied": gateRes.alreadySatisfied,
+                "executed": gateRes.executed,
+                "verified": gateRes.verified,
+                "beforeStatus": encodeHostGateStatus(gateRes.beforeStatus),
+                "afterStatus": encodeHostGateStatus(gateRes.afterStatus),
+                "redactedOutput": gateRes.redactedOutput,
+            ]
+            if let path = gateRes.action.canonicalFolderPath { out["canonicalFolderPath"] = path }
+            if let by = gateRes.approvedBy { out["approvedBy"] = by.rawValue }
+            if let dev = gateRes.deviceName { out["deviceName"] = dev }
+            return out
+
         default:
             throw MCPToolFailure(code: "unknown_tool", message: "Unknown MCP tool: \(name)", nextAction: nil)
         }
     }
 
+    private func encodeHostGateStatus(_ status: HostGateStatus) -> [String: Any] {
+        var dict: [String: Any] = [
+            "permissionState": status.permissionState,
+            "isEnabled": status.isEnabled,
+            "permittedFolders": status.permittedFolders,
+            "permittedAgentsCount": status.permittedAgentsCount,
+            "capturedAt": ISO8601DateFormatter().string(from: status.capturedAt),
+        ]
+        if let server = status.serverState { dict["serverState"] = server }
+        return dict
+    }
+
+    private func encodePendingHostGate(_ item: PendingHostGateInfo) -> [String: Any] {
+        var dict: [String: Any] = [
+            "requestID": item.requestID.uuidString,
+            "action": item.action.actionIdentifier,
+            "scopeDigest": item.scopeDigest,
+            "createdAt": ISO8601DateFormatter().string(from: item.createdAt),
+            "expiresAt": ISO8601DateFormatter().string(from: item.expiresAt),
+            "beforeStatus": encodeHostGateStatus(item.beforeStatus),
+        ]
+        if let path = item.action.canonicalFolderPath { dict["canonicalFolderPath"] = path }
+        if let proc = item.callerProcess { dict["callerProcess"] = proc }
+        if let reason = item.reason { dict["reason"] = reason }
+        return dict
+    }
+
     private func encodeLeaseResult(_ lease: IPCLeaseIssuedResult) -> [String: Any] {
         var dict: [String: Any] = [
             "leaseID": lease.leaseID.uuidString,
-            "expiresAt": ISO8601DateFormatter().string(from: lease.expiresAt),
-            "remainingUses": lease.remainingUses,
+            "permanent": lease.permanent,
+            "expiresAt": lease.expiresAt.map { ISO8601DateFormatter().string(from: $0) } ?? NSNull(),
+            "remainingUses": lease.remainingUses.map { $0 as Any } ?? NSNull(),
             "maxDepth": lease.maxDepth,
             "depth": lease.depth,
             "scopeSummary": lease.scopeSummary,
@@ -513,7 +612,7 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
         ],
         [
             "name": "request_lease",
-            "description": "Request an owner-approved opaque Capability Lease for brokered execution or HTTP proxy use.",
+            "description": "Request an owner-approved opaque Capability Lease for brokered execution or HTTP proxy use. Set permanent=true for a standing lease with no expiration and unlimited uses (always requires strict explicit owner approval).",
             "inputSchema": [
                 "type": "object",
                 "properties": [
@@ -521,6 +620,7 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
                     "allowedActions": ["type": "array", "items": ["type": "object"]],
                     "maxUses": ["type": "integer"],
                     "ttlSeconds": ["type": "integer"],
+                    "permanent": ["type": "boolean"],
                     "maxDepth": ["type": "integer"],
                     "reason": ["type": "string"],
                 ],
@@ -599,6 +699,30 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
                     "reason": ["type": "string"],
                 ],
                 "required": ["keyName"],
+            ],
+        ],
+        [
+            "name": "list_pending_host_gates",
+            "description": "Inspect current unprivileged Xcode MCP host gate status and list any pending out-of-band host gate approval requests. Never returns plaintext secrets.",
+            "inputSchema": ["type": "object", "properties": [:]],
+        ],
+        [
+            "name": "request_host_gate_approval",
+            "description": "Request strict out-of-band owner approval to execute a closed typed host permission gate (xcode-mcp-approve or xcode-mcp-allow-folder) inside KCSecretMac with zeroized sudo -S -k -p \"\".",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "action": ["type": "string", "enum": ["xcode-mcp-approve", "xcode-mcp-allow-folder"]],
+                    "path": ["type": "string", "description": "Required absolute existing directory path for xcode-mcp-allow-folder."],
+                    "timeframe": ["type": "string", "enum": ["always", "24h"], "description": "Permission duration for xcode-mcp-allow-folder (default: always)."],
+                    "reason": ["type": "string"],
+                    "workingDirectory": ["type": "string"],
+                    "allowRemoteUnlock": ["type": "boolean"],
+                    "preferRemoteUnlock": ["type": "boolean"],
+                    "timeoutSeconds": ["type": "integer"],
+                    "adminSecretKeyName": ["type": "string"],
+                ],
+                "required": ["action"],
             ],
         ],
     ]

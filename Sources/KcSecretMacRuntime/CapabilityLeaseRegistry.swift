@@ -113,23 +113,27 @@ public enum CapabilityLeaseError: Error, Equatable, CustomStringConvertible {
     }
 }
 
-public struct CapabilityLeaseRecord: Sendable {
+public struct CapabilityLeaseRecord: Sendable, Identifiable {
     public let id: UUID
     public let rootLeaseID: UUID
     public let parentLeaseID: UUID?
     public let holderDigest: String
     public let allowedKeys: Set<String>
     public let allowedActions: [CapabilityActionKind]
-    public var remainingUses: Int
-    public let initialUses: Int
+    public let isPermanent: Bool
+    public var remainingUses: Int?
+    public let initialUses: Int?
+    public var usedCount: Int
     public let depth: Int
     public let maxDepth: Int
     public let createdAt: Date
-    public let expiresAt: Date
-    public let monotonicDeadline: ContinuousClock.Instant
+    public let expiresAt: Date?
+    public let monotonicDeadline: ContinuousClock.Instant?
     public var revokedAt: Date?
     public var revocationReason: String?
     public var childLeaseIDs: [UUID]
+    public let callerProcess: String?
+    public let reason: String?
 
     public var scopeSummary: String {
         let keysDesc = allowedKeys.sorted().joined(separator: ",")
@@ -138,20 +142,65 @@ public struct CapabilityLeaseRecord: Sendable {
     }
 }
 
-/// Thread-safe in-memory Capability Lease broker matching the `CapabilityLease.tla` specification:
-/// atomic parent budget debit on delegation, monotonic TTL enforcement, and cascading subtree revocation.
+/// Thread-safe Capability Lease broker matching the `CapabilityLease.tla` specification:
+/// atomic parent budget debit on delegation, monotonic TTL enforcement, cascading subtree revocation,
+/// and encrypted/integrity-protected persistence for explicitly approved permanent (standing) leases.
 public final class CapabilityLeaseRegistry: @unchecked Sendable {
     private let lock = NSLock()
     private let nowWall: @Sendable () -> Date
     private let nowMonotonic: @Sendable () -> ContinuousClock.Instant
+    private let persistence: (any PermanentLeaseStoring)?
     private var leases: [UUID: CapabilityLeaseRecord] = [:]
+    public private(set) var persistenceLoadError: String?
 
     public init(
         nowWall: @escaping @Sendable () -> Date = { Date() },
-        nowMonotonic: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now }
+        nowMonotonic: @escaping @Sendable () -> ContinuousClock.Instant = { ContinuousClock.now },
+        persistence: (any PermanentLeaseStoring)? = nil
     ) {
         self.nowWall = nowWall
         self.nowMonotonic = nowMonotonic
+        self.persistence = persistence
+        if let persistence {
+            do {
+                let persisted = try persistence.load()
+                for item in persisted {
+                    let cleanKeys = Set(item.keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
+                    guard !cleanKeys.isEmpty,
+                          !item.allowedActions.isEmpty,
+                          !item.allowedActions.contains(where: \.isNonSecret),
+                          !item.holderDigest.isEmpty else {
+                        continue
+                    }
+                    let record = CapabilityLeaseRecord(
+                        id: item.id,
+                        rootLeaseID: item.id,
+                        parentLeaseID: nil,
+                        holderDigest: item.holderDigest,
+                        allowedKeys: cleanKeys,
+                        allowedActions: item.allowedActions,
+                        isPermanent: true,
+                        remainingUses: nil,
+                        initialUses: nil,
+                        usedCount: max(0, item.usedCount),
+                        depth: 0,
+                        maxDepth: max(0, min(item.maxDepth, 8)),
+                        createdAt: item.createdAt,
+                        expiresAt: nil,
+                        monotonicDeadline: nil,
+                        revokedAt: nil,
+                        revocationReason: nil,
+                        childLeaseIDs: [],
+                        callerProcess: item.callerProcess,
+                        reason: item.reason
+                    )
+                    self.leases[record.id] = record
+                }
+            } catch {
+                // Fail closed: corrupted or tampered store loads zero permanent leases.
+                self.persistenceLoadError = String(describing: error)
+            }
+        }
     }
 
     public func issueLease(
@@ -160,11 +209,22 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         holderDigest: String,
         maxUses: Int,
         ttlSeconds: Int,
-        maxDepth: Int
+        maxDepth: Int,
+        permanent: Bool = false,
+        callerProcess: String? = nil,
+        reason: String? = nil
     ) throws -> CapabilityLeaseRecord {
         let cleanKeys = Set(keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         guard !allowedActions.isEmpty else {
             throw CapabilityLeaseError.invalidRequest("At least one capability action must be bound to the lease.")
+        }
+        if permanent {
+            guard !cleanKeys.isEmpty else {
+                throw CapabilityLeaseError.invalidRequest("Permanent leases must bind at least one secret key.")
+            }
+            guard !allowedActions.contains(where: \.isNonSecret) else {
+                throw CapabilityLeaseError.invalidRequest("Non-secret UI/agent-tool actions cannot use permanent leases.")
+            }
         }
         // Keyless leases are only valid when EVERY action is non-secret (`.uiApp` / `.agentTool`).
         // Any secret-bearing action (`.exec`, `.httpProxy`, `.webLogin`, `.webRequest`) requires bound keys.
@@ -174,34 +234,73 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         guard !holderDigest.isEmpty else {
             throw CapabilityLeaseError.invalidRequest("Caller identity digest is required.")
         }
-        let boundedUses = max(1, min(maxUses, 100))
-        let boundedTTL = max(1, min(ttlSeconds, 86_400))
         let boundedMaxDepth = max(0, min(maxDepth, 8))
 
         let id = UUID()
         let wallNow = nowWall()
         let monoNow = nowMonotonic()
-        let record = CapabilityLeaseRecord(
-            id: id,
-            rootLeaseID: id,
-            parentLeaseID: nil,
-            holderDigest: holderDigest,
-            allowedKeys: cleanKeys,
-            allowedActions: allowedActions,
-            remainingUses: boundedUses,
-            initialUses: boundedUses,
-            depth: 0,
-            maxDepth: boundedMaxDepth,
-            createdAt: wallNow,
-            expiresAt: wallNow.addingTimeInterval(TimeInterval(boundedTTL)),
-            monotonicDeadline: monoNow.advanced(by: .seconds(boundedTTL)),
-            revokedAt: nil,
-            revocationReason: nil,
-            childLeaseIDs: []
-        )
+        let record: CapabilityLeaseRecord
+        if permanent {
+            record = CapabilityLeaseRecord(
+                id: id,
+                rootLeaseID: id,
+                parentLeaseID: nil,
+                holderDigest: holderDigest,
+                allowedKeys: cleanKeys,
+                allowedActions: allowedActions,
+                isPermanent: true,
+                remainingUses: nil,
+                initialUses: nil,
+                usedCount: 0,
+                depth: 0,
+                maxDepth: boundedMaxDepth,
+                createdAt: wallNow,
+                expiresAt: nil,
+                monotonicDeadline: nil,
+                revokedAt: nil,
+                revocationReason: nil,
+                childLeaseIDs: [],
+                callerProcess: callerProcess,
+                reason: reason
+            )
+        } else {
+            let boundedUses = max(1, min(maxUses, 100))
+            let boundedTTL = max(1, min(ttlSeconds, 86_400))
+            record = CapabilityLeaseRecord(
+                id: id,
+                rootLeaseID: id,
+                parentLeaseID: nil,
+                holderDigest: holderDigest,
+                allowedKeys: cleanKeys,
+                allowedActions: allowedActions,
+                isPermanent: false,
+                remainingUses: boundedUses,
+                initialUses: boundedUses,
+                usedCount: 0,
+                depth: 0,
+                maxDepth: boundedMaxDepth,
+                createdAt: wallNow,
+                expiresAt: wallNow.addingTimeInterval(TimeInterval(boundedTTL)),
+                monotonicDeadline: monoNow.advanced(by: .seconds(boundedTTL)),
+                revokedAt: nil,
+                revocationReason: nil,
+                childLeaseIDs: [],
+                callerProcess: callerProcess,
+                reason: reason
+            )
+        }
 
         lock.lock()
         leases[id] = record
+        if permanent {
+            do {
+                try persistActivePermanentLeasesLocked()
+            } catch {
+                leases.removeValue(forKey: id)
+                lock.unlock()
+                throw error
+            }
+        }
         lock.unlock()
         return record
     }
@@ -229,8 +328,15 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         guard uses >= 1 else {
             throw CapabilityLeaseError.invalidRequest("Delegated lease uses must be >= 1.")
         }
-        guard uses <= parent.remainingUses else {
-            throw CapabilityLeaseError.leaseExhausted(parentLeaseID)
+        let childUses: Int
+        if parent.isPermanent {
+            // Delegated children are always bounded even when derived from a permanent parent.
+            childUses = min(uses, 100)
+        } else {
+            guard let parentRem = parent.remainingUses, uses <= parentRem else {
+                throw CapabilityLeaseError.leaseExhausted(parentLeaseID)
+            }
+            childUses = uses
         }
 
         let cleanKeys = Set(keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
@@ -251,17 +357,27 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
 
         let monoNow = nowMonotonic()
         let wallNow = nowWall()
-        let requestedTTL = ttlSeconds.map { max(1, $0) } ?? 86_400
-        let childMonoDeadline = min(parent.monotonicDeadline, monoNow.advanced(by: .seconds(requestedTTL)))
-        let childWallDeadline = min(parent.expiresAt, wallNow.addingTimeInterval(TimeInterval(requestedTTL)))
+        let requestedTTL = min(ttlSeconds.map { max(1, $0) } ?? 86_400, 86_400)
+        let childMonoDeadline: ContinuousClock.Instant
+        let childWallDeadline: Date
+        if let parentMono = parent.monotonicDeadline, let parentWall = parent.expiresAt {
+            childMonoDeadline = min(parentMono, monoNow.advanced(by: .seconds(requestedTTL)))
+            childWallDeadline = min(parentWall, wallNow.addingTimeInterval(TimeInterval(requestedTTL)))
+        } else {
+            let boundedChildTTL = ttlSeconds.map { max(1, min($0, 86_400)) } ?? 300
+            childMonoDeadline = monoNow.advanced(by: .seconds(boundedChildTTL))
+            childWallDeadline = wallNow.addingTimeInterval(TimeInterval(boundedChildTTL))
+        }
 
         let childID = UUID()
         let nextHolder = (toHolderDigest?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap {
             $0.isEmpty ? nil : $0
         } ?? callerDigest
 
-        // Atomic debit of parent budget so parent + children never exceed parent's remaining uses.
-        parent.remainingUses -= uses
+        // Atomic debit of bounded parent budget so parent + children never exceed parent's remaining uses.
+        if let parentRem = parent.remainingUses {
+            parent.remainingUses = parentRem - childUses
+        }
         parent.childLeaseIDs.append(childID)
         leases[parent.id] = parent
 
@@ -272,8 +388,10 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
             holderDigest: nextHolder,
             allowedKeys: cleanKeys,
             allowedActions: allowedActions,
-            remainingUses: uses,
-            initialUses: uses,
+            isPermanent: false,
+            remainingUses: childUses,
+            initialUses: childUses,
+            usedCount: 0,
             depth: parent.depth + 1,
             maxDepth: parent.maxDepth,
             createdAt: wallNow,
@@ -281,7 +399,9 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
             monotonicDeadline: childMonoDeadline,
             revokedAt: nil,
             revocationReason: nil,
-            childLeaseIDs: []
+            childLeaseIDs: [],
+            callerProcess: parent.callerProcess,
+            reason: parent.reason
         )
         leases[childID] = child
         return child
@@ -305,8 +425,10 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         }
         try validateLiveLease(&record, expectedHolder: callerDigest)
 
-        guard record.remainingUses >= 1 else {
-            throw CapabilityLeaseError.leaseExhausted(leaseID)
+        if !record.isPermanent {
+            guard let remaining = record.remainingUses, remaining >= 1 else {
+                throw CapabilityLeaseError.leaseExhausted(leaseID)
+            }
         }
         guard !cleanKeys.isEmpty, cleanKeys.isSubset(of: record.allowedKeys) else {
             throw CapabilityLeaseError.scopeEscalation("Requested keys exceed lease allowedKeys.")
@@ -354,7 +476,10 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
             )
         }
 
-        record.remainingUses -= 1
+        if let remaining = record.remainingUses {
+            record.remainingUses = remaining - 1
+        }
+        record.usedCount += 1
         leases[leaseID] = record
         return record
     }
@@ -375,8 +500,10 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         }
         try validateLiveLease(&record, expectedHolder: callerDigest)
 
-        guard record.remainingUses >= 1 else {
-            throw CapabilityLeaseError.leaseExhausted(leaseID)
+        if !record.isPermanent {
+            guard let remaining = record.remainingUses, remaining >= 1 else {
+                throw CapabilityLeaseError.leaseExhausted(leaseID)
+            }
         }
         guard record.allowedKeys.contains(keyName) else {
             throw CapabilityLeaseError.scopeEscalation("Key '\(keyName)' not allowed by lease.")
@@ -403,7 +530,10 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
             throw CapabilityLeaseError.scopeEscalation("HTTP request to '\(domain)\(cleanPath)' exceeds lease scope.")
         }
 
-        record.remainingUses -= 1
+        if let remaining = record.remainingUses {
+            record.remainingUses = remaining - 1
+        }
+        record.usedCount += 1
         leases[leaseID] = record
         return record
     }
@@ -427,7 +557,7 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         }
         try validateLiveLease(&record, expectedHolder: callerDigest)
 
-        guard record.remainingUses >= 1 else {
+        guard !record.isPermanent, let remaining = record.remainingUses, remaining >= 1 else {
             throw CapabilityLeaseError.leaseExhausted(leaseID)
         }
 
@@ -463,7 +593,8 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
             )
         }
 
-        record.remainingUses -= 1
+        record.remainingUses = remaining - 1
+        record.usedCount += 1
         leases[leaseID] = record
         return record
     }
@@ -499,6 +630,7 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         var queue = [leaseID]
         var revoked: [UUID] = []
         var visited = Set<UUID>()
+        var touchedPermanent = false
         while !queue.isEmpty {
             let current = queue.removeFirst()
             guard !visited.contains(current), var rec = leases[current] else { continue }
@@ -507,17 +639,28 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
                 rec.revokedAt = wallNow
                 rec.revocationReason = reason
                 leases[current] = rec
+                if rec.isPermanent { touchedPermanent = true }
             }
             revoked.append(current)
             queue.append(contentsOf: rec.childLeaseIDs)
         }
+        if touchedPermanent {
+            try? persistActivePermanentLeasesLocked()
+        }
         return revoked
     }
 
-    /// Revokes every live lease. Returns the number of previously active (unexpired, unexhausted, unrevoked) leases revoked.
+    /// Revokes live leases. Pass `includePermanent: false` on transient vault locks so standing permanent
+    /// leases survive screen lock / restart; explicit owner revocation passes `includePermanent: true`.
     @discardableResult
-    public func revokeAll(reason: String = "mac_locked", now: Date? = nil) -> Int {
-        revokeMatching(reason: reason, now: now) { _ in true }
+    public func revokeAll(
+        reason: String = "mac_locked",
+        now: Date? = nil,
+        includePermanent: Bool = true
+    ) -> Int {
+        revokeMatching(reason: reason, now: now) { record in
+            includePermanent || !record.isPermanent
+        }
     }
 
     /// Revokes ONLY leases that contain a `.uiApp` action. Secret, CLI and HTTP leases stay untouched.
@@ -541,16 +684,21 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         let wallNow = now ?? nowWall()
         let monoNow = nowMonotonic()
         var count = 0
+        var touchedPermanent = false
         for id in Array(leases.keys) {
             if var rec = leases[id], rec.revokedAt == nil, predicate(rec) {
                 // Count only leases that were still usable right before revocation.
-                if rec.remainingUses > 0 && monoNow < rec.monotonicDeadline {
+                if isUsableLocked(rec, monoNow: monoNow) {
                     count += 1
                 }
                 rec.revokedAt = wallNow
                 rec.revocationReason = reason
                 leases[id] = rec
+                if rec.isPermanent { touchedPermanent = true }
             }
+        }
+        if touchedPermanent {
+            try? persistActivePermanentLeasesLocked()
         }
         return count
     }
@@ -559,15 +707,57 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         let monoNow = nowMonotonic()
-        return leases.values.filter {
-            $0.revokedAt == nil && $0.remainingUses > 0 && monoNow < $0.monotonicDeadline
-        }.count
+        return leases.values.filter { isUsableLocked($0, monoNow: monoNow) }.count
+    }
+
+    /// Returns all currently active (unrevoked, unexpired, unexhausted) leases, permanent leases first.
+    public func activeLeases() -> [CapabilityLeaseRecord] {
+        lock.lock()
+        defer { lock.unlock() }
+        let monoNow = nowMonotonic()
+        return leases.values
+            .filter { isUsableLocked($0, monoNow: monoNow) }
+            .sorted { lhs, rhs in
+                if lhs.isPermanent != rhs.isPermanent { return lhs.isPermanent }
+                return lhs.createdAt > rhs.createdAt
+            }
     }
 
     public func lease(id: UUID) -> CapabilityLeaseRecord? {
         lock.lock()
         defer { lock.unlock() }
         return leases[id]
+    }
+
+    private func isUsableLocked(_ record: CapabilityLeaseRecord, monoNow: ContinuousClock.Instant) -> Bool {
+        guard record.revokedAt == nil else { return false }
+        if record.isPermanent { return true }
+        guard let remaining = record.remainingUses, remaining > 0,
+              let deadline = record.monotonicDeadline else {
+            return false
+        }
+        return monoNow < deadline
+    }
+
+    private func persistActivePermanentLeasesLocked() throws {
+        guard let persistence else { return }
+        let items = leases.values
+            .filter { $0.isPermanent && $0.revokedAt == nil }
+            .sorted { $0.createdAt < $1.createdAt }
+            .map { rec in
+                PersistedPermanentLease(
+                    id: rec.id,
+                    keys: rec.allowedKeys.sorted(),
+                    allowedActions: rec.allowedActions,
+                    holderDigest: rec.holderDigest,
+                    maxDepth: rec.maxDepth,
+                    createdAt: rec.createdAt,
+                    usedCount: rec.usedCount,
+                    callerProcess: rec.callerProcess,
+                    reason: rec.reason
+                )
+            }
+        try persistence.save(items)
     }
 
     private func validateLiveLease(_ record: inout CapabilityLeaseRecord, expectedHolder: String) throws {
@@ -577,8 +767,10 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         guard record.holderDigest == expectedHolder else {
             throw CapabilityLeaseError.callerIdentityMismatch
         }
-        guard nowMonotonic() < record.monotonicDeadline else {
-            throw CapabilityLeaseError.leaseExpired(record.id)
+        if let deadline = record.monotonicDeadline {
+            guard nowMonotonic() < deadline else {
+                throw CapabilityLeaseError.leaseExpired(record.id)
+            }
         }
     }
 

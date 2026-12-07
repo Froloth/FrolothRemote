@@ -513,9 +513,8 @@ public final class UnixSocketIPCServer: @unchecked Sendable {
 
         var noSigPipe: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var timeout = timeval(tv_sec: 150, tv_usec: 0)
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var receiveTimeout = timeval(tv_sec: 30, tv_usec: 0)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size))
 
         guard let peer = try? UnixSocketIPCConfig.inspectPeer(fd: fd) else {
             return
@@ -548,6 +547,8 @@ public final class UnixSocketIPCServer: @unchecked Sendable {
         }
 
         if let encoded = try? encoder.encode(response) {
+            var sendTimeout = timeval(tv_sec: 60, tv_usec: 0)
+            _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
             try? UnixSocketIPCConfig.writeFrame(encoded, to: fd)
         }
     }
@@ -656,6 +657,20 @@ public struct UnixSocketIPCClient: DaemonIPCClient {
         return response.ok
     }
 
+    public func effectiveReceiveTimeoutSeconds(for method: IPCMethod) -> Int {
+        switch method {
+        case .runWithBroker, .execWithLease:
+            return max(timeoutSeconds, Self.resolveBrokerExecutionTimeoutSeconds())
+        default:
+            return timeoutSeconds
+        }
+    }
+
+    private static func resolveBrokerExecutionTimeoutSeconds() -> Int {
+        let value = ProcessInfo.processInfo.environment["KC_SECRET_RUN_TIMEOUT_SECONDS"].flatMap(Int.init) ?? 1800
+        return min(max(value, 60), 7200)
+    }
+
     public func send(_ request: IPCRequestEnvelope) throws -> IPCResponseEnvelope {
         try UnixSocketIPCConfig.verifySocketPathSecurity(at: socketURL)
 
@@ -667,9 +682,10 @@ public struct UnixSocketIPCClient: DaemonIPCClient {
 
         var noSigPipe: Int32 = 1
         _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-        var timeout = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
-        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+        var receiveTimeout = timeval(tv_sec: effectiveReceiveTimeoutSeconds(for: request.method), tv_usec: 0)
+        var sendTimeout = timeval(tv_sec: timeoutSeconds, tv_usec: 0)
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &receiveTimeout, socklen_t(MemoryLayout<timeval>.size))
+        _ = Darwin.setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &sendTimeout, socklen_t(MemoryLayout<timeval>.size))
 
         var (addr, addrLen) = try UnixSocketIPCConfig.makeSockAddr(path: socketURL.path)
         let connectResult = withUnsafePointer(to: &addr) { ptr in
