@@ -1,100 +1,100 @@
+import KcSecretAppCore
 import KcSecretDomain
 import KcSecretProtocol
 import SwiftUI
 
-// MARK: - Shared Status Banner
+private extension StatusKind {
+    var systemImage: String {
+        switch self {
+        case .info: "info.circle.fill"
+        case .success: "checkmark.circle.fill"
+        case .error: "exclamationmark.triangle.fill"
+        }
+    }
+
+    var tint: Color {
+        switch self {
+        case .info: .indigo
+        case .success: .green
+        case .error: .red
+        }
+    }
+}
 
 struct StatusBannerView: View {
-    let banner: StatusBannerMessage
-    var onDismiss: (() -> Void)? = nil
+    let kind: StatusKind
+    let text: String
+    var onDismiss: (@MainActor () -> Void)?
+
+    init(_ message: StatusMessage, onDismiss: (@MainActor () -> Void)? = nil) {
+        self.init(kind: message.kind, text: message.text, onDismiss: onDismiss)
+    }
+
+    init(kind: StatusKind, text: String, onDismiss: (@MainActor () -> Void)? = nil) {
+        self.kind = kind
+        self.text = text
+        self.onDismiss = onDismiss
+    }
 
     var body: some View {
         HStack(alignment: .top, spacing: 10) {
-            Image(systemName: banner.kind.systemImage)
-                .font(.subheadline.weight(.semibold))
-                .foregroundStyle(banner.kind.tint)
-                .padding(.top, 1)
-
-            Text(banner.text)
+            Label(text, systemImage: kind.systemImage)
                 .font(.footnote)
-                .foregroundStyle(.primary)
                 .fixedSize(horizontal: false, vertical: true)
 
             Spacer(minLength: 4)
 
             if let onDismiss {
-                Button {
-                    onDismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                        .padding(4)
+                Button(action: onDismiss) {
+                    Image(systemName: "xmark").padding(4)
                 }
-                .buttonStyle(.plain)
+                .buttonStyle(.borderless)
                 .accessibilityLabel("알림 닫기")
             }
         }
-        .padding(.horizontal, 12)
-        .padding(.vertical, 10)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(banner.kind.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(banner.kind.tint.opacity(0.25), lineWidth: 1)
-        )
-        .accessibilityElement(children: .combine)
-        .accessibilityLabel("\(banner.kind.accessibilityPrefix): \(banner.text)")
+        .padding(12)
+        .background(kind.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
     }
 }
 
-// MARK: - Lock Screen
-
 struct LockScreenView: View {
-    @ObservedObject var model: KCSecretIOSAppModel
-    @State private var didAutoAttemptUnlock: Bool = false
+    let model: KCSecretIOSAppModel
 
     var body: some View {
+        let unlocking = model.core.vault.lockState == .unlocking
         VStack(spacing: 22) {
             Spacer()
 
             Image("BrandIcon")
                 .resizable()
                 .frame(width: 96, height: 96)
-                .clipShape(RoundedRectangle(cornerRadius: 22, style: .continuous))
+                .clipShape(RoundedRectangle(cornerRadius: 22))
                 .shadow(color: .indigo.opacity(0.25), radius: 14, y: 6)
 
-            VStack(spacing: 8) {
-                Text(model.pendingApprovalPromptFromPush ? "승인 요청 도착" : "kc-secret")
-                    .font(.largeTitle.bold())
+            Text(model.pendingApprovalPromptFromPush ? "승인 요청 도착" : "kc-secret")
+                .font(.largeTitle.bold())
+            Text("Face ID 또는 기기 암호로 보관함 잠금을 해제하세요.")
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
+                .multilineTextAlignment(.center)
 
-                Text(
-                    model.pendingApprovalPromptFromPush
-                        ? "Mac에서 보안 키 접근 승인을 요청했습니다. Face ID로 잠금을 해제하면 승인 화면으로 바로 이동합니다."
-                        : "Face ID 또는 기기 암호로 잠금을 해제해 보관함과 Mac 승인 요청을 관리하세요."
-                )
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .multilineTextAlignment(.center)
-                    .padding(.horizontal, 28)
+            if let error = model.unlockError {
+                StatusBannerView(kind: .error, text: error)
             }
 
             Button {
-                model.unlock()
+                Task { await model.unlock() }
             } label: {
-                Label("Face ID로 잠금 해제", systemImage: "faceid")
-                    .frame(maxWidth: 260)
+                if unlocking {
+                    ProgressView("인증 중")
+                } else {
+                    Label(model.unlockError == nil ? "잠금 해제" : "다시 시도", systemImage: "faceid")
+                }
             }
             .buttonStyle(.borderedProminent)
             .tint(.indigo)
             .controlSize(.large)
-
-            if let banner = model.statusBanner {
-                StatusBannerView(banner: banner) {
-                    model.dismissBanner()
-                }
-                .padding(.horizontal, 24)
-            }
+            .disabled(unlocking)
 
             Spacer()
 
@@ -102,500 +102,367 @@ struct LockScreenView: View {
                 .font(.caption2.monospaced())
                 .foregroundStyle(.tertiary)
         }
-        .padding()
-        .task {
-            guard !didAutoAttemptUnlock else { return }
-            didAutoAttemptUnlock = true
-            model.unlock()
-        }
+        .padding(24)
+        .task { await model.unlock() }
     }
 }
 
-// MARK: - Tab 0: 보관함 (Vault)
+private extension VaultItemKind {
+    var iosTitle: String { self == .personal ? "중요 정보" : title }
+}
+
+private extension SecretRecordMetadata {
+    var deleteConfirmation: String {
+        let identifiers = [envKey, domain].compactMap { $0 }.filter { !$0.isEmpty }
+        return identifiers.isEmpty ? title : "\(title) (\(identifiers.joined(separator: " · ")))"
+    }
+}
+
+private extension Binding where Value == String? {
+    var text: Binding<String> {
+        Binding<String>(get: { wrappedValue ?? "" }, set: { wrappedValue = $0.isEmpty ? nil : $0 })
+    }
+}
 
 struct IOSVaultView: View {
-    @ObservedObject var model: KCSecretIOSAppModel
-    @State private var showingAddSheet = false
-    @State private var showingWebCredentialSheet = false
-    @State private var selectedRecord: SecretRecordMetadata?
+    let model: KCSecretIOSAppModel
+    @State private var sheet: VaultSheet?
     @State private var pendingDeleteRecord: SecretRecordMetadata?
+
+    private enum VaultSheet: Identifiable {
+        case create(VaultItemKind)
+        case detail(SecretRecordMetadata)
+
+        var id: String {
+            switch self {
+            case .create(let kind): kind.rawValue
+            case .detail(let record): record.id.uuidString
+            }
+        }
+    }
+
+    private let creationKinds: [VaultItemKind] = [.apiKey, .webLogin, .personal]
+    private var vault: VaultSession { model.core.vault }
+
+    private var tags: [String] { Array(Set(vault.records.flatMap(\.tags))).sorted() }
 
     var body: some View {
         NavigationStack {
             Group {
-                if model.records.isEmpty {
-                    emptyVaultView
-                } else {
-                    vaultListView
+                switch vault.loadState {
+                case .idle:
+                    ProgressView("보관함 불러오는 중")
+                case .failed(let reason):
+                    ContentUnavailableView {
+                        Label("보관함을 읽지 못했습니다", systemImage: "exclamationmark.triangle")
+                    } description: {
+                        Text(reason)
+                    } actions: {
+                        Button("다시 시도") { vault.reload() }.buttonStyle(.borderedProminent)
+                    }
+                case .loaded where vault.records.isEmpty:
+                    emptyVault
+                case .loaded:
+                    vaultList
                 }
             }
-            .refreshable { await model.syncVaultWithCloudKitAsync(silent: false) }
+            .safeAreaInset(edge: .top) {
+                if let status = model.core.status.current {
+                    StatusBannerView(status, onDismiss: model.core.status.dismiss)
+                        .padding(.horizontal)
+                }
+            }
             .navigationTitle("보관함")
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
-                    Button {
-                        model.lock()
-                    } label: {
-                        Label("잠금", systemImage: "lock.fill")
-                    }
+                    Button(action: model.lock) { Label("잠금", systemImage: "lock.fill") }
                 }
                 ToolbarItemGroup(placement: .primaryAction) {
-                    if model.isSyncingVault {
-                        ProgressView()
-                            .controlSize(.small)
-                            .accessibilityLabel("보관함 동기화 중")
-                    }
+                    if model.core.sync.phase == .syncing { ProgressView() }
                     Menu {
-                        Button {
-                            showingWebCredentialSheet = true
-                        } label: {
-                            Label("웹 로그인 추가 (iCloud 암호)", systemImage: "key.icloud.fill")
-                        }
-
-                        Button {
-                            showingAddSheet = true
-                        } label: {
-                            Label("API 키 · 시크릿 추가", systemImage: "key.fill")
-                        }
+                        ForEach(creationKinds, id: \.rawValue) { kind in createButton(kind) }
                     } label: {
-                        Image(systemName: "plus")
+                        Label("새 항목", systemImage: "plus")
                     }
-                    .accessibilityLabel("새 항목 추가")
                 }
             }
-            .sheet(isPresented: $showingWebCredentialSheet) {
-                WebCredentialRegistrationSheet(model: model, isPresented: $showingWebCredentialSheet)
+            .sheet(item: $sheet) { destination in
+                switch destination {
+                case .create(.webLogin): WebCredentialRegistrationSheet(model: model)
+                case .create(let kind): NewSecretSheet(model: model, kind: kind)
+                case .detail(let record): SecretDetailView(model: model, record: record)
+                }
             }
-            .sheet(isPresented: $showingAddSheet) {
-                NewSecretSheet(model: model, isPresented: $showingAddSheet)
-            }
-            .sheet(item: $selectedRecord) { record in
-                SecretDetailSheet(model: model, record: record)
-            }
-            .confirmationDialog(
-                "'\(pendingDeleteRecord?.title ?? "")' 항목을 삭제할까요?",
+            .alert(
+                "항목을 삭제할까요?",
                 isPresented: Binding(
                     get: { pendingDeleteRecord != nil },
                     set: { if !$0 { pendingDeleteRecord = nil } }
                 ),
-                titleVisibility: .visible
-            ) {
-                Button("영구 삭제", role: .destructive) {
-                    if let record = pendingDeleteRecord {
-                        model.deleteRecord(record)
-                    }
-                    pendingDeleteRecord = nil
-                }
-                Button("취소", role: .cancel) {
-                    pendingDeleteRecord = nil
-                }
-            } message: {
-                Text("삭제된 항목은 보관함에서 영구적으로 제거되며 복구할 수 없습니다.")
+                presenting: pendingDeleteRecord
+            ) { record in
+                Button("영구 삭제", role: .destructive) { delete(record) }
+                Button("취소", role: .cancel) {}
+            } message: { record in
+                Text("‘\(record.deleteConfirmation)’ 항목을 영구 삭제합니다.")
             }
         }
     }
 
-    private var emptyVaultView: some View {
-        ScrollView {
-            VStack(spacing: 20) {
-                if let banner = model.statusBanner {
-                    StatusBannerView(banner: banner) {
-                        model.dismissBanner()
-                    }
-                }
-
-                VStack(spacing: 14) {
-                    Image(systemName: "key.horizontal.fill")
-                        .font(.system(size: 46))
-                        .foregroundStyle(.indigo)
-                        .padding(.top, 24)
-
-                    Text("저장된 항목이 없습니다")
-                        .font(.title3.bold())
-
-                    Text("웹사이트 로그인이나 API 키를 안전하게 보관하고, Mac 요청 시 Face ID로 바로 승인하세요.")
-                        .font(.subheadline)
-                        .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.center)
-                        .padding(.horizontal, 12)
-                }
-
-                VStack(spacing: 10) {
-                    Button {
-                        showingWebCredentialSheet = true
-                    } label: {
-                        Label("웹 로그인 추가 (iCloud 암호)", systemImage: "key.icloud.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.indigo)
-                    .controlSize(.large)
-
-                    Button {
-                        showingAddSheet = true
-                    } label: {
-                        Label("API 키 · 시크릿 추가", systemImage: "key.fill")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
-
-                    if !model.isDevicePaired {
-                        Button {
-                            model.selectedTab = .pairing
-                        } label: {
-                            Label("Mac 연결하기", systemImage: "qrcode")
-                                .font(.subheadline.weight(.medium))
-                        }
-                        .padding(.top, 8)
-                    }
-                }
-                .padding(.top, 4)
+    private var emptyVault: some View {
+        ContentUnavailableView {
+            Label("저장된 항목이 없습니다", systemImage: "key")
+        } actions: {
+            VStack {
+                ForEach(creationKinds, id: \.rawValue) { kind in createButton(kind) }
             }
-            .padding(20)
+            .buttonStyle(.bordered)
         }
     }
 
-    private var vaultListView: some View {
+    private func createButton(_ kind: VaultItemKind) -> some View {
+        Button {
+            sheet = .create(kind)
+        } label: {
+            Label("\(kind.iosTitle) 추가", systemImage: kind.systemImage)
+        }
+    }
+
+    private var vaultList: some View {
         List {
-            if let banner = model.statusBanner {
-                Section {
-                    StatusBannerView(banner: banner) {
-                        model.dismissBanner()
+            if !tags.isEmpty {
+                ScrollView(.horizontal, showsIndicators: false) {
+                    HStack {
+                        tagButton("전체", selected: vault.query.tag == nil) { vault.query.tag = nil }
+                        ForEach(tags, id: \.self) { tag in
+                            let selected = vault.query.tag == tag
+                            tagButton(tag, selected: selected) { vault.query.tag = selected ? nil : tag }
+                        }
                     }
-                    .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                    .listRowBackground(Color.clear)
+                    .padding(.vertical, 4)
                 }
             }
-
-            if !model.allTags.isEmpty {
-                Section {
-                    ScrollView(.horizontal, showsIndicators: false) {
-                        HStack(spacing: 8) {
-                            tagFilterChip(title: "전체", isSelected: model.selectedTag == nil) {
-                                model.selectedTag = nil
-                            }
-                            ForEach(model.allTags, id: \.self) { tag in
-                                tagFilterChip(title: tag, isSelected: model.selectedTag == tag) {
-                                    model.selectedTag = (model.selectedTag == tag) ? nil : tag
-                                }
-                            }
-                        }
-                        .padding(.horizontal, 2)
-                    }
+            if vault.visibleRecords.isEmpty {
+                ContentUnavailableView {
+                    Label("검색 결과가 없습니다", systemImage: "magnifyingglass")
+                } actions: {
+                    Button("필터 초기화") { vault.query = VaultRecordQuery() }
                 }
-                .listRowInsets(EdgeInsets(top: 6, leading: 12, bottom: 6, trailing: 12))
-                .listRowBackground(Color.clear)
             }
-
-            if model.filteredRecords.isEmpty {
-                Section {
-                    VStack(spacing: 12) {
-                        Image(systemName: "magnifyingglass")
-                            .font(.title)
-                            .foregroundStyle(.secondary)
-                        Text("검색 결과가 없습니다")
-                            .font(.headline)
-                        Text("검색어나 선택한 태그 필터를 변경해 보세요.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                        Button("필터 초기화") {
-                            model.searchText = ""
-                            model.selectedTag = nil
+            ForEach(vault.visibleRecords, id: \.id) { record in
+                HStack(spacing: 12) {
+                    Button {
+                        sheet = .detail(record)
+                    } label: {
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(record.title).font(.headline).foregroundStyle(.primary)
+                            if let key = record.envKey, !key.isEmpty, key != record.title {
+                                Text(key).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            }
+                            if let domain = record.domain, !domain.isEmpty {
+                                Label(domain, systemImage: "globe").font(.caption).foregroundStyle(.secondary)
+                            }
+                            Text(record.maskedPreview).font(.caption.monospaced()).foregroundStyle(.secondary)
                         }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
                     }
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 24)
+                    .buttonStyle(.plain)
+
+                    Button {
+                        Task { await copy(record) }
+                    } label: {
+                        Image(systemName: "doc.on.doc").frame(minWidth: 44, minHeight: 44)
+                    }
+                    .buttonStyle(.borderless)
+                    .accessibilityLabel("\(record.title) 값 복사")
                 }
-            } else {
-                Section {
-                    ForEach(model.filteredRecords, id: \.id) { record in
-                        Button {
-                            selectedRecord = record
-                        } label: {
-                            HStack(spacing: 12) {
-                                VStack(alignment: .leading, spacing: 4) {
-                                    Text(record.title)
-                                        .font(.headline)
-                                        .foregroundStyle(.primary)
-
-                                    HStack(spacing: 6) {
-                                        if let key = record.envKey, !key.isEmpty {
-                                            Text(key)
-                                                .font(.caption.monospaced())
-                                                .foregroundStyle(.secondary)
-                                            Text("·")
-                                                .foregroundStyle(.tertiary)
-                                        }
-                                        Text(record.maskedPreview)
-                                            .font(.caption.monospaced())
-                                            .foregroundStyle(.secondary)
-                                    }
-
-                                    if let boundDomain = record.domain, !boundDomain.isEmpty {
-                                        HStack(spacing: 5) {
-                                            Label(boundDomain, systemImage: "globe")
-                                            if let user = record.username, !user.isEmpty {
-                                                Text("· \(user)")
-                                            }
-                                        }
-                                        .font(.caption2)
-                                        .foregroundStyle(.indigo)
-                                    }
-                                }
-
-                                Spacer()
-
-                                if model.lastCopiedRecordID == record.id {
-                                    Label("복사됨", systemImage: "checkmark.circle.fill")
-                                        .font(.caption2.weight(.semibold))
-                                        .foregroundStyle(.green)
-                                } else {
-                                    Button {
-                                        model.copySecretWithAutoClear(record)
-                                    } label: {
-                                        Image(systemName: "doc.on.doc")
-                                            .foregroundStyle(.indigo)
-                                    }
-                                    .buttonStyle(.borderless)
-                                    .accessibilityLabel("'\(record.title)' 값 복사")
-                                }
-                            }
-                            .padding(.vertical, 2)
-                        }
-                        .swipeActions(edge: .trailing, allowsFullSwipe: false) {
-                            Button(role: .destructive) {
-                                pendingDeleteRecord = record
-                            } label: {
-                                Label("삭제", systemImage: "trash")
-                            }
-                        }
+                .swipeActions(edge: .trailing, allowsFullSwipe: false) {
+                    Button(role: .destructive) { pendingDeleteRecord = record } label: {
+                        Label("삭제", systemImage: "trash")
                     }
                 }
             }
         }
-        .searchable(text: $model.searchText, prompt: "이름, 도메인, 키 또는 태그 검색")
+        .searchable(
+            text: Binding(get: { vault.query.text }, set: { vault.query.text = $0 }),
+            prompt: "이름, 도메인, 키 또는 태그 검색"
+        )
+        .refreshable {
+            vault.reload()
+            await model.sync(.userInitiated)
+        }
     }
 
-    @ViewBuilder
-    private func tagFilterChip(title: String, isSelected: Bool, action: @escaping () -> Void) -> some View {
-        if isSelected {
-            Button(action: action) {
-                Label(title, systemImage: "checkmark")
-                    .font(.caption.weight(.semibold))
-            }
-            .buttonStyle(.borderedProminent)
-            .tint(.indigo)
-            .controlSize(.small)
-        } else {
-            Button(title, action: action)
-                .font(.caption)
-                .buttonStyle(.bordered)
-                .controlSize(.small)
+    private func tagButton(_ title: String, selected: Bool, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
+        }
+        .font(.caption)
+        .buttonStyle(.bordered)
+    }
+
+    private func copy(_ record: SecretRecordMetadata) async {
+        guard vault.isUnlocked else { return }
+        do {
+            try await vault.copy(id: record.id)
+            model.core.status.post(.success, "값을 복사했습니다. 30초 후 자동 삭제됩니다.")
+        } catch is CancellationError {
+            return
+        } catch {
+            model.core.status.post(.error, "값을 복사하지 못했습니다. \(error.localizedDescription)")
+        }
+    }
+
+    private func delete(_ record: SecretRecordMetadata) {
+        do {
+            guard try vault.delete(id: record.id) else { throw VaultSessionError.recordUnavailable }
+            model.core.status.post(.info, "항목을 삭제했습니다.")
+        } catch {
+            model.core.status.post(.error, "항목을 삭제하지 못했습니다. \(error.localizedDescription)")
         }
     }
 }
 
-extension SecretRecordMetadata: @retroactive Identifiable {}
-
-// MARK: - Detail / Edit Sheet
-
-struct SecretDetailSheet: View {
-    @ObservedObject var model: KCSecretIOSAppModel
+struct SecretDetailView: View {
+    let model: KCSecretIOSAppModel
     let record: SecretRecordMetadata
     @Environment(\.dismiss) private var dismiss
-
-    @State private var isEditing: Bool = false
-    @State private var title: String
-    @State private var envKey: String
-    @State private var domain: String
-    @State private var username: String
-    @State private var tagsRaw: String
-    @State private var notes: String
-    @State private var newSecretValue: String = ""
-    @State private var authLevel: SecretAuthLevel
-    @State private var oneTime: Bool
+    @Environment(\.scenePhase) private var scenePhase
+    @State private var draft: SecretDraft
+    @State private var edit = false
+    @State private var expiryChoice: ExpiryChoice = .keep
+    @State private var ttlMinutes = ""
+    @State private var revealedValue: String?
+    @State private var valueTask: Task<Void, Never>?
     @State private var inlineError: String?
-    @State private var showingDeleteConfirm: Bool = false
-    @State private var copiedFeedback: Bool = false
+    @State private var copied = false
+    @State private var confirmingDelete = false
+
+    private enum ExpiryChoice: Hashable {
+        case keep
+        case ttl
+        case clear
+    }
 
     init(model: KCSecretIOSAppModel, record: SecretRecordMetadata) {
         self.model = model
         self.record = record
-        _title = State(initialValue: record.title)
-        _envKey = State(initialValue: record.envKey ?? "")
-        _domain = State(initialValue: record.domain ?? "")
-        _username = State(initialValue: record.username ?? "")
-        _tagsRaw = State(initialValue: record.tags.joined(separator: ", "))
-        _notes = State(initialValue: record.notes ?? "")
-        _authLevel = State(initialValue: record.policy.effectiveAuthLevel)
-        _oneTime = State(initialValue: record.policy.oneTime)
+        _draft = State(initialValue: SecretDraft(record: record))
     }
+
+    private var vault: VaultSession { model.core.vault }
+    private var currentRecord: SecretRecordMetadata? { vault.records.first { $0.id == record.id } }
+    private var displayedRecord: SecretRecordMetadata { currentRecord ?? record }
 
     var body: some View {
         NavigationStack {
             Form {
-                if let inlineError {
-                    Section {
-                        StatusBannerView(banner: StatusBannerMessage(kind: .error, text: inlineError)) {
-                            self.inlineError = nil
-                        }
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                        .listRowBackground(Color.clear)
-                    }
-                }
-
-                if isEditing {
+                if let inlineError { StatusBannerView(kind: .error, text: inlineError) }
+                if edit {
                     editSections
                 } else {
                     detailSections
                 }
             }
-            .navigationTitle(isEditing ? "항목 편집" : record.title)
+            .navigationTitle(edit ? "항목 편집" : displayedRecord.title)
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button(isEditing ? "취소" : "닫기") {
-                        if isEditing {
-                            isEditing = false
+                    Button(edit ? "취소" : "닫기") {
+                        if edit {
+                            draft = SecretDraft(record: displayedRecord)
                             inlineError = nil
+                            edit = false
                         } else {
                             dismiss()
                         }
                     }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    if isEditing {
-                        Button("저장") {
-                            let error = model.updateRecordMetadata(
-                                existing: record,
-                                title: title,
-                                envKey: envKey,
-                                newSecretValue: newSecretValue,
-                                domain: domain,
-                                username: username,
-                                tagsRaw: tagsRaw,
-                                notes: notes,
-                                authLevel: authLevel,
-                                oneTime: oneTime
-                            )
-                            if let error {
-                                inlineError = error
-                            } else {
-                                dismiss()
-                            }
-                        }
-                        .disabled(title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && envKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-                    } else {
+                    if edit {
+                        Button("저장", action: save).disabled(currentRecord == nil)
+                    } else if let currentRecord {
                         Button("편집") {
-                            isEditing = true
+                            hideValue()
+                            draft = SecretDraft(record: currentRecord)
+                            expiryChoice = .keep
+                            ttlMinutes = ""
+                            edit = true
                         }
+                        .disabled(valueTask != nil)
                     }
                 }
             }
-            .confirmationDialog(
-                "'\(record.title)' 항목을 삭제할까요?",
-                isPresented: $showingDeleteConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("영구 삭제", role: .destructive) {
-                    model.deleteRecord(record)
-                    dismiss()
-                }
+            .alert("항목을 삭제할까요?", isPresented: $confirmingDelete) {
+                Button("영구 삭제", role: .destructive, action: delete)
                 Button("취소", role: .cancel) {}
             } message: {
-                Text("삭제된 항목은 보관함에서 영구적으로 제거되며 복구할 수 없습니다.")
+                Text("‘\(displayedRecord.deleteConfirmation)’ 항목을 영구 삭제합니다.")
+            }
+            .onDisappear { hideValue() }
+            .onChange(of: scenePhase) { _, phase in
+                if phase == .background { hideValue() }
             }
         }
     }
 
     @ViewBuilder
     private var detailSections: some View {
-        Section {
-            Button {
-                model.copySecretWithAutoClear(record) {
-                    copiedFeedback = true
-                }
-            } label: {
-                HStack {
-                    Spacer()
-                    if copiedFeedback || model.lastCopiedRecordID == record.id {
-                        Label("복사됨 (30초 후 삭제)", systemImage: "checkmark.circle.fill")
-                            .font(.subheadline.weight(.semibold))
-                            .foregroundStyle(.green)
-                    } else {
-                        Label("Face ID로 값 복사", systemImage: "faceid")
-                            .font(.subheadline.weight(.semibold))
-                    }
-                    Spacer()
-                }
+        Section("값") {
+            if let revealedValue {
+                Text(revealedValue)
+                    .font(.callout.monospaced())
+                    .privacySensitive()
+                Button { hideValue() } label: { Label("값 숨기기", systemImage: "eye.slash") }
+            } else if currentRecord != nil {
+                Button { accessValue(reveal: true) } label: { Label("값 보기", systemImage: "eye") }
+                    .disabled(valueTask != nil)
             }
-            .buttonStyle(.borderedProminent)
-            .tint(copiedFeedback || model.lastCopiedRecordID == record.id ? .green.opacity(0.15) : .indigo)
-            .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-
-            Button {
-                model.createOfflineSealedDrop(for: record)
-            } label: {
-                HStack {
-                    Spacer()
-                    Label("오프라인 1회용 Sealed Drop 생성", systemImage: "paperplane.circle.fill")
-                        .font(.subheadline.weight(.medium))
-                    Spacer()
+            if currentRecord != nil {
+                Button {
+                    accessValue(reveal: false)
+                } label: {
+                    Label("값 복사 (30초 자동 삭제)", systemImage: "doc.on.doc")
                 }
+                .disabled(valueTask != nil)
+            } else if revealedValue == nil {
+                Text("이 항목의 값을 더 이상 사용할 수 없습니다.")
+                    .foregroundStyle(.secondary)
             }
-            .buttonStyle(.bordered)
-            .listRowBackground(Color.clear)
-            .listRowInsets(EdgeInsets(top: 2, leading: 0, bottom: 4, trailing: 0))
+            if valueTask != nil { ProgressView("값 확인 중") }
+            if copied { Label("값을 복사했습니다.", systemImage: "checkmark.circle") }
         }
 
         Section("기본 정보") {
-            LabeledContent("표시 이름", value: record.title)
-            if let key = record.envKey, !key.isEmpty {
-                LabeledContent("키 이름", value: key)
-                    .font(.callout.monospaced())
+            LabeledContent("종류", value: VaultItemKind.infer(from: displayedRecord).iosTitle)
+            if let key = displayedRecord.envKey { LabeledContent("키 이름", value: key) }
+            if let domain = displayedRecord.domain { LabeledContent("웹사이트", value: domain) }
+            if let username = displayedRecord.username { LabeledContent("아이디 / 이메일", value: username) }
+            if !displayedRecord.tags.isEmpty {
+                LabeledContent("태그", value: displayedRecord.tags.joined(separator: ", "))
             }
-            LabeledContent("값 미리보기", value: record.maskedPreview)
-                .font(.callout.monospaced())
-            if let domain = record.domain, !domain.isEmpty {
-                LabeledContent("웹사이트 주소", value: domain)
-            }
-            if let username = record.username, !username.isEmpty {
-                LabeledContent("아이디 / 이메일", value: username)
-            }
+            if let notes = displayedRecord.notes { LabeledContent("메모", value: notes) }
         }
 
         Section("보안 정책") {
             LabeledContent(
                 "승인 정책",
-                value: record.policy.effectiveAuthLevel == .strict ? "엄격 · 매번 Face ID" : "기본 · 5분 유지"
+                value: displayedRecord.policy.effectiveAuthLevel == .strict ? "엄격 · 매번 본인 인증" : "기본"
             )
-            if record.policy.oneTime {
-                LabeledContent("일회용", value: "첫 사용 후 자동 삭제")
-            }
-            if !record.tags.isEmpty {
-                LabeledContent("태그", value: record.tags.joined(separator: ", "))
-            }
-            if let notes = record.notes, !notes.isEmpty {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("메모")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                    Text(notes)
-                        .font(.subheadline)
-                }
-            }
+            if displayedRecord.policy.oneTime { LabeledContent("일회용", value: "첫 사용 후 삭제") }
+            LabeledContent("만료 시각", value: expirationDescription)
         }
 
-        Section {
-            Button(role: .destructive) {
-                showingDeleteConfirm = true
-            } label: {
-                Label("이 항목 삭제", systemImage: "trash")
-                    .frame(maxWidth: .infinity, alignment: .center)
+        if currentRecord != nil {
+            Section("1회 공유 봉투") {
+                Label("암호화된 값을 보낼 공유 호스트 또는 릴레이 연결이 필요합니다.", systemImage: "envelope")
+                    .foregroundStyle(.secondary)
+            }
+
+            Section {
+                Button("이 항목 삭제", role: .destructive) { confirmingDelete = true }
+                    .disabled(valueTask != nil)
             }
         }
     }
@@ -603,137 +470,178 @@ struct SecretDetailSheet: View {
     @ViewBuilder
     private var editSections: some View {
         Section("기본 정보") {
-            TextField("표시 이름", text: $title)
-            TextField("키 이름 (예: OPENAI_API_KEY)", text: $envKey)
+            TextField("표시 이름", text: $draft.title)
+            TextField("환경 변수 키", text: $draft.envKey.text)
                 .textInputAutocapitalization(.characters)
                 .autocorrectionDisabled()
-            SecureField("새 비밀번호 / 시크릿 값 (변경 시에만 입력)", text: $newSecretValue)
+            SecureField("새 값 (변경 시에만 입력)", text: $draft.secret.text)
                 .textContentType(.password)
         }
 
-        Section("웹사이트 연결 (선택)") {
-            TextField("웹사이트 주소 (예: news.hada.io)", text: $domain)
-                .textContentType(.URL)
+        Section("웹사이트 연결") {
+            TextField("웹사이트 주소", text: $draft.domain.text)
                 .keyboardType(.URL)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
-            TextField("아이디 / 이메일", text: $username)
-                .textContentType(.username)
-                .textInputAutocapitalization(.never)
-                .autocorrectionDisabled()
+            TextField("아이디 / 이메일", text: $draft.username.text).textContentType(.username)
+        }
+
+        Section("만료") {
+            LabeledContent("현재 만료 시각", value: expirationDescription)
+            Picker("변경", selection: $expiryChoice) {
+                Text("기존 값 유지").tag(ExpiryChoice.keep)
+                Text("유효 시간 설정").tag(ExpiryChoice.ttl)
+                Text("만료 제거").tag(ExpiryChoice.clear)
+            }
+            if expiryChoice == .ttl {
+                TextField("저장 후 유효 시간 (분)", text: $ttlMinutes).keyboardType(.numberPad)
+            }
         }
 
         Section("정책 및 메모") {
-            Picker("승인 정책", selection: $authLevel) {
-                Text("기본 · 5분 유지").tag(SecretAuthLevel.standard)
-                Text("엄격 · 매번 Face ID").tag(SecretAuthLevel.strict)
+            Picker("승인 정책", selection: Binding(
+                get: { draft.authLevel ?? displayedRecord.policy.authLevel },
+                set: { draft.authLevel = $0 }
+            )) {
+                Text("기본").tag(SecretAuthLevel.standard)
+                Text("엄격 · 매번 본인 인증").tag(SecretAuthLevel.strict)
             }
-            Toggle("일회용 (첫 사용 후 삭제)", isOn: $oneTime)
-            TextField("태그 (쉼표로 구분)", text: $tagsRaw)
-            TextField("메모", text: $notes)
+            Toggle("일회용 (첫 사용 후 삭제)", isOn: Binding(
+                get: { draft.oneTime ?? displayedRecord.policy.oneTime },
+                set: { draft.oneTime = $0 }
+            ))
+            TextField("태그 (쉼표로 구분)", text: $draft.tags)
+            TextField("메모", text: $draft.notes.text)
+        }
+    }
+
+    private var expirationDescription: String {
+        displayedRecord.policy.expiresAt?.formatted(date: .abbreviated, time: .standard) ?? "만료 없음"
+    }
+
+    private func save() {
+        draft.expiryMode = switch expiryChoice {
+        case .keep: .keepExisting
+        case .ttl: .setTTLMinutes(Int(ttlMinutes) ?? 0)
+        case .clear: .clear
+        }
+        do {
+            try vault.save(draft, preservingID: record.id)
+            dismiss()
+        } catch {
+            inlineError = "저장하지 못했습니다. \(error.localizedDescription)"
+        }
+    }
+
+    private func accessValue(reveal: Bool) {
+        guard vault.isUnlocked, valueTask == nil else { return }
+        inlineError = nil
+        copied = false
+        valueTask = Task {
+            defer { valueTask = nil }
+            do {
+                if reveal {
+                    let value = try await vault.reveal(id: record.id)
+                    try Task.checkCancellation()
+                    revealedValue = value
+                } else {
+                    try await vault.copy(id: record.id)
+                    copied = true
+                }
+            } catch is CancellationError {
+                return
+            } catch {
+                let action = reveal ? "값을 표시하지" : "값을 복사하지"
+                inlineError = "\(action) 못했습니다. \(error.localizedDescription)"
+            }
+        }
+    }
+
+    private func hideValue() {
+        valueTask?.cancel()
+        revealedValue = nil
+    }
+
+    private func delete() {
+        do {
+            guard try vault.delete(id: record.id) else { throw VaultSessionError.recordUnavailable }
+            model.core.status.post(.info, "항목을 삭제했습니다.")
+            dismiss()
+        } catch {
+            inlineError = "항목을 삭제하지 못했습니다. \(error.localizedDescription)"
         }
     }
 }
 
-// MARK: - Sheet: API 키 · 시크릿 추가
-
-struct NewSecretSheet: View {
-    @ObservedObject var model: KCSecretIOSAppModel
-    @Binding var isPresented: Bool
-
-    @State private var title = ""
-    @State private var envKey = ""
-    @State private var secretValue = ""
-    @State private var domain = ""
-    @State private var username = ""
-    @State private var tags = ""
-    @State private var notes = ""
-    @State private var authLevel: SecretAuthLevel = .standard
-    @State private var oneTime = false
+private struct NewSecretSheet: View {
+    let model: KCSecretIOSAppModel
+    let kind: VaultItemKind
+    @Environment(\.dismiss) private var dismiss
+    @State private var draft = SecretDraft()
     @State private var inlineError: String?
-    @State private var showAdvanced = false
 
     var body: some View {
         NavigationStack {
             Form {
-                if let inlineError {
-                    Section {
-                        StatusBannerView(banner: StatusBannerMessage(kind: .error, text: inlineError)) {
-                            self.inlineError = nil
-                        }
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                        .listRowBackground(Color.clear)
+                if let inlineError { StatusBannerView(kind: .error, text: inlineError) }
+                Section(kind.iosTitle) {
+                    TextField("표시 이름", text: $draft.title)
+                    if kind == .apiKey {
+                        TextField("환경 변수 키 (예: OPENAI_API_KEY)", text: $draft.envKey.text)
+                            .textInputAutocapitalization(.characters)
+                            .autocorrectionDisabled()
                     }
+                    SecureField("값", text: $draft.secret.text).textContentType(.password)
                 }
-
-                Section("시크릿 정보") {
-                    TextField("이름 (예: OpenAI API 키)", text: $title)
-                    TextField("환경변수 키 (예: OPENAI_API_KEY)", text: $envKey)
-                        .textInputAutocapitalization(.characters)
-                        .autocorrectionDisabled()
-                    SecureField("비밀번호 또는 시크릿 값", text: $secretValue)
-                        .textContentType(.password)
-                }
-
                 Section {
-                    DisclosureGroup("고급 설정 (도메인 · 정책 · 메모)", isExpanded: $showAdvanced) {
-                        TextField("웹사이트 주소 (선택, 예: news.hada.io)", text: $domain)
-                            .textContentType(.URL)
+                    DisclosureGroup("고급 설정") {
+                        TextField("웹사이트 주소", text: $draft.domain.text)
                             .keyboardType(.URL)
                             .textInputAutocapitalization(.never)
                             .autocorrectionDisabled()
-                        TextField("아이디 / 이메일 (선택)", text: $username)
-                            .textContentType(.username)
-                            .textInputAutocapitalization(.never)
-                            .autocorrectionDisabled()
-                        TextField("태그 (쉼표로 구분)", text: $tags)
-                        TextField("메모", text: $notes)
-                        Picker("승인 정책", selection: $authLevel) {
-                            Text("기본 · 5분 유지").tag(SecretAuthLevel.standard)
-                            Text("엄격 · 매번 Face ID").tag(SecretAuthLevel.strict)
+                        TextField("아이디 / 이메일", text: $draft.username.text).textContentType(.username)
+                        TextField("태그 (쉼표로 구분)", text: $draft.tags)
+                        TextField("메모", text: $draft.notes.text)
+                        Picker("승인 정책", selection: Binding(
+                            get: { draft.authLevel ?? .standard },
+                            set: { draft.authLevel = $0 }
+                        )) {
+                            Text("기본").tag(SecretAuthLevel.standard)
+                            Text("엄격 · 매번 본인 인증").tag(SecretAuthLevel.strict)
                         }
-                        Toggle("일회용 (첫 사용 후 삭제)", isOn: $oneTime)
+                        Toggle("일회용 (첫 사용 후 삭제)", isOn: Binding(
+                            get: { draft.oneTime ?? false },
+                            set: { draft.oneTime = $0 }
+                        ))
                     }
                 }
             }
-            .navigationTitle("API 키 · 시크릿 추가")
+            .navigationTitle("\(kind.iosTitle) 추가")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("취소") { isPresented = false }
-                }
+                ToolbarItem(placement: .cancellationAction) { Button("취소") { dismiss() } }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("저장") {
-                        let result = model.saveSecret(
-                            title: title,
-                            envKey: envKey,
-                            secretValue: secretValue,
-                            domain: domain,
-                            username: username,
-                            tagsRaw: tags,
-                            notes: notes,
-                            authLevel: authLevel,
-                            oneTime: oneTime
-                        )
-                        switch result {
-                        case .success:
-                            isPresented = false
-                        case .failure(let error):
-                            inlineError = "저장하지 못했습니다: \(error.localizedDescription)"
-                        }
-                    }
-                    .disabled(secretValue.isEmpty || (title.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty && envKey.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty))
+                    Button("저장", action: save).disabled(draft.secret == nil)
                 }
             }
         }
     }
+
+    private func save() {
+        draft.kind = kind
+        do {
+            try model.core.vault.save(draft)
+            model.core.status.post(.success, "항목을 저장했습니다.")
+            dismiss()
+        } catch {
+            inlineError = "저장하지 못했습니다. \(error.localizedDescription)"
+        }
+    }
 }
 
-// MARK: - Sheet: 웹 로그인 추가 (iCloud 암호 AutoFill)
-
 struct WebCredentialRegistrationSheet: View {
-    @ObservedObject var model: KCSecretIOSAppModel
-    @Binding var isPresented: Bool
+    let model: KCSecretIOSAppModel
+    @Environment(\.dismiss) private var dismiss
 
     private enum Field: Hashable {
         case domain
@@ -758,16 +666,12 @@ struct WebCredentialRegistrationSheet: View {
         return WebDomainPolicy.normalizeDomain(trimmed, extractFromURL: true)
     }
 
-    private var suggestedKey: String {
-        WebDomainPolicy.suggestedPasswordKeyName(for: domainInput)
-    }
-
     var body: some View {
         NavigationStack {
             Form {
                 if let inlineError {
                     Section {
-                        StatusBannerView(banner: StatusBannerMessage(kind: .error, text: inlineError)) {
+                        StatusBannerView(kind: .error, text: inlineError) {
                             self.inlineError = nil
                         }
                         .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
@@ -833,8 +737,8 @@ struct WebCredentialRegistrationSheet: View {
                         TextField("표시 이름 (선택)", text: $title)
 
                         Picker("승인 정책", selection: $authLevel) {
-                            Text("기본 · 5분 유지").tag(SecretAuthLevel.standard)
-                            Text("엄격 · 매번 Face ID").tag(SecretAuthLevel.strict)
+                            Text("기본").tag(SecretAuthLevel.standard)
+                            Text("엄격 · 매번 본인 인증").tag(SecretAuthLevel.strict)
                         }
                     }
                 }
@@ -846,7 +750,7 @@ struct WebCredentialRegistrationSheet: View {
             }
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("취소") { isPresented = false }
+                    Button("취소") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
                     Button("저장") {
@@ -859,91 +763,108 @@ struct WebCredentialRegistrationSheet: View {
     }
 
     private func submit() {
-        let error = model.saveWebCredential(
-            domainInput: domainInput,
+        guard !password.isEmpty else { return }
+        guard let domain = normalizedDomainPreview else {
+            inlineError = "올바른 웹사이트 주소를 입력하세요."
+            return
+        }
+        let key = keyName.trimmingCharacters(in: .whitespacesAndNewlines)
+        let resolvedKey = key.isEmpty ? WebDomainPolicy.suggestedPasswordKeyName(for: domain) : key
+        guard KeyNameValidator.isValid(resolvedKey) else {
+            inlineError = "키 이름에는 영문, 숫자, 밑줄만 사용할 수 있습니다."
+            return
+        }
+        let name = title.trimmingCharacters(in: .whitespacesAndNewlines)
+        let draft = SecretDraft(
+            title: name.isEmpty ? "\(domain) 로그인" : name,
+            envKey: resolvedKey,
+            secret: password,
+            domain: domain,
             username: username,
-            password: password,
-            keyName: keyName.isEmpty ? suggestedKey : keyName,
-            title: title,
+            tags: "web, \(domain)",
+            kind: .webLogin,
             authLevel: authLevel
         )
-        if let error {
-            inlineError = error
-        } else {
-            isPresented = false
+        do {
+            try model.core.vault.save(draft)
+            model.core.status.post(.success, "웹 로그인을 저장했습니다.")
+            dismiss()
+        } catch {
+            inlineError = "저장하지 못했습니다. \(error.localizedDescription)"
         }
     }
 }
 
-// MARK: - Tab 1: 승인 (Approvals)
-
 struct ApprovalInboxView: View {
-    @ObservedObject var model: KCSecretIOSAppModel
+    let model: KCSecretIOSAppModel
     @State private var proxyAuthReason = ""
 
     var body: some View {
         NavigationStack {
             List {
-                if let banner = model.statusBanner {
-                    Section {
-                        StatusBannerView(banner: banner) {
-                            model.dismissBanner()
-                        }
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                        .listRowBackground(Color.clear)
-                    }
+                if let status = model.core.status.current {
+                    StatusBannerView(status, onDismiss: model.core.status.dismiss)
                 }
 
-                Section {
-                    connectionStatusStrip
+                if !model.cloudKitSyncEnabled {
+                    Section {
+                        Label("CloudKit 자동 동기화 꺼짐", systemImage: "icloud.slash")
+                        Button("Mac 연결 설정 열기") { model.selectedTab = .pairing }
+                    }
                 }
 
                 proxyAuthSection
 
-                if model.incomingApprovals.isEmpty {
-                    Section {
-                        VStack(spacing: 12) {
-                            if model.isRefreshingApprovals {
-                                ProgressView()
-                                    .controlSize(.large)
-                                Text("승인 요청을 불러오는 중…")
-                                    .font(.headline)
-                                Text("CloudKit에서 최신 보안 요청을 가져오고 있습니다.")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-                            } else {
-                                Image(systemName: "checkmark.shield")
-                                    .font(.system(size: 42))
-                                    .foregroundStyle(.indigo)
-                                Text("대기 중인 승인 요청이 없습니다")
-                                    .font(.headline)
-                                Text("다른 기기의 대리인증과 시크릿 접근 요청을 이곳에서 승인할 수 있습니다.")
-                                    .font(.footnote)
-                                    .foregroundStyle(.secondary)
-                                    .multilineTextAlignment(.center)
-
-                                if !model.isDevicePaired && !model.cloudKitSyncEnabled {
-                                    Button {
-                                        model.selectedTab = .pairing
-                                    } label: {
-                                        Label("Mac 연결하기", systemImage: "qrcode")
-                                    }
-                                    .buttonStyle(.borderedProminent)
-                                    .tint(.indigo)
-                                    .padding(.top, 4)
+                Section {
+                    if model.core.inbox.items.isEmpty {
+                        if let error = model.core.inbox.lastRefreshError {
+                            ContentUnavailableView {
+                                Label("승인 요청을 불러오지 못했습니다", systemImage: "exclamationmark.icloud")
+                            } description: {
+                                Text(error)
+                            } actions: {
+                                Button("다시 시도") {
+                                    Task { _ = await model.refreshApprovals(manual: true) }
                                 }
+                                .buttonStyle(.borderedProminent)
+                                .disabled(model.core.inbox.isRefreshing)
+                            }
+                        } else if model.core.inbox.lastRefreshedAt == nil && model.core.inbox.isRefreshing {
+                            ProgressView("승인 요청을 불러오는 중")
+                        } else if model.cloudKitSyncEnabled {
+                            ContentUnavailableView {
+                                Label("대기 중인 승인 요청이 없습니다", systemImage: "checkmark.shield")
+                            } description: {
+                                if let checkedAt = model.core.inbox.lastRefreshedAt {
+                                    Text("이미 처리되었거나 만료된 요청은 자동으로 정리됩니다.\n마지막 확인: \(checkedAt.formatted(date: .omitted, time: .standard))")
+                                } else {
+                                    Text("Mac이나 다른 기기에서 승인을 요청하면 여기에 표시됩니다.")
+                                }
+                            } actions: {
+                                Button("지금 다시 확인") {
+                                    Task { _ = await model.refreshApprovals(manual: true) }
+                                }
+                                .buttonStyle(.bordered)
+                                .disabled(model.core.inbox.isRefreshing)
                             }
                         }
-                        .frame(maxWidth: .infinity)
-                        .padding(.vertical, 24)
-                    }
-                } else {
-                    Section("요청 목록") {
-                        ForEach(model.incomingApprovals) { item in
-                            ApprovalCardView(item: item) { action, newSecret in
-                                model.respondToApproval(item, action: action, newSecret: newSecret)
+                    } else {
+                        ForEach(model.core.inbox.items) { item in
+                            IncomingApprovalCard(
+                                item: item,
+                                blockReason: item.presentation.blockReason(
+                                    deviceClass: model.approvalDeviceClass, settings: model.core.settings
+                                )
+                            ) { action, value in
+                                await model.respond(to: item, action: action, secret: value)
                             }
+                        }
+                    }
+                } header: {
+                    HStack(spacing: 6) {
+                        Text("대기 요청")
+                        if model.core.inbox.isRefreshing, model.core.inbox.lastRefreshedAt != nil {
+                            ProgressView().controlSize(.mini)
                         }
                     }
                 }
@@ -951,621 +872,375 @@ struct ApprovalInboxView: View {
             .navigationTitle("승인")
             .task {
                 while !Task.isCancelled {
-                    if model.cloudKitSyncEnabled {
-                        model.refreshIncomingApprovals(manual: false)
-                    }
-                    try? await Task.sleep(for: .seconds(3))
+                    await model.refreshApprovals()
+                    do { try await Task.sleep(for: .seconds(5)) } catch { return }
                 }
             }
-            .refreshable {
-                model.refreshIncomingApprovals(manual: true)
-            }
+            .refreshable { _ = await model.refreshApprovals(manual: true) }
             .toolbar {
                 ToolbarItem(placement: .topBarLeading) {
                     Button {
-                        model.refreshIncomingApprovals(manual: true)
+                        Task { await model.refreshApprovals(manual: true) }
                     } label: {
-                        Label("새로고침", systemImage: "arrow.clockwise")
+                        Label("대기 요청 확인", systemImage: "arrow.clockwise")
                     }
+                    .disabled(!model.cloudKitSyncEnabled || model.core.inbox.isRefreshing)
                 }
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        model.lock()
-                    } label: {
-                        Label("잠금", systemImage: "lock.fill")
-                    }
+                    Button(action: model.lock) { Label("잠금", systemImage: "lock.fill") }
                 }
             }
         }
     }
 
     private var proxyAuthSection: some View {
-        Section {
-            switch model.proxyAuthState {
-            case .waiting(_, let reason):
+        Section("다른 기기에 대리 인증 요청") {
+            switch model.core.proxyAuth.state {
+            case .waiting:
                 ProgressView("다른 기기의 응답을 기다리는 중")
-                Text(reason)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                Button("요청 취소", role: .cancel) {
-                    model.cancelProxyAuthRequest()
-                }
+                Button("요청 취소", role: .cancel, action: model.core.proxyAuth.cancel)
             default:
-                TextField("사유 (선택)", text: $proxyAuthReason, prompt: Text("예: 본인 확인 대리인증"))
+                TextField("사유 (선택)", text: $proxyAuthReason)
                     .disabled(!model.cloudKitSyncEnabled)
                 Button {
-                    model.requestProxyAuthFromOtherDevice(reason: proxyAuthReason)
+                    Task { await model.requestProxyAuthFromOtherDevice(reason: proxyAuthReason) }
                 } label: {
-                    Label("Mac · 다른 기기에 대리인증 요청", systemImage: "person.2.badge.key.fill")
+                    Label("대리 인증 요청", systemImage: "person.badge.key")
                 }
                 .disabled(!model.cloudKitSyncEnabled)
-                if case let .approved(deviceName, at) = model.proxyAuthState {
-                    Label {
-                        VStack(alignment: .leading, spacing: 2) {
-                            Text("\(deviceName)에서 승인 완료")
-                                .font(.subheadline.weight(.semibold))
-                            Text(at.formatted(date: .abbreviated, time: .shortened))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    } icon: {
-                        Image(systemName: "checkmark.shield.fill")
-                            .foregroundStyle(.green)
-                    }
-                } else if case let .denied(reason) = model.proxyAuthState {
-                    Label(reason, systemImage: "hand.raised.fill")
-                        .font(.subheadline)
-                } else if case let .failed(reason) = model.proxyAuthState {
-                    Label(reason, systemImage: "exclamationmark.circle")
-                        .font(.subheadline)
-                }
-            }
-        } header: {
-            Text("다른 기기에 대리인증 요청")
-        } footer: {
-            if !model.cloudKitSyncEnabled {
-                Text("대리인증 요청을 보내려면 CloudKit 동기화를 켜세요.")
+                proxyAuthResult
             }
         }
     }
 
     @ViewBuilder
-    private var connectionStatusStrip: some View {
-        if model.isDevicePaired {
-            HStack(spacing: 10) {
-                Image(systemName: "checkmark.shield.fill")
-                    .foregroundStyle(.green)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("등록된 Mac · \(model.pairedMacName ?? "Mac")")
-                        .font(.subheadline.weight(.semibold))
-                    Text("실시간 원격 채널 준비 중")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            .padding(.vertical, 2)
-        } else if model.cloudKitSyncEnabled {
-            HStack(spacing: 10) {
-                Image(systemName: "icloud.and.arrow.down.fill")
-                    .foregroundStyle(.green)
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("CloudKit 원격 승인 활성")
-                        .font(.subheadline.weight(.semibold))
-                    Text("동일 Apple 계정 Mac 요청을 실시간 수신합니다")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-            .padding(.vertical, 2)
-        } else {
-            HStack(spacing: 10) {
-                Image(systemName: "laptopcomputer.slash")
-                    .foregroundStyle(.orange)
-                Text("Mac과 아직 연결되지 않았습니다")
-                    .font(.subheadline)
-                Spacer()
-                Button("Mac 연결하기") {
-                    model.selectedTab = .pairing
-                }
-                .buttonStyle(.borderedProminent)
-                .tint(.indigo)
-                .controlSize(.small)
-            }
-            .padding(.vertical, 2)
+    private var proxyAuthResult: some View {
+        switch model.core.proxyAuth.state {
+        case .approved(let name): Label("\(name)에서 승인했습니다.", systemImage: "checkmark.shield")
+        case .denied(let reason): Label(reason, systemImage: "hand.raised")
+        case .timedOut: Label("대리 인증 요청 시간이 지났습니다.", systemImage: "clock")
+        case .failed(let reason): Label(reason, systemImage: "exclamationmark.circle")
+        case .idle, .waiting: EmptyView()
         }
     }
 }
 
-private struct ApprovalCardView: View {
-    let item: IncomingMacApproval
-    let onRespond: (RemoteApprovalAction, String?) -> Void
+private struct IncomingApprovalCard: View {
+    let item: InboxItem
+    let blockReason: String?
+    let onRespond: @MainActor (RemoteApprovalAction, String?) async -> Bool
+    @State private var secretInput = ""
+    @State private var expired = false
 
-    @State private var secretInput: String = ""
+    private var presentation: ApprovalPresentation { item.presentation }
+    private var request: ApprovalRequest { item.envelope.request }
+    private var isBusy: Bool { item.submissionState == .submitting || item.submissionState == .waitingRelay }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            // Target first: domain or keys
-            VStack(alignment: .leading, spacing: 4) {
-                if let domain = item.request.domain, !domain.isEmpty {
-                    Label(domain, systemImage: "lock.shield.fill")
+        Group {
+            if !expired {
+                VStack(alignment: .leading, spacing: 8) {
+                    Label(presentation.actionTitle, systemImage: presentation.systemImage)
                         .font(.headline)
-                        .foregroundStyle(.primary)
-                    if !item.request.keys.isEmpty {
-                        Text(item.request.keys.joined(separator: ", "))
-                            .font(.caption.monospaced())
+                        .foregroundStyle(request.isPermanentLease ? .red : .primary)
+                    if !presentation.targetSummary.isEmpty {
+                        Text(presentation.targetSummary).font(.subheadline)
+                    }
+                    if let reason = request.reason, !reason.isEmpty, reason != request.commandSummary {
+                        Text(reason)
+                            .font(.caption)
                             .foregroundStyle(.secondary)
                     }
-                } else if !item.request.keys.isEmpty {
-                    Text(item.request.keys.joined(separator: ", "))
-                        .font(.headline.monospaced())
-                } else {
-                    Text(item.request.action.map(Self.displayLabel(forAction:)) ?? "승인 요청")
-                        .font(.headline)
+                    LabeledContent("요청 기기", value: presentation.requesterLabel)
+                        .font(.caption)
+                    if let caller = request.callerProcess {
+                        LabeledContent("요청 앱", value: caller).font(.caption)
+                    }
+                    if let directory = request.workingDirectory {
+                        LabeledContent("작업 경로", value: directory).font(.caption)
+                    }
+                    if let blockReason {
+                        Label(blockReason, systemImage: "lock").font(.footnote)
+                    }
+                    switch item.submissionState {
+                    case .idle: EmptyView()
+                    case .submitting: ProgressView("응답 처리 중")
+                    case .waitingRelay: Label("릴레이 응답 대기 중", systemImage: "clock")
+                    case .failed(let reason): StatusBannerView(kind: .error, text: reason)
+                    }
+                    actions.disabled(isBusy)
                 }
+                .padding(.vertical, 4)
             }
-
-            // Action badge + caller + Mac name
-            HStack(spacing: 6) {
-                if let action = item.request.action, !action.isEmpty {
-                    Label(Self.displayLabel(forAction: action), systemImage: Self.iconName(forAction: action))
-                        .font(.caption2.bold())
-                        .padding(.horizontal, 8)
-                        .padding(.vertical, 3)
-                        .background(.indigo.opacity(0.14), in: Capsule())
-                        .foregroundStyle(.indigo)
+        }
+        .onChange(of: item.envelope) { _, _ in
+            secretInput = ""
+            expired = false
+        }
+        .onDisappear {
+            secretInput = ""
+        }
+        .task(id: item.envelope) {
+            do {
+                while request.expiresAt > Date() {
+                    try await Task.sleep(for: .seconds(max(0, request.expiresAt.timeIntervalSinceNow)))
                 }
+                try Task.checkCancellation()
+                secretInput = ""
+                expired = true
+            } catch {}
+        }
+    }
 
+    @ViewBuilder
+    private var actions: some View {
+        if request.requiresEphemeralSecretInput {
+            SecureField(
+                request.actionKind == .hostGate
+                    ? "Mac 관리자 암호 (E2EE 1회 전달 · 저장 안 됨)"
+                    : "암호화해 전달할 값",
+                text: $secretInput
+            )
+                .textContentType(.password)
+                .textInputAutocapitalization(.never)
+                .autocorrectionDisabled()
+                .textFieldStyle(.roundedBorder)
+                .disabled(blockReason != nil)
+            Button {
+                submit(.submitSecret, value: secretInput)
+            } label: {
                 Label(
-                    item.request.requiredAuthLevel == .strict ? "엄격" : "기본",
-                    systemImage: item.request.requiredAuthLevel == .strict ? "lock.fill" : "clock"
+                    request.actionKind == .hostGate ? "인증 후 관리자 암호 1회 전달" : "인증 후 암호화 전송",
+                    systemImage: "lock.shield"
                 )
-                .font(.caption2.bold())
-                .padding(.horizontal, 7)
-                .padding(.vertical, 3)
-                .background(.orange.opacity(0.14), in: Capsule())
-                .foregroundStyle(.orange)
-
-                Spacer()
-
-                Label(item.macName, systemImage: "laptopcomputer")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
             }
-
-            if let reason = item.request.reason, !reason.isEmpty {
-                Label(reason, systemImage: "text.bubble")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+            .buttonStyle(.borderedProminent)
+            .disabled(secretInput.isEmpty || blockReason != nil)
+            if !secretInput.isEmpty {
+                Button("입력 취소", role: .cancel) { secretInput = "" }.buttonStyle(.bordered)
             }
-
-            if let caller = item.request.callerProcess {
-                Text("요청 앱: \(caller)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+        } else {
+            Button {
+                submit(.approve)
+            } label: {
+                Label(request.actionKind == .unlockMacVault ? "인증 후 잠금 해제" : "인증 후 승인", systemImage: "faceid")
             }
-            if let cmd = item.request.commandSummary, cmd != item.request.reason {
-                Text("명령: \(cmd)")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            if let cwd = item.request.workingDirectory {
-                Text("경로: \(cwd)")
-                    .font(.caption2)
-                    .foregroundStyle(.tertiary)
-            }
+            .buttonStyle(.borderedProminent)
+            .disabled(blockReason != nil)
 
-            // Actions
-            if item.request.action == "request_secret_entry" {
-                VStack(alignment: .leading, spacing: 8) {
-                    SecureField("Mac으로 안전하게 전달할 시크릿 값 입력", text: $secretInput)
-                        .textFieldStyle(.roundedBorder)
-                        .textContentType(.password)
-                    HStack(spacing: 8) {
-                        Button {
-                            let value = secretInput
-                            secretInput = ""
-                            onRespond(.submitSecret, value)
-                        } label: {
-                            Label("Face ID로 암호화 전송", systemImage: "faceid")
-                        }
-                        .buttonStyle(.borderedProminent)
-                        .tint(.indigo)
-                        .controlSize(.small)
-                        .disabled(secretInput.isEmpty)
-
-                        Button("거절", role: .destructive) {
-                            onRespond(.deny, nil)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-                }
-            } else {
-                HStack(spacing: 8) {
-                    Button {
-                        onRespond(.approve, nil)
-                    } label: {
-                        Label(
-                            item.request.action == "unlock_mac_vault" ? "Face ID로 잠금 해제" : "Face ID로 승인",
-                            systemImage: "faceid"
-                        )
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.indigo)
-                    .controlSize(.small)
-
-                    if item.request.requiredAuthLevel == .standard &&
-                        item.request.action != "unlock_mac_vault" && item.request.action != "proxy_auth" {
-                        Button("5분간 허용") {
-                            onRespond(.approveForSession, nil)
-                        }
-                        .buttonStyle(.bordered)
-                        .controlSize(.small)
-                    }
-
-                    Button("거절", role: .destructive) {
-                        onRespond(.deny, nil)
-                    }
+            if presentation.allowsSessionApproval {
+                Button("5분간 허용") { submit(.approveForSession) }
                     .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                if item.macE2EEPublicKey != nil && item.request.wrappedDEKs.isEmpty {
-                    HStack(spacing: 8) {
-                        SecureField("새 시크릿 값 직접 전송...", text: $secretInput)
-                            .textFieldStyle(.roundedBorder)
-                            .textContentType(.password)
-                        Button("안전 전송") {
-                            let value = secretInput
-                            secretInput = ""
-                            onRespond(.submitSecret, value)
-                        }
-                        .buttonStyle(.bordered)
-                        .disabled(secretInput.isEmpty)
-                    }
-                }
+                    .disabled(blockReason != nil)
             }
         }
-        .padding(.vertical, 6)
+        Button("거절", role: .destructive) { submit(.deny) }.buttonStyle(.bordered)
     }
 
-    private static func iconName(forAction action: String) -> String {
-        switch action {
-        case "web-login":
-            return "person.badge.key.fill"
-        case "web-request":
-            return "globe"
-        case "run", "run_with_broker":
-            return "terminal"
-        case "request_secret_entry":
-            return "key.viewfinder"
-        case "unlock_mac_vault":
-            return "lock.open.fill"
-        case "proxy_auth":
-            return "person.2.badge.key.fill"
-        case "issue_lease":
-            return "ticket.fill"
-        case "create_sealed_drop":
-            return "shippingbox.fill"
-        case "mac_ui_app":
-            return "macwindow.badge.plus"
-        case "agent_tool":
-            return "wrench.and.screwdriver.fill"
-        default:
-            return "key.fill"
-        }
-    }
-
-    private static func displayLabel(forAction action: String) -> String {
-        switch action {
-        case "web-login": return "웹 로그인"
-        case "web-request": return "웹 요청"
-        case "run", "run_with_broker": return "명령 실행"
-        case "request_secret_entry": return "새 시크릿 입력"
-        case "unlock_mac_vault": return "Mac 보관함 잠금 해제"
-        case "proxy_auth": return "다른 기기 대리인증"
-        case "issue_lease": return "임대 발급"
-        case "create_sealed_drop": return "1회 봉투 생성"
-        case "mac_ui_app": return "Mac 앱 제어 승인"
-        case "agent_tool": return "에이전트 도구 실행 승인"
-        default: return action
+    private func submit(_ action: RemoteApprovalAction, value: String? = nil) {
+        Task {
+            if await onRespond(action, value) { secretInput = "" }
         }
     }
 }
 
-// MARK: - Tab 2: Mac 연결 (Pairing)
-
 struct PairingSettingsView: View {
-    @ObservedObject var model: KCSecretIOSAppModel
-    @State private var showingScanner: Bool = false
-    @State private var showingHelpSheet: Bool = false
-    @State private var showingManualEntry: Bool = false
-    @State private var showingAdvancedInfo: Bool = false
-    @State private var showingDisconnectConfirm: Bool = false
+    @Bindable var model: KCSecretIOSAppModel
+    @State private var showingScanner = false
+    @State private var showingHelp = false
+    @State private var showingManual = false
+    @State private var confirmingDisconnect = false
 
     var body: some View {
         NavigationStack {
             Form {
-                if let banner = model.statusBanner {
-                    Section {
-                        StatusBannerView(banner: banner) {
-                            model.dismissBanner()
-                        }
-                        .listRowInsets(EdgeInsets(top: 4, leading: 0, bottom: 4, trailing: 0))
-                        .listRowBackground(Color.clear)
-                    }
+                cloudKitSection
+
+                if let status = model.core.status.current {
+                    StatusBannerView(status, onDismiss: model.core.status.dismiss)
                 }
 
-                // Status Hero Card
                 Section {
-                    statusHeroCard
-                }
-
-                // SAS Verification Card (when an invite has been scanned / pasted / opened via URL)
-                if let sas = model.pairingSASCode, let invite = model.parsedInvite {
-                    Section("6자리 코드 확인") {
-                        VStack(spacing: 14) {
-                            Text("Mac 화면의 6자리 코드와 일치하는지 확인하세요")
-                                .font(.caption.weight(.semibold))
-                                .foregroundStyle(.secondary)
-
-                            Text(sas)
-                                .font(.system(size: 36, weight: .bold, design: .monospaced))
-                                .tracking(5)
-                                .padding(.horizontal, 20)
-                                .padding(.vertical, 12)
-                                .frame(maxWidth: .infinity)
-                                .background(Color.indigo.opacity(0.12), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
-
-                            VStack(spacing: 3) {
-                                Text("대상 Mac: \(invite.hostDisplayName)")
-                                    .font(.subheadline.weight(.medium))
-                                Text("만료 시각: \(invite.expiresAt, style: .time)")
-                                    .font(.caption)
-                                    .foregroundStyle(.secondary)
-                            }
-
-                            Button {
-                                model.confirmPairingWithFaceID()
-                            } label: {
-                                Label("코드 일치 · Face ID로 연결 완료", systemImage: "faceid")
-                                    .frame(maxWidth: .infinity)
-                            }
-                            .buttonStyle(.borderedProminent)
-                            .tint(.indigo)
-                            .controlSize(.large)
-
-                            Button("취소", role: .cancel) {
-                                model.clearPairingDraft()
-                            }
-                            .font(.footnote)
-                        }
-                        .padding(.vertical, 6)
+                    DisclosureGroup("수동 연결 · QR 페어링 (선택)", isExpanded: $showingManual) {
+                        manualPairing
                     }
                 }
 
-                // Manual Link Input (Collapsed)
-                Section {
-                    DisclosureGroup("초대 링크 직접 입력", isExpanded: $showingManualEntry) {
-                        VStack(alignment: .leading, spacing: 10) {
-                            TextField("kc-secret://pair#...", text: $model.pairingLinkInput)
-                                .textInputAutocapitalization(.never)
-                                .autocorrectionDisabled()
-                                .font(.callout.monospaced())
-
-                            HStack {
-                                Button("코드 확인하기") {
-                                    model.previewPairingSAS()
-                                }
-                                .buttonStyle(.borderedProminent)
-                                .tint(.indigo)
-                                .controlSize(.small)
-                                .disabled(model.pairingLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-
-                                if !model.pairingLinkInput.isEmpty || model.parsedInvite != nil {
-                                    Spacer()
-                                    Button("지우기", role: .destructive) {
-                                        model.clearPairingDraft()
-                                    }
-                                    .font(.caption)
-                                }
-                            }
-                        }
-                        .padding(.top, 6)
-                    }
-
-                    if let errorMessage = model.pairingErrorMessage {
-                        StatusBannerView(banner: StatusBannerMessage(kind: .error, text: errorMessage)) {
-                            model.pairingErrorMessage = nil
-                        }
-                    }
-                }
-
-                // Apple Watch Companion Integration
                 if model.watchSupported {
-                    Section("Apple Watch 연동") {
+                    Section("Apple Watch") {
                         LabeledContent("페어링 상태", value: model.watchPaired ? "연결됨" : "미연결")
-                        LabeledContent("Watch 앱 설치", value: model.watchAppInstalled ? "설치됨" : "대기 중")
-                        LabeledContent("실시간 통신", value: model.watchReachable ? "연결됨" : "백그라운드 대기")
-                        if let summary = model.watchLastSyncSummary {
-                            LabeledContent("최근 동기화", value: summary)
-                                .font(.caption)
+                        LabeledContent("Watch 앱", value: model.watchAppInstalled ? "설치됨" : "미설치")
+                        LabeledContent("실시간 통신", value: model.watchReachable ? "연결됨" : "대기 중")
+                        Button("Watch에 대기 요청 보내기") {
+                            let accepted = model.sendWatchSnapshot()
+                            model.core.status.post(
+                                accepted ? .info : .error,
+                                accepted ? "Watch로 보낼 대기 요청을 등록했습니다." : "Watch로 보낼 대기 요청을 등록하지 못했습니다."
+                            )
                         }
-                        Button {
-                            model.syncWithWatchNow()
-                        } label: {
-                            Label("Watch와 지금 동기화", systemImage: "applewatch.radiowaves.left.and.right")
-                        }
-                        .disabled(!model.watchPaired)
+                        .disabled(!model.watchPaired || !model.watchAppInstalled)
                     }
                 }
 
-                // Collapsed Advanced / Device Info
                 Section {
-                    DisclosureGroup("고급 / 기기 정보", isExpanded: $showingAdvancedInfo) {
-                        LabeledContent("앱 버전", value: "v\(model.appVersionDisplay)")
+                    DisclosureGroup("기기 및 알림 정보") {
+                        LabeledContent("기기 이름", value: model.deviceName)
+                        LabeledContent("기기 ID", value: String(model.deviceID.uuidString.prefix(8)))
+                        LabeledContent("공개 키 지문", value: model.publicKeyFingerprint)
                             .font(.caption.monospaced())
-                        LabeledContent("기기 이름", value: model.pairedDeviceName)
-                        LabeledContent(
-                            "기기 보안 키",
-                            value: model.deviceKeyProvider.usesSecureEnclave ? "하드웨어 보안 모듈 (P-256)" : "소프트웨어 키 (P-256)"
-                        )
-                        LabeledContent("기기 ID", value: model.deviceID.uuidString.prefix(8) + "…")
-                            .font(.caption.monospaced())
-                        if let dns = model.pairedHostDNS, !dns.isEmpty {
-                            LabeledContent("등록된 호스트", value: dns)
-                                .font(.caption.monospaced())
-                        }
-                        if let pairedAt = model.pairedAt {
-                            LabeledContent("등록 시각", value: pairedAt.formatted(date: .abbreviated, time: .shortened))
-                        }
-                        if let pubB64 = try? model.deviceKeyProvider.publicKeyX963().base64EncodedString() {
-                            HStack {
-                                Text("기기 공개키: \(pubB64.prefix(20))…")
-                                    .font(.caption2.monospaced())
-                                Spacer()
-                                Button("공개키 복사") {
-                                    UIPasteboard.general.string = "\(model.deviceID.uuidString):\(pubB64)"
-                                    model.setBanner(.info, "iOS 기기 ID + P-256 공개키를 복사했습니다. Mac 설정에 붙여넣으세요.")
-                                }
-                                .font(.caption)
-                            }
-                        }
-                        Toggle("CloudKit E2EE 동기화 및 릴레이", isOn: $model.cloudKitSyncEnabled)
                         LabeledContent("푸시 알림 권한", value: model.pushAuthorizationStatus)
-                        LabeledContent("APNs 등록 상태", value: model.apnsRegistrationStatus)
-                            .font(.caption)
-                        Button("푸시 알림 · CloudKit 구독 다시 등록") {
+                        LabeledContent("APNs 상태", value: model.apnsRegistrationStatus)
+                        Button("푸시 알림 다시 등록") {
                             model.configurePushNotifications(promptUser: true)
-                            model.setBanner(.info, "APNs 푸시 및 CloudKit 알림 구독을 다시 등록했습니다.")
                         }
-                        Button("CloudKit 지금 동기화") {
-                            model.syncVaultWithCloudKit()
-                        }
+                        LabeledContent("앱 버전", value: "v\(model.appVersionDisplay)")
                     }
-                } footer: {
-                    Text("kc-secret iOS v\(model.appVersionDisplay)")
-                        .font(.caption2.monospaced())
-                        .frame(maxWidth: .infinity, alignment: .center)
-                        .padding(.top, 8)
                 }
             }
             .navigationTitle("Mac 연결")
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
-                    Button {
-                        showingHelpSheet = true
-                    } label: {
-                        Image(systemName: "questionmark.circle")
+                    Button { showingHelp = true } label: {
+                        Label("연결 도움말", systemImage: "questionmark.circle")
                     }
-                    .accessibilityLabel("연결 도움말")
                 }
+            }
+            .onChange(of: model.parsedInvite, initial: true) { _, invite in
+                if invite != nil { showingManual = true }
+            }
+            .onChange(of: model.pairingErrorMessage, initial: true) { _, error in
+                if error != nil { showingManual = true }
             }
             .sheet(isPresented: $showingScanner) {
                 QRCodeScannerSheet(
-                    onScanned: { scanned in
-                        model.applyPairingLink(scanned)
-                    },
-                    onPasteFromClipboard: {
-                        model.pastePairingLinkFromClipboard()
-                    }
+                    onScanned: { model.applyPairingLink($0) },
+                    onPasteFromClipboard: { model.pastePairingLinkFromClipboard() }
                 )
             }
-            .sheet(isPresented: $showingHelpSheet) {
-                IOSPairingHelpSheetView()
-            }
-            .confirmationDialog(
-                "'\(model.pairedMacName ?? "Mac")' 연결을 해제할까요?",
-                isPresented: $showingDisconnectConfirm,
-                titleVisibility: .visible
-            ) {
-                Button("연결 해제", role: .destructive) {
-                    model.disconnectPairedMac()
-                }
+            .sheet(isPresented: $showingHelp) { IOSPairingHelpSheetView() }
+            .alert("수동 연결 정보를 삭제할까요?", isPresented: $confirmingDisconnect) {
+                Button("삭제", role: .destructive, action: model.disconnectPairedMac)
                 Button("취소", role: .cancel) {}
             } message: {
-                Text("연결을 해제하면 이 기기에 저장된 Mac 등록 정보가 삭제되며, 다시 사용하려면 QR 코드로 재연결해야 합니다.")
+                Text("이 기기에 저장된 ‘\(model.pairedMacName ?? "Mac")’의 수동 연결 정보를 삭제합니다.")
             }
         }
     }
 
-    @ViewBuilder
-    private var statusHeroCard: some View {
-        if model.isDevicePaired {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 12) {
-                    Image(systemName: "checkmark.shield.fill")
-                        .font(.system(size: 34))
-                        .foregroundStyle(.green)
+    private var cloudKitSection: some View {
+        Section {
+            Toggle(
+                model.cloudKitSyncEnabled ? "자동 동기화 켜짐" : "자동 동기화 꺼짐",
+                isOn: $model.cloudKitSyncEnabled
+            )
+            LabeledContent("등록 기기", value: registeredDevices)
+            LabeledContent("마지막 동기화 시각", value: lastSyncTime)
+            if case .failed(let reason) = model.core.sync.phase, model.cloudKitSyncEnabled {
+                StatusBannerView(kind: .error, text: reason)
+            }
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("\(model.pairedMacName ?? "Mac") 등록됨")
-                            .font(.headline)
-                        Text("이 기기에 로컬 등록됨 · 실시간 원격 승인은 Mac 연결 대기")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
-                }
-
-                HStack(spacing: 10) {
-                    Button {
-                        showingScanner = true
-                    } label: {
-                        Label("재연결", systemImage: "qrcode.viewfinder")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-
-                    Button(role: .destructive) {
-                        showingDisconnectConfirm = true
-                    } label: {
-                        Label("연결 해제", systemImage: "xmark.circle")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
+            Button {
+                Task { await model.sync(.userInitiated) }
+            } label: {
+                if model.core.sync.phase == .syncing {
+                    ProgressView("동기화 중")
+                } else {
+                    Label("지금 동기화", systemImage: "arrow.clockwise")
                 }
             }
-            .padding(.vertical, 6)
-        } else {
-            VStack(alignment: .leading, spacing: 14) {
-                HStack(spacing: 12) {
-                    Image(systemName: "iphone.and.arrow.forward")
-                        .font(.system(size: 32))
-                        .foregroundStyle(.indigo)
+            .disabled(!model.cloudKitSyncEnabled || model.core.sync.phase == .syncing)
 
-                    VStack(alignment: .leading, spacing: 3) {
-                        Text("Mac과 연결되지 않았습니다")
-                            .font(.headline)
-                        Text("Mac의 kc-secret 설정에서 QR 코드를 스캔하거나 초대 링크를 붙여넣으세요.")
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
-                    }
+            Button {
+                Task {
+                    let result = await model.refreshApprovals(manual: true)
+                    if result != .failed, model.cloudKitSyncEnabled { model.selectedTab = .approvals }
                 }
-
-                VStack(spacing: 8) {
-                    Button {
-                        showingScanner = true
-                    } label: {
-                        Label("QR 코드 스캔", systemImage: "qrcode.viewfinder")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.borderedProminent)
-                    .tint(.indigo)
-                    .controlSize(.large)
-
-                    Button {
-                        model.pastePairingLinkFromClipboard()
-                    } label: {
-                        Label("클립보드에서 초대 링크 붙여넣기", systemImage: "doc.on.clipboard")
-                            .frame(maxWidth: .infinity)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.large)
+            } label: {
+                if model.core.inbox.isRefreshing {
+                    ProgressView("대기 요청 확인 중")
+                } else {
+                    Label("대기 요청 확인", systemImage: "checkmark.shield")
                 }
             }
-            .padding(.vertical, 6)
+            .disabled(!model.cloudKitSyncEnabled || model.core.inbox.isRefreshing)
+        } header: {
+            Text("Apple 계정 · CloudKit")
+        } footer: {
+            Text("Mac과 iPhone에서 같은 Apple 계정으로 iCloud에 로그인하세요.")
         }
+    }
+
+    private var registeredDevices: String {
+        guard let outcome = model.core.sync.lastOutcome, !outcome.skippedBecauseDisabled else { return "확인 전" }
+        return (["이 기기"] + outcome.discoveredDevices.map(\.deviceName)).joined(separator: ", ")
+    }
+
+    private var lastSyncTime: String {
+        model.core.sync.lastCompletedAt?.formatted(date: .abbreviated, time: .shortened) ?? "기록 없음"
+    }
+
+    @ViewBuilder
+    private var manualPairing: some View {
+        if let sas = model.pairingSASCode, let invite = model.parsedInvite {
+            VStack(alignment: .leading, spacing: 8) {
+                LabeledContent("대상 Mac", value: invite.hostDisplayName)
+                Text("Mac 화면의 코드와 대조하세요.").font(.footnote)
+                Text(sas).font(.largeTitle.monospacedDigit().bold())
+                LabeledContent("만료 시각", value: invite.expiresAt.formatted(date: .omitted, time: .standard))
+                    .font(.caption)
+                Button {
+                    Task { await model.confirmPairing() }
+                } label: {
+                    if model.isConfirmingPairing {
+                        ProgressView("본인 인증 중")
+                    } else {
+                        Label("코드 일치 · 확인", systemImage: "checkmark.shield")
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(model.isConfirmingPairing)
+                Button("취소", role: .cancel, action: model.clearPairingDraft)
+                    .buttonStyle(.bordered)
+            }
+        }
+
+        if let name = model.pairedMacName {
+            LabeledContent("저장된 수동 연결", value: name)
+            if let host = model.pairedHostDNS, !host.isEmpty {
+                LabeledContent("호스트", value: host)
+            }
+            if let date = model.pairedAt {
+                LabeledContent("저장 시각", value: date.formatted(date: .abbreviated, time: .shortened))
+            }
+            Button("수동 연결 정보 삭제", role: .destructive) { confirmingDisconnect = true }
+        }
+
+        Button { showingScanner = true } label: {
+            Label("QR 코드 스캔", systemImage: "qrcode.viewfinder")
+        }
+        .disabled(model.isConfirmingPairing)
+
+        Button(action: model.pastePairingLinkFromClipboard) {
+            Label("붙여넣기", systemImage: "doc.on.clipboard")
+        }
+        .disabled(model.isConfirmingPairing)
+
+        TextField("Mac 초대 링크", text: $model.pairingLinkInput)
+            .textInputAutocapitalization(.never)
+            .autocorrectionDisabled()
+            .disabled(model.isConfirmingPairing)
+        Button("6자리 코드 확인") { model.applyPairingLink(model.pairingLinkInput) }
+            .disabled(model.pairingLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                      || model.isConfirmingPairing)
+
+        Button("Mac에 등록할 공개 키 복사", action: model.copyPublicKey)
+
+        if let error = model.pairingErrorMessage {
+            StatusBannerView(kind: .error, text: error)
+        }
+
+        Text("Swiftail로 수동 연결할 때는 Mac에서 Swiftail을 시작한 뒤 초대를 생성하세요.")
+            .font(.footnote)
+            .foregroundStyle(.secondary)
     }
 }

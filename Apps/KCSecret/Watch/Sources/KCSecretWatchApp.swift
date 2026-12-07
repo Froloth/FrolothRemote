@@ -1,447 +1,301 @@
 import CloudKit
-import CryptoKit
 import Foundation
+import KcSecretAppCore
 import KcSecretCrypto
-import KcSecretDomain
 import KcSecretProtocol
 import KcSecretStorage
+import LocalAuthentication
+import Observation
 import SwiftUI
 import UserNotifications
-#if canImport(WatchConnectivity)
 import WatchConnectivity
-#endif
-#if canImport(WatchKit)
 import WatchKit
-#endif
 
-struct WatchPendingApproval: Identifiable, Equatable {
-    let id: UUID
-    let request: ApprovalRequest
-    let challengeNonce: Data
+private struct WatchUserPresenceAuthenticator: UserPresenceAuthenticator {
+    func authenticate(reason: String) async throws -> ApprovalAuthMethod {
+        let context = LAContext()
+        defer { context.invalidate() }
+        var error: NSError?
+        let policy = LAPolicy.deviceOwnerAuthenticationWithWristDetection
+        guard context.canEvaluatePolicy(policy, error: &error) else {
+            if let error { throw error }
+            throw WatchPresenceError.unsuccessful
+        }
+        guard try await context.evaluatePolicy(policy, localizedReason: reason) else {
+            throw WatchPresenceError.unsuccessful
+        }
+        return .remoteWatchDeviceKey
+    }
 }
 
-@MainActor
-final class KCSecretWatchModel: NSObject, ObservableObject {
-    static weak var shared: KCSecretWatchModel?
+private enum WatchPresenceError: LocalizedError {
+    case unsuccessful
 
-    private enum DefaultsKey {
-        static let deviceID = "kc_secret.watch.device_id"
-        static let allowHighRisk = "kc_secret.watch.allow_high_risk"
-        static let cloudKitEnabled = "kc_secret.watch.cloudkit_enabled"
+    var errorDescription: String? { "Apple Watch에서 본인 인증을 완료하지 못했습니다." }
+}
+
+private struct WatchSecretClipboard: SecretClipboard {
+    func copy(_ secret: String, clearAfterSeconds: Int) {}
+    func clear() {}
+}
+
+private struct WatchDeviceSettingsStore: DeviceSettingsStore {
+    private static let settingsKey = "kc_secret.watch.device_settings"
+    private static let legacySyncKey = "kc_secret.watch.cloudkit_enabled"
+    private static let legacyHighRiskKey = "kc_secret.watch.allow_high_risk"
+
+    func load() -> DeviceSettings {
+        let defaults = UserDefaults.standard
+        if let data = defaults.data(forKey: Self.settingsKey),
+           let settings = try? JSONDecoder().decode(DeviceSettings.self, from: data) {
+            return settings
+        }
+        return DeviceSettings(
+            cloudKitSyncEnabled: defaults.object(forKey: Self.legacySyncKey) as? Bool ?? true,
+            allowWatchHighRiskApprovals: defaults.bool(forKey: Self.legacyHighRiskKey)
+        )
     }
 
-    @Published var pendingApprovals: [WatchPendingApproval] = []
-    @Published var allowWatchHighRiskApprovals: Bool = false {
-        didSet { UserDefaults.standard.set(allowWatchHighRiskApprovals, forKey: DefaultsKey.allowHighRisk) }
+    func save(_ settings: DeviceSettings) {
+        let defaults = UserDefaults.standard
+        if let data = try? JSONEncoder().encode(settings) {
+            defaults.set(data, forKey: Self.settingsKey)
+        }
+        defaults.set(settings.cloudKitSyncEnabled, forKey: Self.legacySyncKey)
+        defaults.set(settings.allowWatchHighRiskApprovals, forKey: Self.legacyHighRiskKey)
     }
-    @Published var cloudKitEnabled: Bool = false {
-        didSet {
-            UserDefaults.standard.set(cloudKitEnabled, forKey: DefaultsKey.cloudKitEnabled)
-            if cloudKitEnabled && !oldValue {
-                syncVaultWithCloudKit()
-            }
+}
+
+private final class WatchCompanionLink: NSObject, CompanionLink, WCSessionDelegate, @unchecked Sendable {
+    let incoming: AsyncStream<CompanionMessage>
+    private let continuation: AsyncStream<CompanionMessage>.Continuation
+
+    override init() {
+        let stream = AsyncStream<CompanionMessage>.makeStream()
+        incoming = stream.stream
+        continuation = stream.continuation
+        super.init()
+    }
+
+    @MainActor func activate() {
+        guard WCSession.isSupported() else { return }
+        let session = WCSession.default
+        session.delegate = self
+        session.activate()
+    }
+
+    func send(_ message: CompanionMessage) -> Bool {
+        guard WCSession.isSupported() else { return false }
+        let session = WCSession.default
+        guard session.activationState == .activated, session.isCompanionAppInstalled else { return false }
+
+        switch message {
+        case .requestSync:
+            guard session.isReachable else { return false }
+            session.sendMessage(message.toDictionary(), replyHandler: nil, errorHandler: nil)
+        default:
+            session.transferUserInfo(message.toDictionary())
+        }
+        return true
+    }
+
+    func session(
+        _ session: WCSession,
+        activationDidCompleteWith activationState: WCSessionActivationState,
+        error: Error?
+    ) {
+        guard activationState == .activated else { return }
+        receive(session.receivedApplicationContext)
+        updateState(session)
+    }
+
+    func sessionReachabilityDidChange(_ session: WCSession) { updateState(session) }
+    func sessionCompanionAppInstalledDidChange(_ session: WCSession) { updateState(session) }
+    func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
+        receive(applicationContext)
+    }
+    func session(_ session: WCSession, didReceiveMessage message: [String: Any]) { receive(message) }
+    func session(_ session: WCSession, didReceiveUserInfo userInfo: [String: Any]) { receive(userInfo) }
+
+    private func receive(_ payload: [String: Any]) {
+        if let message = CompanionMessage.fromDictionary(payload) { continuation.yield(message) }
+    }
+
+    private func updateState(_ session: WCSession) {
+        let reachable = session.isReachable
+        Task { @MainActor in
+            KCSecretWatchModel.shared?.updateCompanionState(reachable: reachable)
         }
     }
-    @Published var companionReachable: Bool = false
-    @Published var statusMessage: String?
+}
 
-    private var isSyncingVault = false
-    private var pendingVaultSyncAfterCurrent = false
-    private var isRegisteringSilentSubscriptions = false
-    private var hasRegisteredSilentSubscriptions = false
-    private var lastCompanionVaultSyncTimestamp: TimeInterval = 0
-    private var hasPublishedTrustedDeviceThisSession = false
-    private var hasSentWatchIdentityToCompanionThisSession = false
+@MainActor @Observable
+final class KCSecretWatchModel {
+    static weak var shared: KCSecretWatchModel?
 
-    let deviceID: UUID
-    let masterKeyring: KeychainMasterKeyringStore
-    let vault: EncryptedVaultStore
-    let deviceKeyProvider: SecureEnclaveDeviceKeyProvider
-    let cloudKitRelay: CloudKitPrivateDatabaseTransport
-    let inMemoryRelay: InMemoryCloudKitTransport
+    let core: AppCore
+    private(set) var companionReachable = false
+    private let identity: DeviceIdentity
+    private let relay: CloudKitPrivateDatabaseTransport
+    private let companion: WatchCompanionLink
+    private let companionListener: Task<Void, Never>
+    private var isRegisteringSubscriptions = false
+    private var hasRegisteredSubscriptions = false
+    private var hasSentIdentityToCompanion = false
+    private var lastDecisions: [UUID: RemoteApprovalAction] = [:]
+
+    init() {
+        let defaults = UserDefaults.standard
+        let deviceIDKey = "kc_secret.watch.device_id"
+        let storedID = defaults.string(forKey: deviceIDKey).flatMap { UUID(uuidString: $0) }
+        let id = storedID ?? UUID()
+        if storedID == nil { defaults.set(id.uuidString, forKey: deviceIDKey) }
+
+        let group = KeychainMasterKeyringStore.resolveAccessGroup()
+        let keyring = KeychainMasterKeyringStore(accessGroup: group, allowLocalOSSFallback: true)
+        #if targetEnvironment(simulator)
+        let signer = SecureEnclaveDeviceKeyProvider(accessGroup: group, allowSoftwareFallback: true)
+        #else
+        let signer = SecureEnclaveDeviceKeyProvider(accessGroup: group, allowSoftwareFallback: false)
+        #endif
+        let identity = DeviceIdentity(id: id, name: WKInterfaceDevice.current().name, deviceClass: .watch, signer: signer)
+        let relay = CloudKitPrivateDatabaseTransport()
+        let companion = WatchCompanionLink()
+        self.identity = identity
+        self.relay = relay
+        self.companion = companion
+        let core = AppCore(
+            vault: EncryptedVaultStore(keyringStore: keyring),
+            identity: identity,
+            authenticator: WatchUserPresenceAuthenticator(),
+            clipboard: WatchSecretClipboard(),
+            settingsStore: WatchDeviceSettingsStore(),
+            transportSelector: RelayTransportSelector(cloudKitTransport: relay),
+            companion: companion
+        )
+        self.core = core
+        companionListener = Task { await core.listenToCompanion() }
+        Self.shared = self
+        companion.activate()
+    }
+
+    deinit { companionListener.cancel() }
+
+    var cloudKitSyncEnabled: Bool {
+        get { core.settings.cloudKitSyncEnabled }
+        set { core.settings.cloudKitSyncEnabled = newValue }
+    }
+
+    var allowWatchHighRiskApprovals: Bool {
+        get { core.settings.allowWatchHighRiskApprovals }
+        set { core.settings.allowWatchHighRiskApprovals = newValue }
+    }
+
+    var nextApprovalExpiry: Date? {
+        core.inbox.items.map(\.envelope.request.expiresAt).min()
+    }
 
     var appVersionDisplay: String {
         let short = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.0"
-        let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String
-        if let build, !build.isEmpty {
+        if let build = Bundle.main.object(forInfoDictionaryKey: "CFBundleVersion") as? String, !build.isEmpty {
             return "\(short) (\(build))"
         }
         return short
     }
 
-    override init() {
-        if let raw = UserDefaults.standard.string(forKey: DefaultsKey.deviceID),
-           let id = UUID(uuidString: raw) {
-            self.deviceID = id
-        } else {
-            let newID = UUID()
-            UserDefaults.standard.set(newID.uuidString, forKey: DefaultsKey.deviceID)
-            self.deviceID = newID
-        }
-        let accessGroup = KeychainMasterKeyringStore.resolveAccessGroup()
-        let keyring = KeychainMasterKeyringStore(accessGroup: accessGroup, allowLocalOSSFallback: true)
-        self.masterKeyring = keyring
-        self.vault = EncryptedVaultStore(keyringStore: keyring)
-        #if targetEnvironment(simulator)
-        self.deviceKeyProvider = SecureEnclaveDeviceKeyProvider(accessGroup: accessGroup, allowSoftwareFallback: true)
-        #else
-        self.deviceKeyProvider = SecureEnclaveDeviceKeyProvider(accessGroup: accessGroup, allowSoftwareFallback: false)
-        #endif
-        self.cloudKitRelay = CloudKitPrivateDatabaseTransport()
-        self.inMemoryRelay = InMemoryCloudKitTransport()
-        self.allowWatchHighRiskApprovals = UserDefaults.standard.bool(forKey: DefaultsKey.allowHighRisk)
-        self.cloudKitEnabled = UserDefaults.standard.object(forKey: DefaultsKey.cloudKitEnabled) as? Bool ?? true
+    func start() async {
+        async let initialSync = sync(.launch)
+        _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound])
+        _ = await initialSync
+    }
 
-        super.init()
-        Self.shared = self
-        activateWatchConnectivity()
-        UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { _, _ in }
-        syncVaultWithCloudKit()
+    fileprivate func updateCompanionState(reachable: Bool) {
+        companionReachable = reachable
+        if !hasSentIdentityToCompanion, let descriptor = try? identity.descriptor() {
+            hasSentIdentityToCompanion = companion.send(.registerDevice(descriptor))
+        }
+        if reachable { _ = companion.send(.requestSync) }
     }
 
     private func registerSilentSubscriptionsIfNeeded() {
-        guard !hasRegisteredSilentSubscriptions, !isRegisteringSilentSubscriptions else { return }
-        isRegisteringSilentSubscriptions = true
-        let registration = Task.detached { [cloudKitRelay] in
-            try cloudKitRelay.registerSilentSubscriptions()
-        }
-        Task { @MainActor in
-            if case .success = await registration.result {
-                hasRegisteredSilentSubscriptions = true
+        guard cloudKitSyncEnabled, !hasRegisteredSubscriptions, !isRegisteringSubscriptions else { return }
+        isRegisteringSubscriptions = true
+        Task {
+            defer { isRegisteringSubscriptions = false }
+            do {
+                try await Task.detached { [relay] in try relay.registerSilentSubscriptions() }.value
+                hasRegisteredSubscriptions = true
+            } catch {
+                // The next sync can retry registration.
             }
-            isRegisteringSilentSubscriptions = false
         }
     }
 
-    func syncVaultWithCloudKit(completion: (@MainActor (Bool) -> Void)? = nil) {
-        guard cloudKitEnabled else {
-            completion?(false)
-            return
-        }
+    @discardableResult
+    func sync(_ trigger: SyncTrigger) async -> WKBackgroundFetchResult {
+        guard cloudKitSyncEnabled else { return .noData }
         registerSilentSubscriptionsIfNeeded()
-        guard !isSyncingVault else {
-            pendingVaultSyncAfterCurrent = true
-            completion?(false)
-            return
+        do {
+            let outcome = try await core.sync.request(trigger)
+            guard !outcome.skippedBecauseDisabled else { return .noData }
+            return outcome.receivedCount > 0 ? .newData : .noData
+        } catch {
+            return .failed
         }
+    }
 
-        isSyncingVault = true
-        let sync = Task.detached { [vault, cloudKitRelay] in
-            try VaultCloudKitSyncEngine.synchronize(vault: vault, transport: cloudKitRelay)
-        }
-        Task { @MainActor in
-            let succeeded = (try? await sync.value) != nil
-            isSyncingVault = false
-            if pendingVaultSyncAfterCurrent {
-                pendingVaultSyncAfterCurrent = false
-                syncVaultWithCloudKit()
+    @discardableResult
+    func refreshApprovals(trigger: SyncTrigger) async -> WKBackgroundFetchResult {
+        if trigger == .userInitiated { updateCompanionState(reachable: companionReachable) }
+        guard cloudKitSyncEnabled else { return .noData }
+
+        let previous = core.inbox.items
+        do {
+            try await core.inbox.refresh()
+            guard cloudKitSyncEnabled else { return .noData }
+            return core.inbox.items == previous ? .noData : .newData
+        } catch is CancellationError {
+            return .noData
+        } catch {
+            if trigger == .userInitiated {
+                core.status.post(.error, "승인 요청을 불러오지 못했습니다. \(error.localizedDescription)")
             }
-            completion?(succeeded)
+            return .failed
         }
     }
 
-    func handleRemotePushNotification(isDismissal: Bool) async -> Bool {
-        let syncCloudKit = cloudKitEnabled
-        let transport: any CloudKitApprovalRelayTransport = syncCloudKit ? cloudKitRelay : inMemoryRelay
-        let decoded: [WatchPendingApproval]? = await Task.detached {
-            do {
-                let payloads = try transport.fetchPendingApprovalRequests(since: nil)
-                let dec = JSONDecoder()
-                dec.dateDecodingStrategy = .iso8601
-                let now = Date()
-                return payloads.compactMap { raw in
-                    guard let env = try? dec.decode(RelayEnvelopePayload.self, from: raw),
-                          env.request.expiresAt > now
-                    else { return nil }
-                    return WatchPendingApproval(id: env.request.id, request: env.request, challengeNonce: env.challengeNonce)
-                }
-            } catch {
-                return nil
+    func expireApprovals(at deadline: Date) async {
+        do {
+            while deadline > Date() {
+                try await Task.sleep(for: .seconds(max(0, deadline.timeIntervalSinceNow)))
             }
-        }.value
-
-        guard let decoded else { return false }
-        pendingApprovals = decoded
-        if isDismissal || decoded.isEmpty {
-            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-        }
-        return true
+            try Task.checkCancellation()
+            guard nextApprovalExpiry == deadline else { return }
+            // Reapply the current snapshot so the shared policy removes expired requests offline too.
+            core.inbox.receive(core.inbox.items.compactMap { try? ApprovalRelayCodec.encode($0.envelope) })
+        } catch {}
     }
 
-    private func activateWatchConnectivity() {
-        #if canImport(WatchConnectivity)
-        if WCSession.isSupported() {
-            let session = WCSession.default
-            session.delegate = self
-            session.activate()
-            companionReachable = session.isReachable
-        }
-        #endif
+    func approvalBlockReason(for item: InboxItem) -> String? {
+        item.presentation.blockReason(deviceClass: .watch, settings: core.settings)
     }
 
-    private func sendWatchIdentityToCompanion(force: Bool = false) {
-        #if canImport(WatchConnectivity)
-        guard WCSession.isSupported(), force || !hasSentWatchIdentityToCompanionThisSession else { return }
-        let session = WCSession.default
-        guard session.activationState == .activated else { return }
-        guard let pubKey = try? deviceKeyProvider.publicKeyX963() else { return }
-        let payload: [String: Any] = [
-            "type": "watch_register_device",
-            "deviceID": deviceID.uuidString,
-            "deviceName": "Apple Watch",
-            "publicKeyB64": pubKey.base64EncodedString(),
-        ]
-        session.transferUserInfo(payload)
-        hasSentWatchIdentityToCompanionThisSession = true
-        #endif
+    func responseAction(for id: UUID) -> RemoteApprovalAction? { lastDecisions[id] }
+
+    func removeFinishedDecisions() {
+        let pendingIDs = Set(core.inbox.items.map(\.id))
+        lastDecisions = lastDecisions.filter { pendingIDs.contains($0.key) }
     }
 
-    func requestCompanionSync() {
-        #if canImport(WatchConnectivity)
-        guard WCSession.isSupported() else { return }
-        let session = WCSession.default
-        guard session.activationState == .activated, session.isReachable else { return }
-        session.sendMessage(["type": "watch_request_sync"], replyHandler: nil, errorHandler: nil)
-        #endif
-    }
-
-    private func notifyCompanionDecision(requestID: UUID, responseData: Data, needsRelay: Bool) {
-        #if canImport(WatchConnectivity)
-        guard WCSession.isSupported() else { return }
-        let session = WCSession.default
-        guard session.activationState == .activated else { return }
-        let payload: [String: Any] = [
-            "type": "watch_approval_response",
-            "requestID": requestID.uuidString,
-            "responseData": responseData,
-            "needsRelay": needsRelay,
-        ]
-        if session.isReachable {
-            session.sendMessage(payload, replyHandler: nil, errorHandler: nil)
-        }
-        session.transferUserInfo(payload)
-        #endif
-    }
-
-    private func applyCompanionContext(
-        rawEnvelopes: [Data]?,
-        cloudKitOverride: Bool?,
-        vaultSyncTimestamp: TimeInterval?
-    ) {
-        let wasCloudKitEnabled = cloudKitEnabled
-        if let cloudKitOverride, cloudKitOverride != wasCloudKitEnabled {
-            cloudKitEnabled = cloudKitOverride
-        }
-        if let vaultSyncTimestamp, cloudKitEnabled, vaultSyncTimestamp > lastCompanionVaultSyncTimestamp {
-            lastCompanionVaultSyncTimestamp = vaultSyncTimestamp
-            if wasCloudKitEnabled {
-                syncVaultWithCloudKit()
-            }
-        }
-        guard let rawEnvelopes else { return }
-        let dec = JSONDecoder()
-        dec.dateDecodingStrategy = .iso8601
-        let decoded: [WatchPendingApproval] = rawEnvelopes.compactMap { raw in
-            guard let env = try? dec.decode(RelayEnvelopePayload.self, from: raw) else { return nil }
-            return WatchPendingApproval(id: env.request.id, request: env.request, challengeNonce: env.challengeNonce)
-        }
-        pendingApprovals = decoded
-        statusMessage = "iPhone 동기화 완료 (대기 \(decoded.count)건)"
-    }
-
-    func canApproveOnWatch(_ request: ApprovalRequest) -> Bool {
-        if request.requiresHighAssuranceApproval {
-            return allowWatchHighRiskApprovals
-        }
-        return true
-    }
-
-    private struct RelayEnvelopePayload: Codable {
-        let request: ApprovalRequest
-        let challengeNonce: Data
-    }
-
-    func refreshPendingApprovals(manual: Bool = false) {
-        if manual {
-            sendWatchIdentityToCompanion(force: true)
-        }
-        requestCompanionSync()
-        let syncCloudKit = cloudKitEnabled
-        let shouldPublishDevice = syncCloudKit && (manual || !hasPublishedTrustedDeviceThisSession)
-        if shouldPublishDevice {
-            hasPublishedTrustedDeviceThisSession = true
-        }
-        let transport: any CloudKitApprovalRelayTransport = syncCloudKit ? cloudKitRelay : inMemoryRelay
-        let id = deviceID
-        let provider = deviceKeyProvider
-        Task.detached {
-            do {
-                if shouldPublishDevice, let pubKey = try? provider.publicKeyX963() {
-                    let descriptor = DeviceKeyDescriptor(
-                        deviceID: id,
-                        deviceName: "Apple Watch",
-                        publicKeyX963: pubKey
-                    )
-                    try? transport.publishTrustedDevice(descriptor)
-                }
-                let payloads = try transport.fetchPendingApprovalRequests(since: nil)
-                let dec = JSONDecoder()
-                dec.dateDecodingStrategy = .iso8601
-                let decoded: [WatchPendingApproval] = payloads.compactMap { raw in
-                    guard let env = try? dec.decode(RelayEnvelopePayload.self, from: raw) else { return nil }
-                    return WatchPendingApproval(id: env.request.id, request: env.request, challengeNonce: env.challengeNonce)
-                }
-                await MainActor.run {
-                    self.pendingApprovals = decoded
-                    self.statusMessage = "CloudKit 확인 완료 (대기 \(decoded.count)건 · 기기 등록됨)"
-                }
-            } catch {
-                await MainActor.run {
-                    self.statusMessage = "CloudKit 오류: \(error.localizedDescription)"
-                }
-            }
-        }
-    }
-
-    func respond(_ item: WatchPendingApproval, approve: Bool) {
-        if approve && !canApproveOnWatch(item.request) {
-            statusMessage = "고위험 요청(.strict / --once / Sealed Drop / 셸)은 Watch에서 기본 차단됩니다."
-            return
-        }
-
-        let transport: any CloudKitApprovalRelayTransport = cloudKitEnabled ? cloudKitRelay : inMemoryRelay
-        let id = deviceID
-        let provider = deviceKeyProvider
-        let vaultStore = vault
-
-        Task.detached {
-            do {
-                var dekBoxes: [HPKEDEKBox]? = nil
-                if approve, let macPub = item.request.macEphemeralPublicKey, !item.request.wrappedDEKs.isEmpty {
-                    let digest = CanonicalRequestDigest.compute(for: item.request, challengeNonce: item.challengeNonce)
-                    var sealedList: [HPKEDEKBox] = []
-                    for desc in item.request.wrappedDEKs {
-                        if var rawDEK = try? vaultStore.unwrapDEK(for: desc.recordID, descriptor: desc) {
-                            defer { MemoryZeroizer.zeroize(&rawDEK) }
-                            let box = try HPKEDEKCrypto.sealDEK(
-                                dekData: rawDEK,
-                                recordID: desc.recordID,
-                                masterKeyID: desc.masterKeyID,
-                                macEphemeralPublicKey: macPub,
-                                requestDigest: digest,
-                                responderDeviceID: id
-                            )
-                            sealedList.append(box)
-                        }
-                    }
-                    if !sealedList.isEmpty { dekBoxes = sealedList }
-                }
-
-                let response = try SignedRemoteApprovalResponse.createWYSIWYSSigned(
-                    for: item.request,
-                    deviceID: id,
-                    deviceClass: .watch,
-                    action: approve ? .approve : .deny,
-                    challengeNonce: item.challengeNonce,
-                    unwrappedDEKs: dekBoxes,
-                    using: provider
-                )
-                let enc = JSONEncoder()
-                enc.dateEncodingStrategy = .iso8601
-                let responseData = try enc.encode(response)
-                do {
-                    _ = try transport.commitApprovalResponseCAS(
-                        requestID: item.request.id,
-                        responseData: responseData,
-                        expectedChangeTag: nil
-                    )
-                    await MainActor.run {
-                        self.pendingApprovals.removeAll { $0.id == item.id }
-                        self.notifyCompanionDecision(requestID: item.request.id, responseData: responseData, needsRelay: false)
-                        self.statusMessage = approve ? "Watch 승인 완료 (P-256 서명)" : "Watch 거절 전송 완료"
-                    }
-                } catch CloudKitTransportError.serverRecordChanged {
-                    await MainActor.run {
-                        self.pendingApprovals.removeAll { $0.id == item.id }
-                        self.statusMessage = "다른 기기가 먼저 처리하여 자동 해제됨"
-                    }
-                } catch {
-                    await MainActor.run {
-                        self.pendingApprovals.removeAll { $0.id == item.id }
-                        self.notifyCompanionDecision(requestID: item.request.id, responseData: responseData, needsRelay: true)
-                        self.statusMessage = "iPhone 릴레이로 Watch 응답 전송됨"
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    self.statusMessage = "오류: \(error.localizedDescription)"
-                }
-            }
-        }
+    func respond(to item: InboxItem, action: RemoteApprovalAction) async {
+        guard let current = core.inbox.items.first(where: { $0.id == item.id }),
+              current.envelope == item.envelope, current.submissionState != .submitting,
+              current.submissionState != .waitingRelay else { return }
+        lastDecisions[item.id] = action
+        await core.inbox.respond(id: item.id, action: action)
     }
 }
 
-#if canImport(WatchConnectivity)
-extension KCSecretWatchModel: WCSessionDelegate {
-    nonisolated func session(
-        _ session: WCSession,
-        activationDidCompleteWith activationState: WCSessionActivationState,
-        error: Error?
-    ) {
-        let reachable = session.isReachable
-        let context = session.receivedApplicationContext
-        let rawEnvelopes = context["pending_envelopes"] as? [Data]
-        let cloudKitOverride = context["cloudkit_enabled"] as? Bool
-        let vaultSyncTimestamp = context["vaultSyncTimestamp"] as? TimeInterval
-        Task { @MainActor in
-            self.companionReachable = reachable
-            self.applyCompanionContext(
-                rawEnvelopes: rawEnvelopes,
-                cloudKitOverride: cloudKitOverride,
-                vaultSyncTimestamp: vaultSyncTimestamp
-            )
-            self.sendWatchIdentityToCompanion()
-            if reachable {
-                self.requestCompanionSync()
-            }
-        }
-    }
-
-    nonisolated func sessionReachabilityDidChange(_ session: WCSession) {
-        let reachable = session.isReachable
-        Task { @MainActor in
-            self.companionReachable = reachable
-            if reachable {
-                self.sendWatchIdentityToCompanion()
-                self.requestCompanionSync()
-            }
-        }
-    }
-
-    nonisolated func session(_ session: WCSession, didReceiveApplicationContext applicationContext: [String: Any]) {
-        receiveCompanionContext(applicationContext)
-    }
-
-    nonisolated func session(_ session: WCSession, didReceiveMessage message: [String: Any]) {
-        receiveCompanionContext(message)
-    }
-
-    private nonisolated func receiveCompanionContext(_ context: [String: Any]) {
-        let rawEnvelopes = context["pending_envelopes"] as? [Data]
-        let cloudKitOverride = context["cloudkit_enabled"] as? Bool
-        let vaultSyncTimestamp = context["vaultSyncTimestamp"] as? TimeInterval
-        Task { @MainActor in
-            self.applyCompanionContext(
-                rawEnvelopes: rawEnvelopes,
-                cloudKitOverride: cloudKitOverride,
-                vaultSyncTimestamp: vaultSyncTimestamp
-            )
-        }
-    }
-}
-#endif
-
-#if canImport(WatchKit)
 final class KCSecretWatchDelegate: NSObject, WKApplicationDelegate, UNUserNotificationCenterDelegate {
     func applicationDidFinishLaunching() {
         UNUserNotificationCenter.current().delegate = self
@@ -449,24 +303,19 @@ final class KCSecretWatchDelegate: NSObject, WKApplicationDelegate, UNUserNotifi
     }
 
     func didReceiveRemoteNotification(_ userInfo: [AnyHashable: Any]) async -> WKBackgroundFetchResult {
-        if CloudKitNotificationRouter.classify(userInfo: userInfo) == .vaultChanged {
-            guard let model = KCSecretWatchModel.shared else { return .noData }
-            return await withCheckedContinuation { continuation in
-                model.syncVaultWithCloudKit { succeeded in
-                    continuation.resume(returning: succeeded ? .newData : .failed)
-                }
-            }
+        let kind = CloudKitNotificationRouter.classify(userInfo: userInfo)
+        let isDismissal = CKNotification(fromRemoteNotificationDictionary: userInfo)?.subscriptionID
+            == "kc-secret-approval-dismiss-silent-v4"
+        guard let model = KCSecretWatchModel.shared else {
+            if isDismissal { UNUserNotificationCenter.current().removeAllDeliveredNotifications() }
+            return .noData
         }
-        let ckNotification = CKNotification(fromRemoteNotificationDictionary: userInfo)
-        let isDismissal = ckNotification?.subscriptionID == "kc-secret-approval-dismiss-silent-v4"
-        if let model = KCSecretWatchModel.shared {
-            let ok = await model.handleRemotePushNotification(isDismissal: isDismissal)
-            return ok ? .newData : .failed
-        }
-        if isDismissal {
+        if kind == .vaultChanged { return await model.sync(.push) }
+        let result = await model.refreshApprovals(trigger: .push)
+        if isDismissal || (result != .failed && model.core.inbox.items.isEmpty) {
             UNUserNotificationCenter.current().removeAllDeliveredNotifications()
         }
-        return .noData
+        return result
     }
 
     nonisolated func userNotificationCenter(
@@ -474,94 +323,172 @@ final class KCSecretWatchDelegate: NSObject, WKApplicationDelegate, UNUserNotifi
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        Task { @MainActor in
-            KCSecretWatchModel.shared?.refreshPendingApprovals()
-        }
+        Task { @MainActor in _ = await KCSecretWatchModel.shared?.refreshApprovals(trigger: .push) }
         completionHandler([.banner, .sound, .list])
     }
 }
-#endif
+
+private struct WatchApprovalCard: View {
+    let model: KCSecretWatchModel
+    let item: InboxItem
+
+    var body: some View {
+        let presentation = item.presentation
+        let blockReason = model.approvalBlockReason(for: item)
+        VStack(alignment: .leading, spacing: 6) {
+            Label(presentation.actionTitle, systemImage: presentation.systemImage)
+                .font(.headline)
+                .foregroundStyle(item.envelope.request.isPermanentLease ? .red : .primary)
+            if !presentation.targetSummary.isEmpty {
+                Text(presentation.targetSummary).font(.caption)
+            }
+            LabeledContent("요청 기기", value: presentation.requesterLabel)
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+
+            if let blockReason {
+                Text(blockReason).font(.caption2).foregroundStyle(.secondary)
+            }
+
+            switch item.submissionState {
+            case .idle:
+                decisionButtons(blockReason: blockReason)
+            case .submitting:
+                ProgressView("응답 처리 중")
+                decisionButtons(blockReason: blockReason).disabled(true)
+            case .waitingRelay:
+                Label("iPhone 전달 대기 중", systemImage: "iphone.and.arrow.forward")
+                    .font(.caption2.weight(.semibold))
+            case .failed(let reason):
+                Label(reason, systemImage: "exclamationmark.circle")
+                    .font(.caption2)
+                    .foregroundStyle(.red)
+                if let action = model.responseAction(for: item.id) {
+                    Button("다시 시도") { Task { await model.respond(to: item, action: action) } }
+                        .disabled(action != .deny && blockReason != nil)
+                }
+                decisionButtons(blockReason: blockReason)
+            }
+        }
+        .padding(.vertical, 4)
+    }
+
+    private func decisionButtons(blockReason: String?) -> some View {
+        HStack {
+            Button("거절", role: .destructive) { Task { await model.respond(to: item, action: .deny) } }
+            Button("승인") { Task { await model.respond(to: item, action: .approve) } }
+                .disabled(blockReason != nil)
+        }
+        .buttonStyle(.bordered)
+    }
+}
 
 @main
 struct KCSecretWatchApp: App {
-    #if canImport(WatchKit)
     @WKApplicationDelegateAdaptor(KCSecretWatchDelegate.self) private var watchDelegate
-    #endif
     @Environment(\.scenePhase) private var scenePhase
-    @StateObject private var model = KCSecretWatchModel()
+    @State private var model = KCSecretWatchModel()
 
     var body: some Scene {
+        @Bindable var model = model
         WindowGroup {
             NavigationStack {
                 List {
-                    if let msg = model.statusMessage {
-                        Text(msg)
-                            .font(.caption2)
-                            .foregroundStyle(.secondary)
+                    if let message = model.core.status.current {
+                        Text(message.text).font(.caption).foregroundStyle(.secondary)
                     }
-
                     Section("승인 대기") {
-                        if model.pendingApprovals.isEmpty {
-                            Text("대기 중인 요청이 없습니다.")
-                                .font(.caption2)
-                                .foregroundStyle(.secondary)
-                        } else {
-                            ForEach(model.pendingApprovals) { item in
-                                VStack(alignment: .leading, spacing: 6) {
-                                    Text(item.request.keys.joined(separator: ", "))
-                                        .font(.headline)
-                                    Text(item.request.commandSummary ?? item.request.action ?? "요청")
+                        if model.core.inbox.items.isEmpty {
+                            if let error = model.core.inbox.lastRefreshError {
+                                VStack(alignment: .leading, spacing: 4) {
+                                    Label("불러오기 실패", systemImage: "exclamationmark.icloud")
+                                        .font(.caption.weight(.semibold))
+                                    Text(error)
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
-                                    if !model.canApproveOnWatch(item.request) {
-                                        Text("고위험 요청은 Watch에서 기본 차단됩니다.")
+                                }
+                            } else if model.core.inbox.lastRefreshedAt == nil && model.core.inbox.isRefreshing {
+                                ProgressView("요청 확인 중")
+                            } else {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text("대기 중인 요청이 없습니다.")
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                    if let checkedAt = model.core.inbox.lastRefreshedAt {
+                                        Text("마지막 확인 \(checkedAt.formatted(date: .omitted, time: .shortened))")
                                             .font(.caption2)
-                                            .foregroundStyle(.red)
-                                    }
-                                    HStack {
-                                        Button("거절", role: .destructive) {
-                                            model.respond(item, approve: false)
-                                        }
-                                        Button("승인") {
-                                            model.respond(item, approve: true)
-                                        }
-                                        .disabled(!model.canApproveOnWatch(item.request))
+                                            .foregroundStyle(.tertiary)
                                     }
                                 }
                             }
+                        } else {
+                            ForEach(model.core.inbox.items) { item in WatchApprovalCard(model: model, item: item) }
                         }
+                    }
+
+                    Section("CloudKit") {
+                        Toggle(
+                            model.cloudKitSyncEnabled ? "자동 동기화 켜짐" : "자동 동기화 꺼짐",
+                            isOn: $model.cloudKitSyncEnabled
+                        )
+                        LabeledContent("등록 기기", value: registeredDevices)
+                        LabeledContent("마지막 동기화 시각", value: lastSyncTime)
+                        if case .failed(let reason) = model.core.sync.phase, model.cloudKitSyncEnabled {
+                            Label(reason, systemImage: "exclamationmark.icloud").font(.caption2)
+                        }
+                        Button("지금 동기화") {
+                            Task {
+                                await model.sync(.userInitiated)
+                                await model.refreshApprovals(trigger: .userInitiated)
+                            }
+                        }
+                        .disabled(!model.cloudKitSyncEnabled || model.core.sync.phase == .syncing)
                     }
 
                     Section("연동 및 정책") {
                         Label(
-                            model.companionReachable ? "iPhone 연결됨" : "독립 모드 (CloudKit)",
-                            systemImage: model.companionReachable ? "iphone.and.arrow.forward" : "icloud"
+                            model.companionReachable ? "iPhone 연결됨" : "iPhone 연결 대기",
+                            systemImage: "iphone"
                         )
-                        .font(.caption2)
-                        .foregroundStyle(model.companionReachable ? .green : .secondary)
-                        Toggle("CloudKit 직접 수신", isOn: $model.cloudKitEnabled)
-                        Toggle("고위험(.strict/1회/셸) 허용", isOn: $model.allowWatchHighRiskApprovals)
-                        Button("요청 및 기기 동기화") {
-                            model.refreshPendingApprovals(manual: true)
-                        }
-                        Text("버전 v\(model.appVersionDisplay)")
-                            .font(.caption2.monospaced())
-                            .foregroundStyle(.secondary)
+                        Toggle("고위험 승인 허용", isOn: $model.allowWatchHighRiskApprovals)
+                        Text("버전 v\(model.appVersionDisplay)").font(.caption2.monospaced())
                     }
                 }
                 .navigationTitle("kc-secret")
+                .task { await model.start() }
                 .onChange(of: scenePhase) { _, phase in
-                    if phase == .active {
-                        model.syncVaultWithCloudKit()
+                    if phase == .active { Task { await model.sync(.foreground) } }
+                }
+                .onChange(of: model.cloudKitSyncEnabled) { _, enabled in
+                    if enabled {
+                        Task { await model.sync(.foreground) }
+                        Task { await model.refreshApprovals(trigger: .foreground) }
+                    } else {
+                        model.core.status.dismiss()
                     }
+                }
+                .onChange(of: model.core.inbox.items.map(\.id)) { _, _ in
+                    model.removeFinishedDecisions()
+                }
+                .task(id: model.nextApprovalExpiry) {
+                    if let deadline = model.nextApprovalExpiry { await model.expireApprovals(at: deadline) }
                 }
                 .task {
                     while !Task.isCancelled {
-                        model.refreshPendingApprovals()
-                        try? await Task.sleep(for: .seconds(4))
+                        await model.refreshApprovals(trigger: .periodic)
+                        do { try await Task.sleep(for: .seconds(4)) } catch { return }
                     }
                 }
             }
         }
+    }
+
+    private var registeredDevices: String {
+        guard let outcome = model.core.sync.lastOutcome, !outcome.skippedBecauseDisabled else { return "확인 전" }
+        return "\(outcome.discoveredDevices.count + 1)대"
+    }
+
+    private var lastSyncTime: String {
+        model.core.sync.lastCompletedAt?.formatted(date: .abbreviated, time: .shortened) ?? "기록 없음"
     }
 }

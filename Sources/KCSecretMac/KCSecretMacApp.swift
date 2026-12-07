@@ -2,227 +2,101 @@ import AppKit
 import CoreGraphics
 import CryptoKit
 import Foundation
+import KcSecretAppCore
 import KcSecretCrypto
 import KcSecretDomain
 import KcSecretMacRuntime
 import KcSecretProtocol
 import KcSecretStorage
-import Security
+import Observation
 import SwiftUI
 
-private extension ApprovalRequest {
-    static func proxyAuthScopeDigest(domain: String, reason: String) -> String {
-        SHA256.hash(data: Data("proxy_auth|\(domain)|\(reason)".utf8))
-            .map { String(format: "%02x", $0) }.joined()
-    }
-
-    var hasValidProxyAuthScope: Bool {
-        guard action == "proxy_auth" else { return true }
-        guard keys.isEmpty, wrappedDEKs.isEmpty, macEphemeralPublicKey == nil,
-              let domain, let reason, commandSummary == reason else { return false }
-        return leaseScopeDigest == Self.proxyAuthScopeDigest(domain: domain, reason: reason)
-    }
-}
-
-enum MacStatusBannerKind: Equatable {
-    case info
-    case success
-    case error
-
-    var systemImage: String {
-        switch self {
-        case .info: return "info.circle.fill"
-        case .success: return "checkmark.circle.fill"
-        case .error: return "exclamationmark.triangle.fill"
-        }
-    }
-
-    var tint: Color {
-        switch self {
-        case .info: return .accentColor
-        case .success: return .green
-        case .error: return .red
-        }
-    }
-}
-
-struct MacStatusBannerMessage: Equatable, Identifiable {
-    let id = UUID()
-    let kind: MacStatusBannerKind
-    let text: String
-}
-
-struct MacStatusBannerView: View {
-    let banner: MacStatusBannerMessage
-    var onDismiss: (() -> Void)? = nil
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 8) {
-            Image(systemName: banner.kind.systemImage)
-                .font(.caption.weight(.semibold))
-                .foregroundStyle(banner.kind.tint)
-                .padding(.top, 1)
-
-            Text(banner.text)
-                .font(.caption)
-                .foregroundStyle(.primary)
-                .fixedSize(horizontal: false, vertical: true)
-
-            Spacer(minLength: 4)
-
-            if let onDismiss {
-                Button {
-                    onDismiss()
-                } label: {
-                    Image(systemName: "xmark")
-                        .font(.caption2.weight(.semibold))
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .help("알림 닫기")
-            }
-        }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background(banner.kind.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
-        .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(banner.kind.tint.opacity(0.25), lineWidth: 1)
-        )
-    }
-}
-
-private final class CloudKitRelayFlag: @unchecked Sendable {
-    private let lock = NSLock()
-    private var _enabled: Bool
-
-    init(_ enabled: Bool) {
-        self._enabled = enabled
-    }
-
-    var enabled: Bool {
-        get {
-            lock.lock()
-            defer { lock.unlock() }
-            return _enabled
-        }
-        set {
-            lock.lock()
-            _enabled = newValue
-            lock.unlock()
-        }
-    }
-}
-
+/// Mac composition root.
+///
+/// `AppCore` is the single owner of vault session/lock, CloudKit sync, the remote approval inbox, proxy auth and the
+/// status feed. This model only owns what is Mac-specific: the daemon + IPC server, Swiftail, the login.keychain-db
+/// bridge, passkeys, the local `ApprovalQueueController`, the floating approval panel and OS lock/sleep observers.
 @MainActor
 final class KCSecretMacAppModel: ObservableObject {
     private enum DefaultsKey {
-        static let remoteSettings = "io.kc-secret.remote-settings.v3"
         static let localMacDeviceID = "io.kc-secret.mac.device-id.v3"
     }
 
-    @Published var isUnlocked: Bool = false
+    // MARK: Mac-only presentation state
+
     @Published var isWaitingForRemoteUnlock: Bool = false
-    @Published var isSyncingCloudKit: Bool = false
-    @Published var lastSyncedAt: Date?
-    @Published var lastCopiedRecordID: UUID?
-    @Published var openNewSecretComposerTrigger: Int = 0
+    /// Set by "+ 새 항목"; consumed by `VaultWorkspaceTab` once it is mounted and unlocked.
+    @Published var pendingOpenNewComposer: Bool = false
     @Published var selectedWindowTab: Int = 0
-    @Published var searchText: String = ""
-    @Published var records: [SecretRecordMetadata] = []
+    @Published private(set) var recentlyCopiedRecordID: UUID?
+    @Published private(set) var protectedItemCount: Int = 0
     @Published private(set) var pendingApprovals: [PendingApprovalItem] = [] {
-        didSet {
-            let previousIDs = Set(oldValue.map(\.id)).union(remoteIncomingRequests.map(\.request.id))
-            updateApprovalPanel(previousRequestIDs: previousIDs)
-        }
+        didSet { updateApprovalPanel() }
     }
-    @Published private(set) var remoteIncomingRequests: [HybridApprovalDispatchEnvelope] = [] {
-        didSet {
-            let previousIDs = Set(oldValue.map(\.request.id)).union(pendingApprovals.map(\.id))
-            updateApprovalPanel(previousRequestIDs: previousIDs)
-        }
-    }
-    @Published private(set) var remoteRespondingRequestIDs: Set<UUID> = []
-    @Published var proxyAuthStatus: String?
-    @Published private(set) var isRequestingProxyAuth: Bool = false
     @Published var auditEntries: [AuditEntry] = []
     @Published var passkeys: [PasskeyCredentialDescriptor] = []
     @Published var bridgedItems: [LoginKeychainBridgeEntry] = []
     @Published var pairedDevices: [DeviceKeyDescriptor] = []
     @Published var activeLeaseCount: Int = 0
-    @Published var settings: RemoteSecuritySettings
+    @Published var activeLeases: [CapabilityLeaseRecord] = []
     @Published var swiftailSnapshot: SwiftailNodeSnapshot = SwiftailNodeSnapshot()
-    @Published var statusBanner: MacStatusBannerMessage?
     @Published var pairingQRImage: CGImage?
     @Published var pairingLinkPreview: String?
     @Published var activePairingInvite: PairingInvitePayload?
     @Published var pairingSASCode: String?
     @Published var didCopyPairingLink: Bool = false
+    @Published private(set) var pendingManualPeer: PendingManualPeer?
 
-    let masterKeyring: KeychainMasterKeyringStore
+    // MARK: Core + Mac runtime
+
+    let core: AppCore
     let vault: EncryptedVaultStore
-    let migratingStore: MigratingSecretStore
     let passkeyStore: PasskeyCredentialStore
     let deviceKeyStore: DeviceKeyStore
-    let localDeviceKeyProvider: SoftwareDeviceKeyProvider
-    let localDeviceID: UUID
+    let identity: DeviceIdentity
     let loginBridgeStore: LoginKeychainBridgeStore
-    let cloudKitRelay: CloudKitPrivateDatabaseTransport
-    let inMemoryRelay: InMemoryCloudKitTransport
     let hybridOrchestrator: HybridApprovalOrchestrator
     let auditLog: AuditLogStore
-    let localAuthenticator: SystemLocalAuthenticator
     let swiftailProvider: SwiftailTransportProvider
     let approvalQueue: ApprovalQueueController
     let daemonService: DaemonService
     let ipcServer: UnixSocketIPCServer
     let clipboardManager: AutoClearingClipboardManager
+    let approvalPanel = MacApprovalPanelController()
 
-    /// Most recently created model; lets the app delegate and the daemon callback reach the model.
-    static weak var shared: KCSecretMacAppModel?
+    var localDeviceID: UUID { identity.id }
 
+    private let authRecorder: MacAuthMethodRecorder
     private var activePairingPrivateKey: Curve25519.KeyAgreement.PrivateKey?
-    private let cloudKitRelayFlag: CloudKitRelayFlag
-    private let localHostName = Host.current().localizedName ?? "Mac"
+    private let localHostName: String
     private var dismissedPanelRequestIDs: Set<UUID> = []
-    private let proxyAuthQueue = DispatchQueue(label: "dev.oozoofrog.kcsecret.proxy-auth", qos: .userInitiated)
-    private var activeProxyAuthRequestID: UUID?
-    private var proxyAuthWork: (item: DispatchWorkItem, completion: DispatchGroup)?
+    private var lastPanelRequestIDs: Set<UUID> = []
+    private var lastProcessedSyncCompletion: Date?
+    private var lastSeenVaultModificationDate: Date?
+    private var remoteUnlockTask: Task<Void, Never>?
+    private var didPrepareForQuit = false
     private nonisolated(unsafe) var lockObservers: [NSObjectProtocol] = []
     private nonisolated(unsafe) var foregroundObserver: NSObjectProtocol?
     private nonisolated(unsafe) var periodicSyncTask: Task<Void, Never>?
 
-    // Auto-sync state (single-flight with trailing coalescing).
-    private var pendingSyncAfterCurrent = false
-    private var pendingForceUploadAfterCurrent = false
-    private var didPublishTrustedDeviceThisSession = false
-    private var lastSeenVaultModificationDate: Date?
-
     private static let foregroundSyncThrottle: TimeInterval = 5
-    private static let periodicCheckInterval: UInt64 = 60
+    private static let periodicCheckInterval: TimeInterval = 60
     /// Even when `vault.v2.json` is unchanged, pull remote changes at least this often.
     private static let periodicPullInterval: TimeInterval = 300
 
     init() {
-        let loadedSettings: RemoteSecuritySettings
-        if let data = UserDefaults.standard.data(forKey: DefaultsKey.remoteSettings),
-           let decoded = try? JSONDecoder().decode(RemoteSecuritySettings.self, from: data) {
-            loadedSettings = decoded
+        let defaults = UserDefaults.standard
+        let deviceID: UUID
+        if let raw = defaults.string(forKey: DefaultsKey.localMacDeviceID), let id = UUID(uuidString: raw) {
+            deviceID = id
         } else {
-            loadedSettings = RemoteSecuritySettings()
+            deviceID = UUID()
+            defaults.set(deviceID.uuidString, forKey: DefaultsKey.localMacDeviceID)
         }
-        self.settings = loadedSettings
 
-        let savedDeviceID: UUID
-        if let raw = UserDefaults.standard.string(forKey: DefaultsKey.localMacDeviceID),
-           let id = UUID(uuidString: raw) {
-            savedDeviceID = id
-        } else {
-            savedDeviceID = UUID()
-            UserDefaults.standard.set(savedDeviceID.uuidString, forKey: DefaultsKey.localMacDeviceID)
-        }
-        self.localDeviceID = savedDeviceID
+        let settingsStore = MacDeviceSettingsStore()
+        let loadedSettings = settingsStore.load()
+        let hostName = Host.current().localizedName ?? "Mac"
 
         let keyring = KeychainMasterKeyringStore(
             accessGroup: KeychainMasterKeyringStore.resolveAccessGroup(),
@@ -238,17 +112,20 @@ final class KCSecretMacAppModel: ObservableObject {
             allowlistFileURL: LoginKeychainBridgeStore.defaultAllowlistURL(),
             backend: SystemMacLoginKeychainBackend()
         )
-        let ckRelay = CloudKitPrivateDatabaseTransport()
-        let memRelay = InMemoryCloudKitTransport()
-        let ckFlag = CloudKitRelayFlag(loadedSettings.cloudKitSyncEnabled)
-        self.cloudKitRelayFlag = ckFlag
+
+        let selector = RelayTransportSelector(
+            isCloudKitEnabled: loadedSettings.cloudKitSyncEnabled,
+            cloudKitTransport: CloudKitPrivateDatabaseTransport()
+        )
+        let identity = DeviceIdentity(
+            id: deviceID, name: hostName, deviceClass: .mac, signer: SoftwareDeviceKeyProvider()
+        )
         let orchestrator = HybridApprovalOrchestrator(
-            pairedDevices: { deviceStore.list().filter { $0.deviceID != savedDeviceID } },
-            cloudKitRelay: ckRelay,
-            requesterDeviceID: savedDeviceID,
+            pairedDevices: { deviceStore.list().filter { $0.deviceID != deviceID } },
+            requesterDeviceID: deviceID,
             pollInterval: 1.5,
             defaultTimeoutSeconds: 95,
-            cloudKitRelayProvider: { ckFlag.enabled ? (ckRelay as any CloudKitApprovalRelayTransport) : memRelay }
+            cloudKitRelayProvider: { selector.activeTransport() }
         )
 
         let clipboard = AutoClearingClipboardManager(
@@ -267,27 +144,84 @@ final class KCSecretMacAppModel: ObservableObject {
             }
         )
 
-        self.masterKeyring = keyring
+        let recorder = MacAuthMethodRecorder()
+        let remoteAuthSettingsBox = MacWeakBox<KCSecretMacAppModel>()
+        let localOnlyAuthenticator = MacUserPresenceAuthenticator(
+            local: localAuth,
+            recorder: recorder,
+            isScreenLocked: { KCSecretMacAppModel.isScreenLocked() },
+            remoteApproval: nil
+        )
+        let core = AppCore(
+            vault: vault,
+            identity: identity,
+            authenticator: MacUserPresenceAuthenticator(
+                local: localAuth,
+                recorder: recorder,
+                isScreenLocked: { KCSecretMacAppModel.isScreenLocked() },
+                remoteApproval: { reason in
+                    let shouldUseRemote = await MainActor.run { () -> Bool in
+                        guard let model = remoteAuthSettingsBox.object else { return false }
+                        let ok = model.core.settings.cloudKitSyncEnabled
+                            && model.core.settings.allowRemoteIOSUnlock
+                            && orchestrator.isAvailable
+                        if ok {
+                            model.setBanner(.info, "iPhone Face ID 승인을 요청했습니다: \(reason)")
+                        }
+                        return ok
+                    }
+                    guard shouldUseRemote else {
+                        return .unavailable("Remote iPhone approval unavailable.")
+                    }
+                    let actionKind: ApprovalActionKind = reason.contains("보기") || reason.contains("표시")
+                        ? .revealSecret
+                        : .clipboardCopy
+                    let req = ApprovalRequest(
+                        keys: [reason],
+                        action: actionKind.rawValue,
+                        reason: reason,
+                        commandSummary: reason,
+                        callerProcess: "KCSecretMac",
+                        requiredAuthLevel: .strict,
+                        allowRemoteUnlock: true,
+                        preferRemoteUnlock: true,
+                        requesterDeviceID: deviceID,
+                        allowWatchHighRiskApprovals: false
+                    )
+                    return try await orchestrator.requestApprovalAsync(req).decision
+                }
+            ),
+            approvalAuthenticator: localOnlyAuthenticator,
+            clipboard: MacSecretClipboard(manager: clipboard),
+            settingsStore: settingsStore,
+            transportSelector: selector,
+            onBeforeSync: { _ = try? vault.rewrapLegacyMasterKeyRecordsIfNeeded() },
+            requestProxyApproval: { request in try await orchestrator.requestApprovalAsync(request).decision }
+        )
+
+        self.core = core
         self.vault = vault
-        self.migratingStore = migratingStore
         self.passkeyStore = PasskeyCredentialStore()
         self.deviceKeyStore = deviceStore
-        self.localDeviceKeyProvider = SoftwareDeviceKeyProvider()
+        self.identity = identity
         self.loginBridgeStore = bridgeStore
-        self.cloudKitRelay = ckRelay
-        self.inMemoryRelay = memRelay
         self.hybridOrchestrator = orchestrator
         self.auditLog = auditLog
-        self.localAuthenticator = localAuth
         self.swiftailProvider = swiftail
         self.clipboardManager = clipboard
+        self.authRecorder = recorder
+        self.localHostName = hostName
 
-        let queue = ApprovalQueueController(
-            localAuthenticator: localAuth,
-            timeoutSeconds: 95
-        )
+        let queue = ApprovalQueueController(localAuthenticator: localAuth, timeoutSeconds: 95)
         self.approvalQueue = queue
 
+        let modelBox = MacWeakBox<KCSecretMacAppModel>()
+        let permanentLeaseStore = EncryptedPermanentLeaseStore(
+            keyProvider: KeychainPermanentLeaseKeyProvider(
+                accessGroup: KeychainMasterKeyringStore.resolveAccessGroup()
+            )
+        )
+        let leaseRegistry = CapabilityLeaseRegistry(persistence: permanentLeaseStore)
         let daemon = DaemonService(
             store: migratingStore,
             auditLog: auditLog,
@@ -296,20 +230,29 @@ final class KCSecretMacAppModel: ObservableObject {
             swiftailProvider: swiftail,
             interactiveApproval: queue,
             interactiveSecretEntry: NativeGUIEntryAdapter(),
+            leaseRegistry: leaseRegistry,
             loginBridgeStore: bridgeStore,
             masterKeyringStore: keyring,
-            settings: loadedSettings,
+            settings: MacDeviceSettingsStore.remoteSecuritySettings(from: loadedSettings),
             initiallyUnlocked: false,
             onVaultDidMutate: {
-                // Daemon/CLI vault mutations: coalesced silent sync on the main actor.
-                Task { @MainActor in
-                    KCSecretMacAppModel.shared?.autoSyncIfEnabled()
-                }
+                // Daemon/CLI vault mutations: reload the visible list and request a coalesced sync through the core.
+                Task { @MainActor in modelBox.object?.handleDaemonVaultMutation() }
+            },
+            onLeaseDidMutate: {
+                Task { @MainActor in modelBox.object?.refreshLeases() }
             }
         )
         self.daemonService = daemon
         self.ipcServer = UnixSocketIPCServer(onClientDisconnect: { daemon.handleClientDisconnect($0) }) { request, peer in
             daemon.handle(request, peer: peer)
+        }
+        modelBox.object = self
+        remoteAuthSettingsBox.object = self
+
+        // One owner for the daemon lock flag: it follows `core.vault.lockState`, never a parallel boolean.
+        core.vault.onLockStateChanged = { [weak self] unlocked in
+            self?.vaultLockStateDidChange(unlocked: unlocked)
         }
 
         queue.setQueueObserver { [weak self] items in
@@ -324,68 +267,15 @@ final class KCSecretMacAppModel: ObservableObject {
             }
         }
 
-        // Immediately zeroize cached Master Keys and revoke active Capability Leases when the Mac locks or sleeps.
-        let wsObs = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.screensDidSleepNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.lock()
-            }
-        }
-        let resignObs = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.sessionDidResignActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.lock()
-            }
-        }
-        let distObs = DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.apple.screenIsLocked"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                // Revoke UI automation leases first and explicitly; the existing vault lock below is unchanged.
-                self?.daemonService.revokeUIAppLeases(reason: "Mac screen locked")
-                self?.lock()
-                MacApprovalPanelController.shared.close()
-            }
-        }
-        let unlockObs = DistributedNotificationCenter.default().addObserver(
-            forName: Notification.Name("com.apple.screenIsUnlocked"),
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.settings.cloudKitSyncEnabled {
-                    self.refreshRemoteRelayRequests(silent: true)
-                }
-            }
-        }
-        self.lockObservers = [wsObs, resignObs, distObs, unlockObs]
-
-        self.foregroundObserver = NotificationCenter.default.addObserver(
-            forName: NSApplication.didBecomeActiveNotification,
-            object: nil,
-            queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor [weak self] in
-                self?.syncOnForegroundIfNeeded()
-            }
-        }
+        installSystemObservers()
 
         startIPCServer()
         refresh()
-        Self.shared = self
+        observeCore()
         if loadedSettings.cloudKitSyncEnabled {
             registerCloudKitSubscriptions()
             refreshRemoteRelayRequests(silent: true)
-            syncVaultNow(silent: true)
+            requestSync(.launch)
         } else {
             Task.detached { [vault] in
                 _ = try? vault.rewrapLegacyMasterKeyRecordsIfNeeded()
@@ -405,16 +295,170 @@ final class KCSecretMacAppModel: ObservableObject {
         }
     }
 
-    // MARK: - Auto sync triggers
+    // MARK: - Derived state (all read from core)
 
-    /// Triggers a silent CloudKit sync when CloudKit sync is enabled. Safe to call at any frequency.
-    func autoSyncIfEnabled() {
-        guard settings.cloudKitSyncEnabled else { return }
-        syncVaultNow(silent: true)
+    var isUnlocked: Bool { core.vault.isUnlocked }
+    var isUnlocking: Bool { core.vault.lockState == .unlocking }
+    var cloudKitSyncEnabled: Bool { core.settings.cloudKitSyncEnabled }
+    var statusBanner: MacStatusBannerMessage? { core.status.current.map(MacStatusBannerMessage.init) }
+    var pendingApprovalCount: Int { pendingApprovals.count + core.inbox.items.count }
+
+    var searchText: String {
+        get { core.vault.query.text }
+        set { core.vault.query.text = newValue }
+    }
+
+    var cloudKitStatus: MacCloudKitStatusSummary {
+        MacCloudKitStatusSummary(
+            autoSyncEnabled: core.settings.cloudKitSyncEnabled,
+            deviceCount: pairedDevices.count,
+            lastSuccessAt: core.sync.lastCompletedAt,
+            phase: core.sync.phase
+        )
+    }
+
+    var isRequestingProxyAuth: Bool {
+        if case .waiting = core.proxyAuth.state { return true }
+        return false
+    }
+
+    var proxyAuthStatusText: String? {
+        switch core.proxyAuth.state {
+        case .idle: return nil
+        case .waiting: return "응답 대기 중"
+        case .approved(let deviceName): return "'\(deviceName)'에서 대리인증 완료"
+        case .denied(let reason): return reason
+        case .timedOut: return "대리인증 요청 시간이 초과되었습니다."
+        case .failed(let message): return "대리인증 요청 실패: \(message)"
+        }
+    }
+
+    func setBanner(_ kind: MacStatusBannerKind, _ text: String) {
+        core.status.post(kind.statusKind, text)
+    }
+
+    func dismissBanner() {
+        core.status.dismiss()
+    }
+
+    /// True while the Mac login screen is showing (screen locked).
+    nonisolated static func isScreenLocked() -> Bool {
+        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
+        return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    }
+
+    // MARK: - Core observation
+
+    /// Re-arming observation of the core pieces the Mac runtime must react to (sync completion, inbox changes).
+    private func observeCore() {
+        withObservationTracking {
+            _ = core.sync.lastCompletedAt
+            _ = core.sync.lastOutcome
+            _ = core.inbox.items
+        } onChange: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.coreDidChange()
+                self.observeCore()
+            }
+        }
+    }
+
+    private func coreDidChange() {
+        if let completed = core.sync.lastCompletedAt, completed != lastProcessedSyncCompletion {
+            lastProcessedSyncCompletion = completed
+            // The daemon's approval orchestrator verifies against `deviceKeyStore`; keep it fed from CloudKit discovery.
+            for device in core.sync.lastOutcome?.discoveredDevices ?? [] where device.deviceID != localDeviceID {
+                deviceKeyStore.save(device)
+            }
+            refresh(reloadVault: false)
+        }
+        updateApprovalPanel()
+    }
+
+    private func vaultLockStateDidChange(unlocked: Bool) {
+        daemonService.setUnlocked(unlocked)
+        if !unlocked {
+            recentlyCopiedRecordID = nil
+        }
+        refreshProtectedItemCount()
+    }
+
+    private func installSystemObservers() {
+        // Immediately zeroize cached Master Keys and revoke active Capability Leases when the Mac locks or sleeps.
+        let wsObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.lock() }
+        }
+        let resignObs = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.sessionDidResignActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.lock() }
+        }
+        let distObs = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                // Revoke UI automation leases first and explicitly; the existing vault lock below is unchanged.
+                self?.daemonService.revokeUIAppLeases(reason: "Mac screen locked")
+                self?.lock()
+                self?.approvalPanel.close()
+            }
+        }
+        let unlockObs = DistributedNotificationCenter.default().addObserver(
+            forName: Notification.Name("com.apple.screenIsUnlocked"), object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                guard let self, self.core.settings.cloudKitSyncEnabled else { return }
+                self.refreshRemoteRelayRequests(silent: true)
+            }
+        }
+        self.lockObservers = [wsObs, resignObs, distObs, unlockObs]
+
+        self.foregroundObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in self?.syncOnForegroundIfNeeded() }
+        }
+    }
+
+    // MARK: - Sync triggers (single-flight coalescing lives in `core.sync`)
+
+    /// Requests a background sync through the core. No-op while auto-sync is off.
+    func requestSync(_ trigger: SyncTrigger) {
+        guard core.settings.cloudKitSyncEnabled else { return }
+        // Captured before the sync runs, so a CLI write that lands mid-sync still differs from this value.
+        lastSeenVaultModificationDate = currentVaultModificationDate()
+        Task { [core] in _ = try? await core.sync.request(trigger) }
+    }
+
+    /// User-initiated sync: reports the truthful outcome, including "not synced because auto-sync is off".
+    func syncNow() {
+        guard core.settings.cloudKitSyncEnabled else {
+            core.status.post(.info, "자동 동기화가 꺼져 있어 CloudKit과 동기화하지 않았습니다.")
+            return
+        }
+        lastSeenVaultModificationDate = currentVaultModificationDate()
+        Task { [core] in
+            guard let outcome = try? await core.sync.request(.userInitiated), !outcome.skippedBecauseDisabled else {
+                return // Failures are posted by `SyncService`; a skipped sync must not claim success.
+            }
+            core.status.post(
+                .success,
+                "CloudKit E2EE 동기화 완료 (업로드 \(outcome.uploadedCount) · 수신 \(outcome.receivedCount) · 다른 기기 \(outcome.discoveredDevices.count)대 확인)"
+            )
+        }
+    }
+
+    func handleDaemonVaultMutation() {
+        if core.vault.isUnlocked { core.vault.reload() }
+        refreshProtectedItemCount()
+        requestSync(.localWrite)
     }
 
     private func registerCloudKitSubscriptions() {
-        let relay = cloudKitRelay
+        guard let relay = core.transportSelector.cloudKitTransport else { return }
         Task.detached {
             do {
                 try relay.registerSilentSubscriptions()
@@ -425,9 +469,9 @@ final class KCSecretMacAppModel: ObservableObject {
     }
 
     private func syncOnForegroundIfNeeded() {
-        guard settings.cloudKitSyncEnabled else { return }
-        if let last = lastSyncedAt, Date().timeIntervalSince(last) < Self.foregroundSyncThrottle { return }
-        syncVaultNow(silent: true)
+        guard core.settings.cloudKitSyncEnabled else { return }
+        if let last = core.sync.lastCompletedAt, Date().timeIntervalSince(last) < Self.foregroundSyncThrottle { return }
+        requestSync(.foreground)
     }
 
     private func currentVaultModificationDate() -> Date? {
@@ -441,41 +485,22 @@ final class KCSecretMacAppModel: ObservableObject {
         periodicSyncTask?.cancel()
         periodicSyncTask = Task { @MainActor [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: Self.periodicCheckInterval * 1_000_000_000)
+                try? await Task.sleep(for: .seconds(Self.periodicCheckInterval))
                 guard !Task.isCancelled, let self else { return }
-                guard self.settings.cloudKitSyncEnabled else { continue }
+                guard self.core.settings.cloudKitSyncEnabled else { continue }
                 self.refreshRemoteRelayRequests(silent: true)
-                guard !self.isSyncingCloudKit else { continue }
-                let modified = self.currentVaultModificationDate()
-                let changed = modified != self.lastSeenVaultModificationDate
-                let stale = self.lastSyncedAt.map { Date().timeIntervalSince($0) >= Self.periodicPullInterval } ?? true
+                guard self.core.sync.phase != .syncing else { continue }
+                let changed = self.currentVaultModificationDate() != self.lastSeenVaultModificationDate
+                let stale = self.core.sync.lastCompletedAt
+                    .map { Date().timeIntervalSince($0) >= Self.periodicPullInterval } ?? true
                 if changed || stale {
-                    self.syncVaultNow(silent: true)
+                    self.requestSync(.periodic)
                 }
             }
         }
     }
 
-    var filteredRecords: [SecretRecordMetadata] {
-        let query = searchText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        guard !query.isEmpty else { return records }
-        return records.filter { meta in
-            meta.title.lowercased().contains(query)
-                || (meta.envKey?.lowercased().contains(query) ?? false)
-                || (meta.domain?.lowercased().contains(query) ?? false)
-                || (meta.username?.lowercased().contains(query) ?? false)
-                || meta.tags.contains(where: { $0.lowercased().contains(query) })
-                || (meta.notes?.lowercased().contains(query) ?? false)
-        }
-    }
-
-    func setBanner(_ kind: MacStatusBannerKind, _ text: String) {
-        statusBanner = MacStatusBannerMessage(kind: kind, text: text)
-    }
-
-    func dismissBanner() {
-        statusBanner = nil
-    }
+    // MARK: - Refresh
 
     func startIPCServer() {
         do {
@@ -485,15 +510,21 @@ final class KCSecretMacAppModel: ObservableObject {
         }
     }
 
-    func refresh() {
-        records = (try? vault.listRecords()) ?? []
+    func refresh(reloadVault: Bool = true) {
+        if reloadVault, core.vault.isUnlocked { core.vault.reload() }
+        refreshProtectedItemCount()
         passkeys = passkeyStore.list()
         bridgedItems = loginBridgeStore.list()
         pairedDevices = deviceKeyStore.list().filter { $0.deviceID != localDeviceID }
-        activeLeaseCount = daemonService.leaseRegistry.activeCount()
+        refreshLeases()
         auditEntries = auditLog.recentEntries(limit: 100)
         pendingApprovals = approvalQueue.pendingItems()
         swiftailSnapshot = swiftailProvider.currentSnapshot()
+    }
+
+    /// Metadata count shown while the vault is locked (`core.vault.records` is empty then).
+    private func refreshProtectedItemCount() {
+        protectedItemCount = core.vault.isUnlocked ? core.vault.records.count : ((try? vault.listRecords().count) ?? 0)
     }
 
     func deletePasskey(_ descriptor: PasskeyCredentialDescriptor) {
@@ -502,28 +533,30 @@ final class KCSecretMacAppModel: ObservableObject {
         refresh()
     }
 
+    // MARK: - Lock / unlock (via core.vault)
+
     func unlock() {
-        Task.detached { [localAuthenticator] in
+        guard core.vault.lockState == .locked else { return }
+        authRecorder.markPreferLocalNext()
+        Task {
             do {
-                _ = try localAuthenticator.authenticate(reason: "kc-secret 보관함 잠금 해제")
-                await MainActor.run {
-                    self.isUnlocked = true
-                    self.daemonService.setUnlocked(true)
-                    self.statusBanner = nil
-                    self.refresh()
-                    self.autoSyncIfEnabled()
-                }
+                try await core.vault.unlock(reason: "kc-secret 보관함 잠금 해제")
+                core.status.dismiss()
+                refresh(reloadVault: false)
             } catch {
-                await MainActor.run {
-                    self.setBanner(.error, "잠금 해제에 실패했습니다: \(error.localizedDescription)")
-                }
+                reportFailure("잠금 해제에 실패했습니다", error)
             }
         }
     }
 
-    /// Unlocks KCSecretMac solely via iPhone Face ID / FIDO signature (zero Mac password or auth code).
+    /// Unlocks solely via an iPhone Face ID signature. `core.vault.lockGeneration` rejects a late response
+    /// if the user locked again while the request was pending.
     func unlockWithRemoteIOS() {
-        guard !isUnlocked, !isWaitingForRemoteUnlock else { return }
+        guard core.vault.lockState == .locked, !isWaitingForRemoteUnlock else { return }
+        guard core.settings.cloudKitSyncEnabled else {
+            setBanner(.error, "자동 동기화가 꺼져 있어 iPhone 잠금 해제를 요청할 수 없습니다. 기기 및 설정에서 켜 주세요.")
+            return
+        }
         guard hybridOrchestrator.isAvailable else {
             setBanner(.error, "등록된 iPhone 신뢰 기기가 없습니다. 먼저 iPhone에서 CloudKit 동기화를 실행해 주세요.")
             return
@@ -532,292 +565,162 @@ final class KCSecretMacAppModel: ObservableObject {
         setBanner(.info, "iPhone으로 Face ID 잠금 해제 푸시를 보냈습니다. iPhone에서 승인해 주세요.")
         let orchestrator = hybridOrchestrator
         let requesterID = localDeviceID
-        Task.detached {
+        remoteUnlockTask = Task { [weak self] in
+            guard let self else { return }
+            var lastDecision: ApprovalDecision?
             do {
-                let req = ApprovalRequest(
-                    keys: ["KCSecretMac"],
-                    action: "unlock_mac_vault",
-                    reason: "Mac 보관함 잠금 해제 (iPhone Face ID)",
-                    commandSummary: "KCSecretMac 보관함 열기",
-                    callerProcess: "KCSecretMac",
-                    requiredAuthLevel: .standard,
-                    allowRemoteUnlock: true,
-                    preferRemoteUnlock: true,
-                    requesterDeviceID: requesterID,
-                    allowWatchHighRiskApprovals: false
-                )
-                let decision = try orchestrator.requestApproval(req)
-                await MainActor.run {
-                    self.isWaitingForRemoteUnlock = false
-                    switch decision {
-                    case .approved:
-                        self.isUnlocked = true
-                        self.daemonService.setUnlocked(true)
-                        self.refresh()
-                        self.setBanner(.success, "iPhone Face ID 인증으로 Mac 보관함 잠금을 해제했습니다.")
-                        self.autoSyncIfEnabled()
-                    case .denied(let reason):
-                        self.setBanner(.error, "iPhone에서 잠금 해제가 거절되었습니다: \(reason ?? "사용자 취소")")
-                    case .timedOut:
-                        self.setBanner(.error, "iPhone Face ID 승인 대기 시간이 초과되었습니다.")
-                    case .unavailable(let reason):
-                        self.setBanner(.error, "원격 잠금 해제 불가: \(reason)")
-                    }
+                try await core.vault.unlockRemotely {
+                    let request = ApprovalRequest(
+                        keys: ["KCSecretMac"],
+                        action: ApprovalActionKind.unlockMacVault.rawValue,
+                        reason: "Mac 보관함 잠금 해제 (iPhone Face ID)",
+                        commandSummary: "KCSecretMac 보관함 열기",
+                        callerProcess: "KCSecretMac",
+                        requiredAuthLevel: .standard,
+                        allowRemoteUnlock: true,
+                        preferRemoteUnlock: true,
+                        requesterDeviceID: requesterID,
+                        allowWatchHighRiskApprovals: false
+                    )
+                    let decision = try await orchestrator.requestApprovalAsync(request).decision
+                    lastDecision = decision
+                    return decision
                 }
+                setBanner(.success, "iPhone Face ID 인증으로 Mac 보관함 잠금을 해제했습니다.")
+                refresh(reloadVault: false)
+            } catch is CancellationError {
+                setBanner(.info, "iPhone 잠금 해제 요청을 취소했습니다.")
             } catch {
-                await MainActor.run {
-                    self.isWaitingForRemoteUnlock = false
-                    self.setBanner(.error, "원격 잠금 해제 오류: \(error.localizedDescription)")
+                switch lastDecision {
+                case .denied(let reason)?:
+                    setBanner(.error, "iPhone에서 잠금 해제가 거절되었습니다: \(reason ?? "사용자 취소")")
+                case .timedOut?:
+                    setBanner(.error, "iPhone Face ID 승인 대기 시간이 초과되었습니다.")
+                case .unavailable(let reason)?:
+                    setBanner(.error, "원격 잠금 해제 불가: \(reason)")
+                default:
+                    setBanner(.error, "원격 잠금 해제 오류: \(error.localizedDescription)")
                 }
             }
+            isWaitingForRemoteUnlock = false
+            remoteUnlockTask = nil
         }
+    }
+
+    func cancelRemoteUnlock() {
+        remoteUnlockTask?.cancel()
     }
 
     func lock() {
-        isUnlocked = false
-        daemonService.setUnlocked(false)
-        clipboardManager.clearNow()
-        refresh()
+        core.vault.lock()
     }
 
-    @discardableResult
-    func saveSecret(
-        title: String,
-        envKey: String,
-        secretValue: String,
-        domain: String = "",
-        username: String = "",
-        tagsRaw: String,
-        notes: String,
-        authLevel: SecretAuthLevel,
-        oneTime: Bool,
-        ttlMinutes: Int?,
-        preservingID: UUID? = nil
-    ) -> SecretRecordMetadata? {
-        let cleanedTitle = title.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanedEnv = envKey.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedEnv: String? = cleanedEnv.isEmpty ? nil : cleanedEnv
-        let cleanedDomain = domain.trimmingCharacters(in: .whitespacesAndNewlines)
-        let normalizedDomain: String? = cleanedDomain.isEmpty
-            ? nil
-            : (WebDomainPolicy.normalizeDomain(cleanedDomain, extractFromURL: true) ?? cleanedDomain.lowercased())
-        let cleanedUsername = username.trimmingCharacters(in: .whitespacesAndNewlines)
-        let resolvedUsername: String? = cleanedUsername.isEmpty ? nil : cleanedUsername
-        let tags = tagsRaw
-            .split(separator: ",")
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-        let expiresAt = ttlMinutes.flatMap { $0 > 0 ? Date().addingTimeInterval(TimeInterval($0 * 60)) : nil }
-        let policy = SecretPolicy(expiresAt: expiresAt, oneTime: oneTime, authLevel: authLevel)
-        let resolvedTitle = cleanedTitle.isEmpty ? cleanedEnv : cleanedTitle
+    // MARK: - Vault operations (UUID-exact, via core.vault)
 
-        do {
-            let saved = try vault.putRecord(
-                title: resolvedTitle,
-                envKey: resolvedEnv,
-                secret: secretValue,
-                domain: normalizedDomain,
-                username: resolvedUsername,
-                tags: tags,
-                notes: notes.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : notes,
-                policy: policy,
-                preservingID: preservingID
-            )
-            auditLog.record(AuditEntry(
-                action: preservingID == nil ? "vault_save" : "vault_update",
-                keys: [resolvedEnv ?? resolvedTitle],
-                callerProcess: "KCSecretMac",
-                outcome: .saved
-            ))
-            let verb = preservingID == nil ? "저장했습니다" : "수정했습니다"
-            setBanner(.success, "'\(resolvedTitle)' 항목을 \(verb).\(settings.cloudKitSyncEnabled ? " (CloudKit 자동 동기화 중)" : "")")
-            refresh()
-            if settings.cloudKitSyncEnabled {
-                syncVaultNow(silent: true)
-            }
-            return saved
-        } catch {
-            setBanner(.error, "저장하지 못했습니다: \(error.localizedDescription)")
-            return nil
-        }
+    /// Saves through `core.vault`. Throws so the composer can keep its input and show the error inline.
+    @discardableResult
+    func saveSecret(_ draft: SecretDraft, preservingID: UUID?) throws -> SecretRecordMetadata {
+        let saved = try core.vault.save(draft, preservingID: preservingID)
+        auditLog.record(AuditEntry(
+            action: preservingID == nil ? "vault_save" : "vault_update",
+            keys: [saved.envKey ?? saved.title],
+            callerProcess: "KCSecretMac",
+            outcome: .saved
+        ))
+        lastSeenVaultModificationDate = currentVaultModificationDate()
+        auditEntries = auditLog.recentEntries(limit: 100)
+        protectedItemCount = core.vault.records.count
+        let verb = preservingID == nil ? "저장했습니다" : "수정했습니다"
+        let syncNote = core.settings.cloudKitSyncEnabled ? " (CloudKit 동기화 요청됨)" : ""
+        setBanner(.success, "'\(saved.title)' 항목을 \(verb).\(syncNote)")
+        return saved
     }
 
     func deleteRecord(_ record: SecretRecordMetadata) {
         do {
-            _ = try vault.delete(name: record.primaryLookupName)
+            guard try core.vault.delete(id: record.id) else {
+                setBanner(.error, "'\(record.title)' 항목을 찾지 못했습니다. 이미 삭제되었거나 다른 기기에서 변경되었을 수 있습니다.")
+                return
+            }
             auditLog.record(AuditEntry(
                 action: "vault_delete",
                 keys: [record.primaryLookupName],
                 callerProcess: "KCSecretMac",
                 outcome: .deleted
             ))
+            lastSeenVaultModificationDate = currentVaultModificationDate()
+            auditEntries = auditLog.recentEntries(limit: 100)
+            protectedItemCount = core.vault.records.count
             setBanner(.info, "'\(record.title)' 항목을 삭제했습니다.")
-            refresh()
-            if settings.cloudKitSyncEnabled {
-                syncVaultNow(silent: true)
-            }
         } catch {
-            setBanner(.error, "삭제하지 못했습니다: \(error.localizedDescription)")
+            reportFailure("삭제하지 못했습니다", error)
         }
     }
 
-    func copySecretWithAutoClear(_ record: SecretRecordMetadata) {
-        let alreadyUnlocked = isUnlocked
-        let requireReauth = !alreadyUnlocked || record.policy.effectiveAuthLevel == .strict
-        let canUseRemote = hybridOrchestrator.isAvailable && settings.allowRemoteIOSUnlock
-        let orchestrator = hybridOrchestrator
-        let requesterID = localDeviceID
-
-        if requireReauth && canUseRemote {
-            setBanner(.info, "'\(record.title)' 복사를 위해 iPhone Face ID 승인을 요청했습니다.")
-        }
-
-        Task.detached { [localAuthenticator, vault, clipboardManager, auditLog] in
+    func copySecret(_ record: SecretRecordMetadata) {
+        Task {
+            authRecorder.reset()
             do {
-                let method: ApprovalAuthMethod
-                if !requireReauth {
-                    method = .cachedSession
-                } else if canUseRemote {
-                    let req = ApprovalRequest(
-                        keys: [record.primaryLookupName],
-                        action: "clipboard_copy",
-                        reason: "'\(record.title)' 값을 클립보드에 복사",
-                        commandSummary: "클립보드 복사 (30초 자동 삭제)",
-                        callerProcess: "KCSecretMac",
-                        requiredAuthLevel: record.policy.effectiveAuthLevel,
-                        allowRemoteUnlock: true,
-                        preferRemoteUnlock: true,
-                        requesterDeviceID: requesterID,
-                        allowWatchHighRiskApprovals: false
-                    )
-                    let decision = try orchestrator.requestApproval(req)
-                    guard case let .approved(m, _, _, _) = decision else {
-                        await MainActor.run {
-                            self.setBanner(.error, "iPhone Face ID 승인이 완료되지 않아 복사를 취소했습니다.")
-                        }
-                        return
-                    }
-                    method = m
-                } else {
-                    method = try localAuthenticator.authenticate(reason: "'\(record.title)' 값을 클립보드에 복사")
-                }
-
-                guard let value = try vault.get(name: record.primaryLookupName) else {
-                    await MainActor.run {
-                        self.setBanner(.error, "'\(record.title)' 값을 보관함에서 찾지 못했습니다.")
-                    }
-                    return
-                }
-                clipboardManager.copySecret(value)
+                try await core.vault.copy(id: record.id)
                 auditLog.record(AuditEntry(
                     action: "clipboard_copy",
                     keys: [record.primaryLookupName],
                     callerProcess: "KCSecretMac",
                     outcome: .copied,
-                    authMethod: method
+                    authMethod: authRecorder.last ?? .cachedSession
                 ))
-                await MainActor.run {
-                    self.lastCopiedRecordID = record.id
-                    self.setBanner(.success, "'\(record.title)' 복사됨 · 30초 후 클립보드 자동 삭제")
-                    self.refresh()
-                }
+                auditEntries = auditLog.recentEntries(limit: 100)
+                recentlyCopiedRecordID = record.id
+                setBanner(.success, "'\(record.title)' 복사됨 · 30초 후 클립보드 자동 삭제")
                 try? await Task.sleep(for: .seconds(3))
-                await MainActor.run {
-                    if self.lastCopiedRecordID == record.id {
-                        self.lastCopiedRecordID = nil
-                    }
-                }
+                if recentlyCopiedRecordID == record.id { recentlyCopiedRecordID = nil }
             } catch {
-                await MainActor.run {
-                    self.setBanner(.error, "복사가 취소되었습니다: \(error.localizedDescription)")
-                }
+                reportFailure("복사하지 못했습니다", error)
             }
         }
     }
 
-    func revealSecretValue(for record: SecretRecordMetadata, completion: @escaping @MainActor (String?) -> Void) {
-        let alreadyUnlocked = isUnlocked
-        let requireReauth = !alreadyUnlocked || record.policy.effectiveAuthLevel == .strict
-        let canUseRemote = hybridOrchestrator.isAvailable && settings.allowRemoteIOSUnlock
-        let orchestrator = hybridOrchestrator
-        let requesterID = localDeviceID
-
-        if requireReauth && canUseRemote {
-            setBanner(.info, "'\(record.title)' 값을 표시하려면 iPhone Face ID에서 승인해 주세요.")
-        }
-
-        Task.detached { [localAuthenticator, vault] in
-            do {
-                if requireReauth {
-                    if canUseRemote {
-                        let req = ApprovalRequest(
-                            keys: [record.primaryLookupName],
-                            action: "reveal_secret",
-                            reason: "'\(record.title)' 값 표시",
-                            commandSummary: "보관함 상세 보기",
-                            callerProcess: "KCSecretMac",
-                            requiredAuthLevel: record.policy.effectiveAuthLevel,
-                            allowRemoteUnlock: true,
-                            preferRemoteUnlock: true,
-                            requesterDeviceID: requesterID,
-                            allowWatchHighRiskApprovals: false
-                        )
-                        let decision = try orchestrator.requestApproval(req)
-                        guard case .approved = decision else {
-                            await MainActor.run {
-                                self.setBanner(.error, "승인이 취소되어 값을 표시하지 않았습니다.")
-                                completion(nil)
-                            }
-                            return
-                        }
-                    } else {
-                        _ = try localAuthenticator.authenticate(reason: "'\(record.title)' 값 표시")
-                    }
-                }
-                let value = try vault.get(name: record.primaryLookupName)
-                await MainActor.run {
-                    completion(value)
-                }
-            } catch {
-                await MainActor.run {
-                    self.setBanner(.error, "값을 불러오지 못했습니다: \(error.localizedDescription)")
-                    completion(nil)
-                }
-            }
+    func revealSecret(for record: SecretRecordMetadata) async -> String? {
+        do {
+            return try await core.vault.reveal(id: record.id)
+        } catch {
+            reportFailure("값을 불러오지 못했습니다", error)
+            return nil
         }
     }
 
-    /// True while the Mac login screen is showing (screen locked).
-    nonisolated static func isScreenLocked() -> Bool {
-        guard let dict = CGSessionCopyCurrentDictionary() as? [String: Any] else { return false }
-        return (dict["CGSSessionScreenIsLocked"] as? Bool) ?? false
+    private func reportFailure(_ prefix: String, _ error: Error) {
+        if error is CancellationError || (error as? MacAuthError)?.isCancellation == true {
+            setBanner(.info, "\(prefix): 인증이 취소되었습니다.")
+        } else {
+            setBanner(.error, "\(prefix): \(error.localizedDescription)")
+        }
     }
 
-    var pendingApprovalCount: Int {
-        pendingApprovals.count + remoteIncomingRequests.count
-    }
-
-    private var activePanelRequestIDs: Set<UUID> {
-        Set(pendingApprovals.map(\.id)).union(remoteIncomingRequests.map(\.request.id))
-    }
+    // MARK: - Approval panel + local approvals
 
     func presentPendingApprovalPanelIfNeeded() {
-        MacApprovalPanelController.shared.show(model: self)
+        approvalPanel.show(model: self)
     }
 
     fileprivate func dismissPendingApprovalPanel() {
         dismissedPanelRequestIDs = activePanelRequestIDs
     }
 
-    private func updateApprovalPanel(previousRequestIDs: Set<UUID>) {
+    private var activePanelRequestIDs: Set<UUID> {
+        Set(pendingApprovals.map(\.id)).union(core.inbox.items.map(\.id))
+    }
+
+    private func updateApprovalPanel() {
         let activeIDs = activePanelRequestIDs
+        let previousIDs = lastPanelRequestIDs
+        lastPanelRequestIDs = activeIDs
         dismissedPanelRequestIDs.formIntersection(activeIDs)
-        let controller = MacApprovalPanelController.shared
-        let hasNewRequest = activeIDs.contains { !previousRequestIDs.contains($0) && !dismissedPanelRequestIDs.contains($0) }
+        let hasNewRequest = activeIDs.contains { !previousIDs.contains($0) && !dismissedPanelRequestIDs.contains($0) }
         if activeIDs.isEmpty || Self.isScreenLocked() {
-            controller.close()
+            approvalPanel.close()
         } else if hasNewRequest {
-            controller.show(model: self)
+            approvalPanel.show(model: self)
         }
     }
 
@@ -825,30 +728,75 @@ final class KCSecretMacAppModel: ObservableObject {
         Task.detached { [approvalQueue] in
             _ = approvalQueue.resolve(requestID: item.id, action: action)
             await MainActor.run {
-                self.refresh()
+                self.refresh(reloadVault: false)
             }
         }
     }
 
-    func updateRemoteSettings() {
-        let wasEnabled = cloudKitRelayFlag.enabled
-        cloudKitRelayFlag.enabled = settings.cloudKitSyncEnabled
-        if settings.cloudKitSyncEnabled && !wasEnabled {
+    func resolveApprovalWithSecret(_ item: PendingApprovalItem, secret: String) {
+        let initialPayload = Data(secret.utf8)
+        Task.detached { [approvalQueue, initialPayload] in
+            var localBytes = initialPayload
+            defer { MemoryZeroizer.zeroize(&localBytes) }
+            _ = approvalQueue.resolveWithSecret(requestID: item.id, secretBytes: &localBytes)
+            await MainActor.run {
+                self.refresh(reloadVault: false)
+            }
+        }
+    }
+
+    // MARK: - Settings (core.settings is the single source)
+
+    func settingBinding(_ keyPath: WritableKeyPath<DeviceSettings, Bool>) -> Binding<Bool> {
+        Binding(
+            get: { self.core.settings[keyPath: keyPath] },
+            set: { newValue in
+                var next = self.core.settings
+                next[keyPath: keyPath] = newValue
+                self.applySettings(next)
+            }
+        )
+    }
+
+    private func applySettings(_ next: DeviceSettings) {
+        let previous = core.settings
+        guard next != previous else { return }
+        core.settings = next
+        daemonService.updateSettings(MacDeviceSettingsStore.remoteSecuritySettings(from: next))
+        if next.cloudKitSyncEnabled && !previous.cloudKitSyncEnabled {
             registerCloudKitSubscriptions()
             refreshRemoteRelayRequests(silent: true)
-            syncVaultNow(silent: true)
+            requestSync(.launch)
+        } else if !next.cloudKitSyncEnabled && previous.cloudKitSyncEnabled {
+            core.inbox.receive([])
+            core.proxyAuth.cancel()
+            setBanner(.info, "CloudKit 자동 동기화를 껐습니다. 이 Mac은 더 이상 동기화·원격 승인을 요청하지 않습니다.")
         }
-        daemonService.updateSettings(settings)
-        if let encoded = try? JSONEncoder().encode(settings) {
-            UserDefaults.standard.set(encoded, forKey: DefaultsKey.remoteSettings)
+    }
+
+    func refreshLeases() {
+        let live = daemonService.leaseRegistry.activeLeases()
+        activeLeases = live
+        activeLeaseCount = live.count
+    }
+
+    func revokeLease(_ leaseID: UUID) {
+        do {
+            _ = try daemonService.leaseRegistry.revokeLease(leaseID: leaseID, callerDigest: nil, reason: "owner_manual_revoke")
+            refresh(reloadVault: false)
+            setBanner(.info, "Capability Lease(\(leaseID.uuidString.prefix(8)))를 즉시 폐기했습니다.")
+        } catch {
+            setBanner(.error, "리스 폐기 실패: \(error.localizedDescription)")
         }
     }
 
     func revokeAllLeases() {
-        daemonService.leaseRegistry.revokeAll(reason: "owner_manual_revoke_all")
-        refresh()
-        setBanner(.info, "모든 활성 Capability Lease를 즉시 폐기했습니다.")
+        daemonService.leaseRegistry.revokeAll(reason: "owner_manual_revoke_all", includePermanent: true)
+        refresh(reloadVault: false)
+        setBanner(.info, "모든 활성 Capability Lease(영구 리스 포함)를 즉시 폐기했습니다.")
     }
+
+    // MARK: - login.keychain-db bridge / devices
 
     func enrollBridgeItem(vaultKeyName: String, service: String, account: String, itemClass: String) {
         guard isUnlocked else {
@@ -893,304 +841,82 @@ final class KCSecretMacAppModel: ObservableObject {
 
     func removePairedDevice(_ device: DeviceKeyDescriptor) {
         _ = deviceKeyStore.delete(deviceID: device.deviceID)
-        refresh()
+        refresh(reloadVault: false)
         setBanner(.info, "'\(device.deviceName)' 기기 등록을 해제했습니다.")
     }
 
-    func refreshRemoteRelayRequests(silent: Bool = false) {
-        let syncCloudKit = settings.cloudKitSyncEnabled
-        let transport: any CloudKitApprovalRelayTransport = syncCloudKit ? cloudKitRelay : inMemoryRelay
-        let myID = localDeviceID
-        let myName = localHostName
-        let myKeyProvider = localDeviceKeyProvider
-        let store = deviceKeyStore
-        Task.detached { [transport] in
-            do {
-                if syncCloudKit, let pubKey = try? myKeyProvider.publicKeyX963() {
-                    let selfDescriptor = DeviceKeyDescriptor(
-                        deviceID: myID,
-                        deviceName: myName,
-                        publicKeyX963: pubKey
-                    )
-                    try? transport.publishTrustedDevice(selfDescriptor)
-                }
-                let discovered = (try? transport.fetchTrustedDevices()) ?? []
-                var registeredRemoteCount = 0
-                for dev in discovered where dev.deviceID != myID {
-                    store.save(dev)
-                    registeredRemoteCount += 1
-                }
+    // MARK: - Remote approvals (core.inbox) and proxy auth (core.proxyAuth)
 
-                let raws = try transport.fetchPendingApprovalRequests(since: nil)
-                let dec = JSONDecoder()
-                dec.dateDecodingStrategy = .iso8601
-                let now = Date()
-                let decoded = raws.compactMap { raw -> HybridApprovalDispatchEnvelope? in
-                    guard let envelope = try? dec.decode(HybridApprovalDispatchEnvelope.self, from: raw),
-                          envelope.request.requesterDeviceID != myID,
-                          envelope.request.hasValidProxyAuthScope,
-                          envelope.request.expiresAt > now
-                    else { return nil }
-                    return envelope
-                }
-                await MainActor.run {
-                    guard self.settings.cloudKitSyncEnabled == syncCloudKit else { return }
-                    self.pairedDevices = self.deviceKeyStore.list().filter { $0.deviceID != self.localDeviceID }
-                    self.remoteIncomingRequests = decoded
-                    if !silent {
-                        self.setBanner(
-                            .info,
-                            "교차 기기 대기 요청 \(decoded.count)건을 확인했습니다 (신뢰 기기 \(registeredRemoteCount)대 동기화)."
-                        )
+    /// Refreshes the remote inbox. The Mac's own device key is published at most once per session
+    /// (`core.trustedDirectory` policy), never on every 60 s tick.
+    func refreshRemoteRelayRequests(silent: Bool = false) {
+        guard core.settings.cloudKitSyncEnabled else {
+            if !silent { setBanner(.info, "자동 동기화가 꺼져 있어 교차 기기 요청을 확인하지 않았습니다.") }
+            return
+        }
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                var discoveredCount = 0
+                if let transport = core.transportSelector.activeTransport() {
+                    if let descriptor = try? identity.descriptor() {
+                        _ = try? await core.trustedDirectory.publishSelfIfNeeded(descriptor, via: transport)
                     }
+                    let devices = try await core.trustedDirectory.discoverRemoteDevices(
+                        excluding: localDeviceID, via: transport
+                    )
+                    for device in devices { deviceKeyStore.save(device) }
+                    discoveredCount = devices.count
+                    pairedDevices = deviceKeyStore.list().filter { $0.deviceID != localDeviceID }
+                }
+                try await core.inbox.refresh()
+                if !silent {
+                    setBanner(
+                        .info,
+                        "교차 기기 대기 요청 \(core.inbox.items.count)건을 확인했습니다 (CloudKit 기기 \(discoveredCount)대 확인)."
+                    )
                 }
             } catch {
-                await MainActor.run {
-                    if !silent {
-                        self.setBanner(.error, "교차 기기 요청 확인 실패: \(error.localizedDescription)")
-                    }
-                }
+                if !silent { setBanner(.error, "교차 기기 요청 확인 실패: \(error.localizedDescription)") }
             }
         }
+    }
+
+    func respondToRemoteRequest(_ item: InboxItem, approve: Bool) {
+        Task { await core.inbox.respond(id: item.id, action: approve ? .approve : .deny) }
+    }
+
+    func respondToRemoteRequestWithSecret(_ item: InboxItem, secret: String) {
+        Task { await core.inbox.respond(id: item.id, action: .submitSecret, secret: secret) }
     }
 
     func requestProxyAuthFromOtherDevice(reason: String) {
         guard !isRequestingProxyAuth else { return }
-        guard settings.cloudKitSyncEnabled, hybridOrchestrator.isAvailable else {
-            let message = "CloudKit에 연결된 다른 신뢰 기기가 필요합니다."
-            proxyAuthStatus = message
-            setBanner(.error, message)
+        guard core.settings.cloudKitSyncEnabled, hybridOrchestrator.isAvailable else {
+            setBanner(.error, "CloudKit 자동 동기화가 켜져 있고 신뢰 기기가 등록되어 있어야 합니다.")
             return
         }
-
-        let trimmedReason = reason.trimmingCharacters(in: .whitespacesAndNewlines)
-        let cleanedReason = trimmedReason.isEmpty ? "본인 확인 대리인증" : trimmedReason
-        let domain = localHostName
-        let request = ApprovalRequest(
-            keys: [],
-            action: "proxy_auth",
-            domain: domain,
-            reason: cleanedReason,
-            commandSummary: cleanedReason,
-            callerProcess: "KCSecretMac",
-            requiredAuthLevel: .standard,
-            allowRemoteUnlock: true,
-            preferRemoteUnlock: true,
-            requesterDeviceID: localDeviceID,
-            leaseScopeDigest: ApprovalRequest.proxyAuthScopeDigest(domain: domain, reason: cleanedReason)
-        )
-        activeProxyAuthRequestID = request.id
-        isRequestingProxyAuth = true
-        proxyAuthStatus = nil
-        let item = DispatchWorkItem { [weak self, hybridOrchestrator] in
-            let result: (MacStatusBannerKind, String)
-            do {
-                switch try hybridOrchestrator.requestApproval(request) {
-                case .approved(_, _, _, let deviceName):
-                    if let deviceName {
-                        result = (.success, "'\(deviceName)'에서 대리인증 완료")
-                    } else {
-                        result = (.error, "대리인증 응답에서 승인 기기를 확인할 수 없습니다.")
-                    }
-                case .denied:
-                    result = (.info, "다른 기기에서 대리인증 요청을 거절했습니다.")
-                case .timedOut:
-                    result = (.info, "대리인증 요청 시간이 초과되었습니다.")
-                case .unavailable:
-                    result = (.error, "대리인증을 요청할 수 있는 신뢰 기기가 없습니다.")
-                }
-            } catch {
-                result = (.error, "대리인증 요청 실패: \(error.localizedDescription)")
-            }
-            DispatchQueue.main.async { [weak self] in
-                guard let self, self.activeProxyAuthRequestID == request.id else { return }
-                self.activeProxyAuthRequestID = nil
-                self.proxyAuthWork = nil
-                self.isRequestingProxyAuth = false
-                self.proxyAuthStatus = result.1
-                self.setBanner(result.0, result.1)
+        Task {
+            let state = await core.proxyAuth.request(
+                domain: localHostName, reason: reason, callerProcess: "KCSecretMac"
+            )
+            switch state {
+            case .approved(let deviceName): setBanner(.success, "'\(deviceName)'에서 대리인증 완료")
+            case .denied: setBanner(.info, "다른 기기에서 대리인증 요청을 거절했습니다.")
+            case .timedOut: setBanner(.info, "대리인증 요청 시간이 초과되었습니다.")
+            case .failed(let message): setBanner(.error, "대리인증 요청 실패: \(message)")
+            case .idle, .waiting: break
             }
         }
-        let completion = DispatchGroup()
-        proxyAuthWork = (item, completion)
-        proxyAuthQueue.async(group: completion, execute: item)
     }
 
     func cancelProxyAuthRequest() {
-        guard let requestID = activeProxyAuthRequestID, let work = proxyAuthWork else { return }
-        work.item.cancel()
-        activeProxyAuthRequestID = nil
-        proxyAuthWork = nil
-        isRequestingProxyAuth = false
-        proxyAuthStatus = nil
+        guard isRequestingProxyAuth else { return }
+        core.proxyAuth.cancel()
         setBanner(.info, "대리인증 요청을 취소했습니다.")
-
-        DispatchQueue.global(qos: .userInitiated).async { [hybridOrchestrator, completion = work.completion] in
-            // Cancellation can arrive before the worker registers the request with the arbiter.
-            repeat {
-                hybridOrchestrator.cancelPending(requestID: requestID)
-                if hybridOrchestrator.arbiter.currentDecision(for: requestID) != nil { return }
-            } while completion.wait(timeout: .now() + .milliseconds(20)) == .timedOut
-        }
     }
 
-    func respondToCrossMacRequest(_ envelope: HybridApprovalDispatchEnvelope, approve: Bool) {
-        let requestID = envelope.request.id
-        guard envelope.request.requesterDeviceID != localDeviceID,
-              envelope.request.hasValidProxyAuthScope else { return }
-        guard envelope.request.expiresAt > Date() else {
-            setBanner(.info, "이미 만료된 요청입니다.")
-            return
-        }
-        guard remoteRespondingRequestIDs.insert(requestID).inserted else { return }
-        let transport: any CloudKitApprovalRelayTransport = settings.cloudKitSyncEnabled ? cloudKitRelay : inMemoryRelay
-        let myID = localDeviceID
-        let provider = localDeviceKeyProvider
-        Task.detached {
-            do {
-                if approve {
-                    guard !Self.isScreenLocked() else { throw LocalAuthError.cancelled }
-                    _ = try SystemLocalAuthenticator().authenticate(reason: envelope.request.displayReason)
-                    guard !Self.isScreenLocked() else { throw LocalAuthError.cancelled }
-                }
-                guard envelope.request.expiresAt > Date() else { throw RemoteApprovalVerificationError.expired }
-
-                var dekBoxes: [HPKEDEKBox]? = nil
-                if approve, let macPub = envelope.request.macEphemeralPublicKey {
-                    let digest = CanonicalRequestDigest.compute(for: envelope.request, challengeNonce: envelope.challengeNonce)
-                    var boxes: [HPKEDEKBox] = []
-                    for desc in envelope.request.wrappedDEKs {
-                        if var rawDEK = try? self.vault.unwrapDEK(for: desc.recordID, descriptor: desc) {
-                            defer { MemoryZeroizer.zeroize(&rawDEK) }
-                            let box = try HPKEDEKCrypto.sealDEK(
-                                dekData: rawDEK,
-                                recordID: desc.recordID,
-                                masterKeyID: desc.masterKeyID,
-                                macEphemeralPublicKey: macPub,
-                                requestDigest: digest,
-                                responderDeviceID: myID
-                            )
-                            boxes.append(box)
-                        }
-                    }
-                    if !boxes.isEmpty { dekBoxes = boxes }
-                }
-                let signed = try SignedRemoteApprovalResponse.createWYSIWYSSigned(
-                    for: envelope.request,
-                    deviceID: myID,
-                    deviceClass: .mac,
-                    action: approve ? .approve : .deny,
-                    challengeNonce: envelope.challengeNonce,
-                    unwrappedDEKs: dekBoxes,
-                    using: provider
-                )
-                let enc = JSONEncoder()
-                enc.dateEncodingStrategy = .iso8601
-                _ = try transport.commitApprovalResponseCAS(
-                    requestID: envelope.request.id,
-                    responseData: try enc.encode(signed),
-                    expectedChangeTag: nil
-                )
-                await MainActor.run {
-                    self.remoteRespondingRequestIDs.remove(requestID)
-                    self.remoteIncomingRequests.removeAll { $0.request.id == requestID }
-                    self.setBanner(.success, "다른 기기에 \(approve ? "승인" : "거절") 응답을 보냈습니다.")
-                }
-            } catch LocalAuthError.cancelled {
-                await MainActor.run {
-                    self.remoteRespondingRequestIDs.remove(requestID)
-                    self.setBanner(.info, "Mac 인증이 취소되었습니다. 요청은 계속 대기 중입니다.")
-                }
-            } catch CloudKitTransportError.serverRecordChanged {
-                await MainActor.run {
-                    self.remoteRespondingRequestIDs.remove(requestID)
-                    self.remoteIncomingRequests.removeAll { $0.request.id == requestID }
-                    self.setBanner(.info, "다른 기기에서 이미 응답했습니다.")
-                }
-            } catch {
-                await MainActor.run {
-                    self.remoteRespondingRequestIDs.remove(requestID)
-                    self.setBanner(.error, "교차 기기 응답 실패: \(error.localizedDescription)")
-                }
-            }
-        }
-    }
-
-    /// Single-flight CloudKit E2EE vault sync. A request that arrives while a sync is running is
-    /// coalesced into exactly one trailing silent sync, so no local write is left unsynced.
-    func syncVaultNow(silent: Bool = false, forceUploadAll: Bool = false) {
-        if isSyncingCloudKit {
-            pendingSyncAfterCurrent = true
-            pendingForceUploadAfterCurrent = pendingForceUploadAfterCurrent || forceUploadAll
-            return
-        }
-        isSyncingCloudKit = true
-        let syncCloudKit = settings.cloudKitSyncEnabled
-        let transport: any CloudKitApprovalRelayTransport = syncCloudKit ? cloudKitRelay : inMemoryRelay
-        let myID = localDeviceID
-        let myName = localHostName
-        let myKeyProvider = localDeviceKeyProvider
-        let store = deviceKeyStore
-        let shouldPublishSelf = syncCloudKit && (!didPublishTrustedDeviceThisSession || !silent)
-        // Captured before the sync runs, so a CLI write that lands mid-sync still differs from this value.
-        let modificationDateBeforeSync = currentVaultModificationDate()
-        Task.detached { [vault] in
-            _ = try? vault.rewrapLegacyMasterKeyRecordsIfNeeded()
-            do {
-                var published = false
-                if shouldPublishSelf, let pubKey = try? myKeyProvider.publicKeyX963() {
-                    let selfDescriptor = DeviceKeyDescriptor(
-                        deviceID: myID,
-                        deviceName: myName,
-                        publicKeyX963: pubKey
-                    )
-                    published = (try? transport.publishTrustedDevice(selfDescriptor)) != nil
-                }
-                let discovered = (try? transport.fetchTrustedDevices()) ?? []
-                var registeredRemoteCount = 0
-                for dev in discovered where dev.deviceID != myID {
-                    store.save(dev)
-                    registeredRemoteCount += 1
-                }
-
-                let summary = try VaultCloudKitSyncEngine.synchronize(
-                    vault: vault,
-                    transport: transport,
-                    forceUploadAll: forceUploadAll
-                )
-                await MainActor.run {
-                    if published { self.didPublishTrustedDeviceThisSession = true }
-                    self.lastSyncedAt = Date()
-                    self.lastSeenVaultModificationDate = modificationDateBeforeSync
-                    self.finishSync()
-                    self.refresh()
-                    if !silent {
-                        self.setBanner(
-                            .success,
-                            "CloudKit E2EE 동기화 완료 (업로드 \(summary.uploadedCount) · 수신 \(summary.receivedCount) · 신뢰 기기 \(registeredRemoteCount)대)"
-                        )
-                    }
-                }
-            } catch {
-                await MainActor.run {
-                    self.finishSync()
-                    if !silent {
-                        self.setBanner(.error, "동기화 실패: \(error.localizedDescription)")
-                    }
-                }
-            }
-        }
-    }
-
-    /// Clears the in-flight flag and launches one trailing silent sync when requests arrived meanwhile.
-    private func finishSync() {
-        isSyncingCloudKit = false
-        guard pendingSyncAfterCurrent else { return }
-        let force = pendingForceUploadAfterCurrent
-        pendingSyncAfterCurrent = false
-        pendingForceUploadAfterCurrent = false
-        syncVaultNow(silent: true, forceUploadAll: force)
-    }
+    // MARK: - Swiftail / manual pairing
 
     func toggleSwiftail() {
         if swiftailSnapshot.state == .stopped || swiftailSnapshot.state == .failed {
@@ -1219,6 +945,7 @@ final class KCSecretMacAppModel: ObservableObject {
             activePairingPrivateKey = keyPair
             activePairingInvite = invite
             pairingLinkPreview = link
+            pendingManualPeer = nil
             // Display host pairing fingerprint until the remote device returns its public key for bilateral SAS verification.
             pairingSASCode = "양방향 대기 (\(invite.pairingID.uuidString.prefix(4)))"
             pairingQRImage = PairingQRCodeRenderer.render(text: link, pixelSize: 512, quietZoneModules: 4)
@@ -1229,26 +956,50 @@ final class KCSecretMacAppModel: ObservableObject {
         }
     }
 
-    func completePairingHandshake(iosPublicKey: Data, deviceName: String, deviceID: UUID = UUID()) {
+    /// Step 1 of manual pairing: parse and compute the 6-digit code. Nothing is persisted yet.
+    @discardableResult
+    func stageManualPeer(deviceName: String, rawPublicKey: String) -> Bool {
         guard let invite = activePairingInvite else {
             setBanner(.error, "먼저 QR 초대를 생성해 주세요.")
-            return
+            return false
+        }
+        guard !invite.isExpired() else {
+            setBanner(.error, "초대가 만료되었습니다. 초대를 다시 만들어 주세요.")
+            return false
         }
         do {
-            let rawSAS = try invite.computeBilateralSAS(iosPublicKey: iosPublicKey)
-            let formatted = PairingInviteCodec.formatSAS(rawSAS)
-            pairingSASCode = formatted
-            let descriptor = DeviceKeyDescriptor(
-                deviceID: deviceID,
-                deviceName: deviceName,
-                publicKeyX963: iosPublicKey
+            let parsed = try ManualPeerKeyInput.parse(rawPublicKey)
+            let sas = PairingInviteCodec.formatSAS(try invite.computeBilateralSAS(iosPublicKey: parsed.publicKeyX963))
+            let trimmedName = deviceName.trimmingCharacters(in: .whitespacesAndNewlines)
+            pendingManualPeer = PendingManualPeer(
+                deviceID: parsed.deviceID,
+                deviceName: trimmedName.isEmpty ? "iPhone" : trimmedName,
+                publicKeyX963: parsed.publicKeyX963,
+                formattedSASCode: sas,
+                hostDisplayName: invite.hostDisplayName
             )
-            deviceKeyStore.save(descriptor)
-            refresh()
-            setBanner(.success, "'\(deviceName)' 기기 등록 및 양방향 SAS 확인 완료: \(formatted)")
+            return true
         } catch {
-            setBanner(.error, "양방향 페어링 코드 계산 실패: \(error.localizedDescription)")
+            pendingManualPeer = nil
+            setBanner(.error, "공개키를 확인하지 못했습니다: \(error.localizedDescription)")
+            return false
         }
+    }
+
+    /// Step 2: the user confirmed that both screens show the same code.
+    func confirmManualPeer() {
+        guard let peer = pendingManualPeer else { return }
+        pendingManualPeer = nil
+        deviceKeyStore.save(DeviceKeyDescriptor(
+            deviceID: peer.deviceID, deviceName: peer.deviceName, publicKeyX963: peer.publicKeyX963
+        ))
+        refresh(reloadVault: false)
+        pairingSASCode = peer.formattedSASCode
+        setBanner(.success, "'\(peer.deviceName)' 기기를 등록했습니다 (확인 코드 \(peer.formattedSASCode)).")
+    }
+
+    func cancelManualPeer() {
+        pendingManualPeer = nil
     }
 
     func copyPairingLink() {
@@ -1258,6 +1009,21 @@ final class KCSecretMacAppModel: ObservableObject {
         pb.setString(link, forType: .string)
         didCopyPairingLink = true
         setBanner(.success, "초대 링크를 클립보드에 복사했습니다. iPhone에서 붙여넣어 연결하세요.")
+    }
+
+    // MARK: - Quit
+
+    /// Stops Mac-only runtime pieces and locks the vault. Idempotent; also called from `applicationWillTerminate`.
+    func prepareForQuit() {
+        guard !didPrepareForQuit else { return }
+        didPrepareForQuit = true
+        periodicSyncTask?.cancel()
+        remoteUnlockTask?.cancel()
+        core.proxyAuth.cancel()
+        approvalPanel.close()
+        ipcServer.stop()
+        swiftailProvider.stop()
+        core.vault.lock()
     }
 }
 
@@ -1273,12 +1039,15 @@ private struct NativeGUIEntryAdapter: InteractiveSecretEntryHandler {
     }
 }
 
-/// Floating, non-activating panel that shows pending approvals so they can be approved with Touch ID,
-/// Apple Watch, or the Mac password without opening the menu-bar popover.
+private final class FocusableApprovalPanel: NSPanel {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { false }
+}
+
+/// Floating panel that shows pending approvals so they can be approved with Touch ID,
+/// Apple Watch, or one-time Mac password input without opening the menu-bar popover.
 @MainActor
 final class MacApprovalPanelController: NSObject, NSWindowDelegate {
-    static let shared = MacApprovalPanelController()
-
     private var panel: NSPanel?
     private weak var model: KCSecretMacAppModel?
 
@@ -1288,7 +1057,14 @@ final class MacApprovalPanelController: NSObject, NSWindowDelegate {
         let panel = panel ?? makePanel(model: model)
         self.panel = panel
         if !panel.isVisible { panel.center() }
-        panel.orderFrontRegardless()
+        let needsTextInput = model.pendingApprovals.contains { $0.request.requiresEphemeralSecretInput }
+            || model.core.inbox.items.contains { $0.envelope.request.requiresEphemeralSecretInput }
+        if needsTextInput {
+            NSApp.activate(ignoringOtherApps: true)
+            panel.makeKeyAndOrderFront(nil)
+        } else {
+            panel.orderFrontRegardless()
+        }
     }
 
     func close() {
@@ -1300,8 +1076,8 @@ final class MacApprovalPanelController: NSObject, NSWindowDelegate {
     }
 
     private func makePanel(model: KCSecretMacAppModel) -> NSPanel {
-        let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 420, height: 300),
+        let panel = FocusableApprovalPanel(
+            contentRect: NSRect(x: 0, y: 0, width: 440, height: 340),
             styleMask: [.titled, .closable, .nonactivatingPanel],
             backing: .buffered,
             defer: false
@@ -1309,6 +1085,7 @@ final class MacApprovalPanelController: NSObject, NSWindowDelegate {
         panel.title = "kc-secret Mac 승인 요청"
         panel.delegate = self
         panel.level = .floating
+        panel.becomesKeyOnlyIfNeeded = false
         panel.isReleasedWhenClosed = false
         panel.hidesOnDeactivate = false
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
@@ -1335,8 +1112,8 @@ private struct MacApprovalPanelView: View {
                     ForEach(model.pendingApprovals) { item in
                         MacApprovalCardView(item: item, model: model)
                     }
-                    ForEach(model.remoteIncomingRequests, id: \.request.id) { envelope in
-                        CrossDeviceProxyApprovalCardView(envelope: envelope, model: model)
+                    ForEach(model.core.inbox.items) { item in
+                        RemoteApprovalCardView(item: item, model: model)
                     }
                 }
             }
@@ -1347,17 +1124,27 @@ private struct MacApprovalPanelView: View {
     }
 }
 
-private final class KCSecretMacAppDelegate: NSObject, NSApplicationDelegate {
+/// The model is injected after launch through `attach(_:)`; there is no global model singleton.
+@MainActor
+final class KCSecretMacAppDelegate: NSObject, NSApplicationDelegate {
+    private weak var model: KCSecretMacAppModel?
+
+    func attach(_ model: KCSecretMacAppModel) {
+        self.model = model
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         KCSecretMacBrandIcon.applyApplicationIcon()
         NSApplication.shared.registerForRemoteNotifications()
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
-        Task { @MainActor in
-            KCSecretMacAppModel.shared?.presentPendingApprovalPanelIfNeeded()
-        }
+        model?.presentPendingApprovalPanelIfNeeded()
         return true
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        model?.prepareForQuit()
     }
 
     func application(_ application: NSApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
@@ -1365,16 +1152,12 @@ private final class KCSecretMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, didReceiveRemoteNotification userInfo: [String: Any]) {
-        let kind = CloudKitNotificationRouter.classify(userInfo: userInfo)
-        Task { @MainActor in
-            guard let model = KCSecretMacAppModel.shared else { return }
-            switch kind {
-            case .vaultChanged, .unknown:
-                model.autoSyncIfEnabled()
-            case .approvalRelayChanged:
-                guard model.settings.cloudKitSyncEnabled else { return }
-                model.refreshRemoteRelayRequests(silent: true)
-            }
+        guard let model else { return }
+        switch CloudKitNotificationRouter.classify(userInfo: userInfo) {
+        case .vaultChanged, .unknown:
+            model.requestSync(.push)
+        case .approvalRelayChanged:
+            model.refreshRemoteRelayRequests(silent: true)
         }
     }
 }
@@ -1382,7 +1165,13 @@ private final class KCSecretMacAppDelegate: NSObject, NSApplicationDelegate {
 @main
 struct KCSecretMacApp: App {
     @NSApplicationDelegateAdaptor(KCSecretMacAppDelegate.self) private var appDelegate
-    @StateObject private var model = KCSecretMacAppModel()
+    @StateObject private var model: KCSecretMacAppModel
+
+    init() {
+        let model = KCSecretMacAppModel()
+        _model = StateObject(wrappedValue: model)
+        appDelegate.attach(model)
+    }
 
     var body: some Scene {
         MenuBarExtra {
@@ -1393,6 +1182,8 @@ struct KCSecretMacApp: App {
                 model.pendingApprovalCount == 0 ? "kc-secret" : "kc-secret (\(model.pendingApprovalCount))",
                 systemImage: model.pendingApprovalCount == 0 ? "key.fill" : "exclamationmark.shield.fill"
             )
+            // Idempotent fallback in case the delegate instance was not reachable during `init()`.
+            .onAppear { appDelegate.attach(model) }
         }
         .menuBarExtraStyle(.window)
 

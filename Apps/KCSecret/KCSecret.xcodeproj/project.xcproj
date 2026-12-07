@@ -37,11 +37,20 @@
       "kind": "group",
       "path": "../../Sources/KCSecretMac",
       "children": [
+        { "path": "AuditLogView.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
         { "path": "BrandIconAndQR.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
+        { "path": "DevicesAndSettingsView.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
         { "path": "KCSecretMacApp.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
+        { "path": "MacAppPorts.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
+        { "path": "MacApprovalCards.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
+        { "path": "MacCloudKitStatus.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
+        { "path": "MacStatusBanner.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
+        { "path": "ManualPeerInput.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
         { "path": "MenuBarPopoverView.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
         { "path": "PairingHelpView.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
         { "path": "VaultAndSettingsView.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
+        { "path": "VaultItemComposerView.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
+        { "path": "VaultWorkspaceView.swift", "target-membership": [ "KCSecretMac/compile-sources" ] },
         {
           "kind": "group",
           "path": "Resources",
@@ -58,6 +67,14 @@
         { "path": "Info.plist" },
         { "path": "KCSecretNSE.entitlements" },
         { "path": "NotificationService.swift", "target-membership": [ "KCSecretNSE/compile-sources" ] },
+      ],
+    }, {
+      "kind": "group",
+      "path": "Extensions/KCSecretNCE",
+      "children": [
+        { "path": "Info.plist" },
+        { "path": "KCSecretNCE.entitlements" },
+        { "path": "NotificationViewController.swift", "target-membership": [ "KCSecretNCE/compile-sources" ] },
       ],
     }, {
       "kind": "group",
@@ -94,6 +111,7 @@
         { "path": "<PRODUCTS>/KCSecretIOS.app", "id": "264CD604242A64BB9F9EB9BC", "type": "wrapper.application", "index": false },
         { "path": "<PRODUCTS>/KCSecretMac.app", "id": "DCFE4160B368C99E1A023AA3", "type": "wrapper.application", "index": false },
         { "path": "<PRODUCTS>/KCSecretNSE.appex", "id": "D12C47AC03314A1C3F765BAA", "type": "wrapper.app-extension", "index": false, "target-membership": [ { "build-phase": "KCSecretIOS/copy/Embed Foundation Extensions", "header-preservation": "remove-on-copy" } ] },
+        { "path": "<PRODUCTS>/KCSecretNCE.appex", "id": "E23D58BD14425B2D4E876CBB", "type": "wrapper.app-extension", "index": false, "target-membership": [ { "build-phase": "KCSecretIOS/copy/Embed Foundation Extensions", "header-preservation": "remove-on-copy" } ] },
         { "path": "<PRODUCTS>/KCSecretWatch.app", "id": "B1687F251102FB617CD574A6", "type": "wrapper.application", "index": false, "target-membership": [ { "build-phase": "KCSecretIOS/copy/Embed Watch Content", "header-preservation": "remove-on-copy" } ] },
       ],
     },
@@ -113,6 +131,9 @@
       ],
       "package-product-members": [
         {
+          "product-name": "KcSecretAppCore",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
           "product-name": "KcSecretCore",
           "build-phase": { "build-phase": "frameworks" },
         }, {
@@ -191,6 +212,56 @@
         "TARGETED_DEVICE_FAMILY": "1,2",
       },
     }, {
+      "name": "KCSecretNCE",
+      "id": "8A2B0CD4B4DD0E3AF73BCDDD",
+      "product": "Products/KCSecretNCE.appex",
+      "product-type": "app-extension",
+      "legacy-provisioning-style": "automatic",
+      "legacy-team-id": "",
+      "build-phases": [
+        "compile-sources",
+        "frameworks",
+      ],
+      "package-product-members": [
+        {
+          "product-name": "KcSecretAppCore",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "KcSecretCrypto",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "KcSecretDomain",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "KcSecretProtocol",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "KcSecretStorage",
+          "build-phase": { "build-phase": "frameworks" },
+        },
+      ],
+      "build-settings": {
+        "CODE_SIGN_ENTITLEMENTS": "Extensions/KCSecretNCE/KCSecretNCE.entitlements",
+        "CODE_SIGN_STYLE": "Automatic",
+        "INFOPLIST_FILE": "Extensions/KCSecretNCE/Info.plist",
+        "IPHONEOS_DEPLOYMENT_TARGET": "18.0",
+        "LD_RUNPATH_SEARCH_PATHS": [
+          "$(inherited)",
+          "@executable_path/Frameworks",
+          "@executable_path/../../Frameworks",
+        ],
+        "OTHER_LDFLAGS": [
+          "$(inherited)",
+          "-framework",
+          "UserNotificationsUI",
+        ],
+        "PRODUCT_BUNDLE_IDENTIFIER": "$(IOS_BUNDLE_IDENTIFIER).nce",
+        "SDKROOT": "iphoneos",
+        "SKIP_INSTALL": "YES",
+        "SWIFT_VERSION": "6.0",
+        "TARGETED_DEVICE_FAMILY": "1,2",
+      },
+    }, {
       "name": "KCSecretWatch",
       "id": "0AECF64C35DFA9BCFCBBE0A3",
       "product": "Products/KCSecretWatch.app",
@@ -204,6 +275,9 @@
       ],
       "package-product-members": [
         {
+          "product-name": "KcSecretAppCore",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
           "product-name": "KcSecretCrypto",
           "build-phase": { "build-phase": "frameworks" },
         }, {
@@ -239,6 +313,7 @@
       "legacy-team-id": "",
       "dependencies": [
         "KCSecretNSE",
+        "KCSecretNCE",
         "KCSecretWatch",
       ],
       "build-phases": [
@@ -258,6 +333,9 @@
       ],
       "package-product-members": [
         {
+          "product-name": "KcSecretAppCore",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
           "product-name": "KcSecretCrypto",
           "build-phase": { "build-phase": "frameworks" },
         }, {
