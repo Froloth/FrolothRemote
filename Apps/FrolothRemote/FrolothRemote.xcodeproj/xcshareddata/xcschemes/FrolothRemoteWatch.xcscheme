@@ -1,11 +1,10 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <Scheme
    LastUpgradeVersion = "1600"
-   version = "1.7">
+   version = "1.3">
    <BuildAction
       parallelizeBuildables = "YES"
-      buildImplicitDependencies = "YES"
-      runPostActionsOnFailure = "NO">
+      buildImplicitDependencies = "YES">
       <BuildActionEntries>
          <BuildActionEntry
             buildForTesting = "YES"
@@ -15,10 +14,10 @@
             buildForAnalyzing = "YES">
             <BuildableReference
                BuildableIdentifier = "primary"
-               BlueprintIdentifier = "643BDE4DEA85E6C8C07DB49E"
-               BuildableName = "KCSecretMac.app"
-               BlueprintName = "KCSecretMac"
-               ReferencedContainer = "container:KCSecret.xcodeproj">
+               BlueprintIdentifier = "0AECF64C35DFA9BCFCBBE0A3"
+               BuildableName = "FrolothRemoteWatch.app"
+               BlueprintName = "FrolothRemoteWatch"
+               ReferencedContainer = "container:FrolothRemote.xcodeproj">
             </BuildableReference>
          </BuildActionEntry>
       </BuildActionEntries>
@@ -27,15 +26,14 @@
       buildConfiguration = "Debug"
       selectedDebuggerIdentifier = "Xcode.DebuggerFoundation.Debugger.LLDB"
       selectedLauncherIdentifier = "Xcode.DebuggerFoundation.Launcher.LLDB"
-      shouldUseLaunchSchemeArgsEnv = "YES"
-      onlyGenerateCoverageForSpecifiedTargets = "NO">
+      shouldUseLaunchSchemeArgsEnv = "YES">
       <MacroExpansion>
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "643BDE4DEA85E6C8C07DB49E"
-            BuildableName = "KCSecretMac.app"
-            BlueprintName = "KCSecretMac"
-            ReferencedContainer = "container:KCSecret.xcodeproj">
+            BlueprintIdentifier = "0AECF64C35DFA9BCFCBBE0A3"
+            BuildableName = "FrolothRemoteWatch.app"
+            BlueprintName = "FrolothRemoteWatch"
+            ReferencedContainer = "container:FrolothRemote.xcodeproj">
          </BuildableReference>
       </MacroExpansion>
       <Testables>
@@ -55,14 +53,11 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "643BDE4DEA85E6C8C07DB49E"
-            BuildableName = "KCSecretMac.app"
-            BlueprintName = "KCSecretMac"
-            ReferencedContainer = "container:KCSecret.xcodeproj">
+            BlueprintIdentifier = "0AECF64C35DFA9BCFCBBE0A3"
+            BuildableName = "FrolothRemoteWatch.app"
+            ReferencedContainer = "container:FrolothRemote.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
-      <CommandLineArguments>
-      </CommandLineArguments>
    </LaunchAction>
    <ProfileAction
       buildConfiguration = "Release"
@@ -74,10 +69,9 @@
          runnableDebuggingMode = "0">
          <BuildableReference
             BuildableIdentifier = "primary"
-            BlueprintIdentifier = "643BDE4DEA85E6C8C07DB49E"
-            BuildableName = "KCSecretMac.app"
-            BlueprintName = "KCSecretMac"
-            ReferencedContainer = "container:KCSecret.xcodeproj">
+            BlueprintIdentifier = "0AECF64C35DFA9BCFCBBE0A3"
+            BuildableName = "FrolothRemoteWatch.app"
+            ReferencedContainer = "container:FrolothRemote.xcodeproj">
          </BuildableReference>
       </BuildableProductRunnable>
    </ProfileAction>

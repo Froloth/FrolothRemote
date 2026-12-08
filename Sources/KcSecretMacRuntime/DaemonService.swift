@@ -137,6 +137,7 @@ public final class DaemonService: @unchecked Sendable {
 
     public static let privilegedActionSigningIDs: Set<String> = [
         "com.kakao.mac-cu", "com.oozoofrog.Oozoofrog", "dev.oozoofrog.KCSecretMac",
+        "dev.oozoofrog.FrolothRemoteMac", "io.froloth.remote.mac",
     ]
 
     public static let defaultPrivilegedActionPeerPolicy: @Sendable (IPCPeerContext) -> Bool = { peer in
