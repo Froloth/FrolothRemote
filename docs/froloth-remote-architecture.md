@@ -1,16 +1,16 @@
 # FrolothRemote Architecture
 
-Status: draft, waves 1 + 2 implemented on their branches. Supersedes nothing; extends
+Status: integrated on local branch `feat/froloth-remote` (pending owner approval to merge to `main` and push). Supersedes nothing; extends
 [`v2-architecture-design.md`](v2-architecture-design.md).
 
-Legend: **[impl]** exists in this branch · **[wave 1]** vault compat + remote host domain/storage
-(`feat/vault-compat-domain`) · **[wave 2]** `RFBKit` probe/trust policy, CLI/MCP remote commands
-(`feat/cli-mcp-remote`), iOS/Xcode integration (`feat/ios-remote-client`) · **[planned]** not yet written.
+Legend: **[impl]** integrated and verified on `feat/froloth-remote` · **[planned]** future work not yet built.
 
-Wave 2 verification state: CLI/MCP and the `RFBServerProbe` live probe are verified on
-`feat/cli-mcp-remote`. The iOS/Xcode integration is **integrated in the Wave 2 branch
-(`feat/ios-remote-client`) and pending final merged verification**; this branch did not build or run
-it (`not measured`).
+Merged verification state (`feat/froloth-remote`):
+- `Packages/RFBKit`: 31/31 Swift Testing tests pass; live `RFBServerProbe` verified against `100.112.88.120:5900` (`RFB 003.889`, `[30, 33, 36, 35]`, `supportsAppleARD: true`, `allowsWeakVNC: false`, `isTailscaleHost: true`).
+- `Packages/KcSecretShared`: builds cleanly on macOS (and for iOS/watchOS via the Xcode targets).
+- Root `FrolothRemote`: 212/212 Swift Testing tests in 24 suites pass on re-run (including 27/27 tests in the 3 new `BackwardCompatAndRemoteHostTests` + `RemoteCLIMCPTests` suites; note 1 initial parallel run hit a pre-existing intermittent timeout flake at `PhaseCV3HybridOrchestratorTests.swift:250` before passing cleanly on re-run). Live CLI smoke checks passed (`froloth-remote remote probe 100.112.88.120 --json`, `froloth-remote remote status --json`, `kc-secret doctor --json`).
+- Unified Xcode project (`Apps/KCSecret/KCSecret.xcodeproj`): `KCSecretMac` (`platform=macOS`), `KCSecretIOS` (`generic/platform=iOS Simulator`, including `CompileMetalFile VNCShaders.metal`), and `KCSecretWatch` (`generic/platform=watchOS Simulator`) all build with `CODE_SIGNING_ALLOWED=NO` (`** BUILD SUCCEEDED **`).
+- `not measured`: interactive iOS/iPadOS simulator or device UI execution, live Metal framebuffer streaming, Face ID runtime unlock/reveal, and physical device Apple ARD Type 30 full desktop sessions.
 
 ## 1. Project evolution
 
@@ -56,23 +56,23 @@ Lower layers never import upper layers. `Packages/KcSecretShared` stays zero-dep
 | Host gates | `HostGateBroker.swift` | Ephemeral E2EE approval for privileged host actions (e.g. sudo), password zeroized after use. |
 | Zero-plaintext MCP | `MCPServer.swift` | Tools return metadata and redacted output only; secrets are injected into child processes, never into JSON-RPC replies. |
 
-### Layer 2 — Authentication & trust [impl, extended in wave 1]
+### Layer 2 — Authentication & trust [impl]
 
 - **Device identity.** Each device holds a P-256 key (Secure Enclave where available); approvals are
   signed and verified against the paired device set.
 - **Approval transport.** CloudKit and Swiftail (Tailscale-compatible P2P) carry the same signed
   request. `ApprovalArbiter` commits the first valid decision from any paired device and dismisses
   the rest ("any one device wins"); late votes are ignored.
-- **Remote host trust policy [wave 1].** `RemoteTrustRequirement` on each `RemoteHostProfile`:
+- **Remote host trust policy [impl].** `RemoteTrustRequirement` on each `RemoteHostProfile`:
   - `strict_ard` (default): only RFB security type 30 (Apple Remote Desktop, DH + macOS account).
   - `allow_legacy_vnc`: additionally accept type 2 (DES challenge). Explicit opt-in only.
   - `allow_unauthenticated`: accept type 1. Explicit opt-in only.
-  - `requireTailscalePeer` (default `true`): the client refuses endpoints that
-    `RemoteHostAddressClassifier.isTailscaleHost` does not classify as tailnet
-    (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`). Classification is syntactic only; it
-    does not prove the packet path. Enforcement belongs in L3 before the RFB handshake [planned];
-    wave 1 provides the model and classifier only.
-- **Credential isolation [wave 1].** `KeychainRemoteCredentialStore` keeps RFB passwords in
+  - `requireTailscalePeer` (default `true`): `VNCSessionController` refuses to open a socket when
+    `requireTailscalePeer` is true and `RemoteHostAddressClassifier.isTailscaleHost` returns false;
+    `remote hosts add` likewise rejects non-Tailscale hosts unless `--allow-non-tailscale` is passed.
+    Classification is syntactic (`100.64.0.0/10`, `fd7a:115c:a1e0::/48`, `*.ts.net`); kernel routing
+    table verification is not performed (`not measured`).
+- **Credential isolation [impl].** `KeychainRemoteCredentialStore` keeps RFB passwords in
   Keychain service `io.froloth.remote.vnc-credentials`, account = profile UUID,
   `kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly` (not synced, not in backups). Profiles may
   instead bind `vaultKeyName` to an `EncryptedVaultStore` record so the password is subject to vault
@@ -82,12 +82,12 @@ Lower layers never import upper layers. `Packages/KcSecretShared` stays zero-dep
 
 | Component | State | Notes |
 |---|---|---|
-| `RemoteHostProfile`, `RemoteHostSummary`, `RemoteAuthKind`, `RemoteTrustRequirement`, `RemoteHostAddressClassifier` | [wave 1] `KcSecretDomain/RemoteHostProfile.swift` | Platform-neutral model shared by CLI, MCP, iOS, Mac. |
-| `RemoteHostRegistry` | [wave 1] `KcSecretStorage/RemoteHostStore.swift` | Non-secret profiles in `~/Library/Application Support/FrolothRemote/remote-hosts.json` (0600, atomic rename, `{schemaVersion, profiles}`). |
-| `Packages/RFBKit` | [wave 2] | Pure Swift 6 RFB 3.8 client: version/security negotiation, ARD type 30, framebuffer decoding. `RFBServerProbe` (credential-free) and `RFBTrustPolicy` are consumed by the CLI/MCP; wired into the root `Package.swift` for `KcSecretCore`, `KcSecretMacRuntime`, and tests. |
-| iOS/iPadOS viewer (`KCSecretIOS`) | [wave 2] integrated in `feat/ios-remote-client`; pending final merged verification | Uses RFBKit + `RemoteHostRegistry`; approvals via L2. Not built or run by the CLI/MCP branch. |
-| CLI `remote …` | [wave 2] `Sources/KcSecretCore/Command.swift` (`RemoteSubcommand`), `RemoteCommandHandler.swift` | `remote probe`, `remote hosts list/add/remove`, `remote status`; on both binaries. Injectable `RemoteHostRegistry` + probe closure for deterministic tests. |
-| MCP `list_remote_hosts`, `probe_remote_host` | [wave 2] `MCPServer.swift` | Zero-plaintext JSON; no daemon round-trip. A probe records `lastProbeBanner` / `lastProbeSecurityTypes` on a matching saved profile. |
+| `RemoteHostProfile`, `RemoteHostSummary`, `RemoteAuthKind`, `RemoteTrustRequirement`, `RemoteHostAddressClassifier` | [impl] `KcSecretDomain/RemoteHostProfile.swift` | Platform-neutral model shared by CLI, MCP, iOS, Mac. |
+| `RemoteHostRegistry` | [impl] `KcSecretStorage/RemoteHostStore.swift` | Non-secret profiles in `~/Library/Application Support/FrolothRemote/remote-hosts.json` (0600, atomic rename, `{schemaVersion, profiles}`). |
+| `Packages/RFBKit` | [impl] `Packages/RFBKit` | Pure Swift 6 RFB 3.8 client: version/security negotiation, ARD type 30, framebuffer decoding, credential-free `RFBServerProbe`, and `RFBTrustPolicy`. Wired into root `Package.swift` and `KCSecret.xcodeproj`. |
+| iOS/iPadOS viewer (`KCSecretIOS`) | [impl] `Apps/KCSecret/iOS/Sources/RemoteControl/**` & `KCSecretIOSApp.swift` | 4th tab (`원격 제어`) using `RFBKit` + Metal renderer (`VNCShaders.metal`) + `RemoteHostRegistry` + optional Vault key binding (`VaultSession.reveal`). Simulator compile verified; runtime UI `not measured`. |
+| CLI `remote …` | [impl] `Sources/KcSecretCore/Command.swift` (`RemoteSubcommand`), `RemoteCommandHandler.swift` | `remote probe`, `remote hosts list/add/remove`, `remote status`; on both binaries. Injectable `RemoteHostRegistry` + probe closure for deterministic tests. |
+| MCP `list_remote_hosts`, `probe_remote_host` | [impl] `MCPServer.swift` | Zero-plaintext JSON; no daemon round-trip. A probe records `lastProbeBanner` / `lastProbeSecurityTypes` on a matching saved profile. |
 
 CLI/MCP behaviour notes:
 
@@ -101,7 +101,7 @@ CLI/MCP behaviour notes:
 
 ## 3. Backward compatibility & migration
 
-### 3.1 Vault / Keychain service namespace [wave 1]
+### 3.1 Vault / Keychain service namespace [impl]
 
 `KcSecretServiceDefaults.resolvedService` resolution order:
 
@@ -135,7 +135,7 @@ non-expired items into the vault, purges expired ones, and (with `deleteLegacy`)
 | Item | State |
 |---|---|
 | `~/.local/bin/kc-secret` | [impl] Remains the canonical install path; all flags and env vars keep working. |
-| `froloth-remote` | [wave 2] Second executable target (`Sources/froloth-remote/main.swift`) over the same `KcSecretCore`; same command set, flags, env vars, and exit codes as `kc-secret`. |
+| `froloth-remote` | [impl] Second executable target (`Sources/froloth-remote/main.swift`) over the same `KcSecretCore`; same command set, flags, env vars, and exit codes as `kc-secret`. |
 
 Migration path (both are supported; no data migration is needed):
 
@@ -145,7 +145,7 @@ Migration path (both are supported; no data migration is needed):
 `MigratingSecretStore.withDefaultLegacyFallback` is wired into `AppRunner` (CLI) and `KCSecretMacApp`, so
 both binaries and the Mac app read and migrate every legacy service listed in §3.1.
 
-### 3.3 PadVNC migration [wave 1]
+### 3.3 PadVNC migration [impl]
 
 - **Hosts.** `RemoteHostRegistry(legacyPadVNCStorageURL:)` reads the PadVNC file (bare JSON array)
   when the primary file is absent. The first mutation writes the primary file; the PadVNC file is
@@ -175,16 +175,18 @@ both binaries and the Mac app read and migrate every legacy service listed in §
 
 ### 4.1 Live verification topology
 
-Values below were supplied by the lead for this wave. They were **not measured** by this branch.
+Verified on merged `feat/froloth-remote` via both `RFBServerProbe` (`liveMacMiniScreenSharingProbe`) and `froloth-remote remote probe 100.112.88.120 --json` (`macOS Application Firewall` and `oozoofrog-macmini` hostname are host facts provided by the owner, not queried over RFB):
 
-| Property | Value |
-|---|---|
-| Host | `oozoofrog-macmini` |
-| Tailscale address | `100.112.88.120:5900` (inside `100.64.0.0/10`) |
-| RFB banner | `RFB 003.889` (Apple Screen Sharing) |
-| Offered security types | `[30, 33, 36, 35]` (30 = ARD; 33/35/36 Apple-specific) |
-| VNC type 2 | Disabled on the host |
-| macOS Application Firewall | Active |
+| Property | Value | Source |
+|---|---|---|
+| Host | `oozoofrog-macmini` | Owner environment |
+| Tailscale address | `100.112.88.120:5900` (`is_tailscale_host: true`) | Verified (`100.64.0.0/10`) |
+| RFB banner | `RFB 003.889` (`protocolVersionMajor: 3, Minor: 889`) | Verified live probe |
+| Offered security types | `[30, 33, 36, 35]` (30 = Apple ARD) | Verified live probe |
+| VNC type 2 / Type 1 | `allows_weak_vnc: false`, `allows_unauthenticated: false` | Verified live probe |
+| Strict ARD check | `supports_apple_ard: true`, `satisfies_strict_ard: true` | Verified live probe |
+| Observed probe latency | 444 ms (`RFBKit` test), 614 ms (`froloth-remote` CLI) | Single measurements |
+| macOS Application Firewall | Active | Owner environment |
 
 Expected client behaviour against this host with default profile settings: Tailscale check passes,
 type 30 is selected, handshake proceeds; if a future probe shows type 2 only, `strict_ard` refuses.
