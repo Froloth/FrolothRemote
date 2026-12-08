@@ -1,10 +1,16 @@
 # FrolothRemote Architecture
 
-Status: draft, wave 1 (`feat/vault-compat-domain`). Supersedes nothing; extends
+Status: draft, waves 1 + 2 implemented on their branches. Supersedes nothing; extends
 [`v2-architecture-design.md`](v2-architecture-design.md).
 
-Legend: **[impl]** exists in this branch · **[wave 1]** added by this branch · **[planned]** owned by
-another wave, not present in this branch.
+Legend: **[impl]** exists in this branch · **[wave 1]** vault compat + remote host domain/storage
+(`feat/vault-compat-domain`) · **[wave 2]** `RFBKit` probe/trust policy, CLI/MCP remote commands
+(`feat/cli-mcp-remote`), iOS/Xcode integration (`feat/ios-remote-client`) · **[planned]** not yet written.
+
+Wave 2 verification state: CLI/MCP and the `RFBServerProbe` live probe are verified on
+`feat/cli-mcp-remote`. The iOS/Xcode integration is **integrated in the Wave 2 branch
+(`feat/ios-remote-client`) and pending final merged verification**; this branch did not build or run
+it (`not measured`).
 
 ## 1. Project evolution
 
@@ -78,9 +84,20 @@ Lower layers never import upper layers. `Packages/KcSecretShared` stays zero-dep
 |---|---|---|
 | `RemoteHostProfile`, `RemoteHostSummary`, `RemoteAuthKind`, `RemoteTrustRequirement`, `RemoteHostAddressClassifier` | [wave 1] `KcSecretDomain/RemoteHostProfile.swift` | Platform-neutral model shared by CLI, MCP, iOS, Mac. |
 | `RemoteHostRegistry` | [wave 1] `KcSecretStorage/RemoteHostStore.swift` | Non-secret profiles in `~/Library/Application Support/FrolothRemote/remote-hosts.json` (0600, atomic rename, `{schemaVersion, profiles}`). |
-| `Packages/RFBKit` | [planned] | Pure Swift 6 RFB 3.8 client: version/security negotiation, ARD type 30, framebuffer decoding, Metal renderer. |
-| iOS/iPadOS viewer (`KCSecretIOS`) | [planned] | Uses RFBKit + `RemoteHostRegistry`; approvals via L2. |
-| CLI/MCP host commands | [planned] | `hosts list/add/rm/probe` returning `RemoteHostSummary` only. Probe records `lastProbeBanner` and `lastProbeSecurityTypes`. |
+| `Packages/RFBKit` | [wave 2] | Pure Swift 6 RFB 3.8 client: version/security negotiation, ARD type 30, framebuffer decoding. `RFBServerProbe` (credential-free) and `RFBTrustPolicy` are consumed by the CLI/MCP; wired into the root `Package.swift` for `KcSecretCore`, `KcSecretMacRuntime`, and tests. |
+| iOS/iPadOS viewer (`KCSecretIOS`) | [wave 2] integrated in `feat/ios-remote-client`; pending final merged verification | Uses RFBKit + `RemoteHostRegistry`; approvals via L2. Not built or run by the CLI/MCP branch. |
+| CLI `remote …` | [wave 2] `Sources/KcSecretCore/Command.swift` (`RemoteSubcommand`), `RemoteCommandHandler.swift` | `remote probe`, `remote hosts list/add/remove`, `remote status`; on both binaries. Injectable `RemoteHostRegistry` + probe closure for deterministic tests. |
+| MCP `list_remote_hosts`, `probe_remote_host` | [wave 2] `MCPServer.swift` | Zero-plaintext JSON; no daemon round-trip. A probe records `lastProbeBanner` / `lastProbeSecurityTypes` on a matching saved profile. |
+
+CLI/MCP behaviour notes:
+
+- `remote probe` output: `protocol_banner`, `offered_security_types`, `supports_apple_ard`, `allows_weak_vnc`,
+  `allows_unauthenticated`, `is_tailscale_host`, `latency_ms`, `satisfies_strict_ard`
+  (`supportsAppleARD && !allowsWeakVNC && !allowsUnauthenticated`).
+- `remote hosts add` never accepts a password (`--password` → `secretPassedAsArgument`, exit 2). `--auth vnc` /
+  `--auth none` require an explicit matching `--trust`; non-Tailscale hosts require `--allow-non-tailscale`
+  (profile `requireTailscalePeer = false`).
+- `remote hosts remove` resolves via `profile(matchingHostOrName:)` and deletes the Keychain credential with the profile.
 
 ## 3. Backward compatibility & migration
 
@@ -118,7 +135,15 @@ non-expired items into the vault, purges expired ones, and (with `deleteLegacy`)
 | Item | State |
 |---|---|
 | `~/.local/bin/kc-secret` | [impl] Remains the canonical install path; all flags and env vars keep working. |
-| `froloth-remote` | [planned] Alias or second executable target over the same `KcSecretCore`; requires a root `Package.swift` change outside this wave. |
+| `froloth-remote` | [wave 2] Second executable target (`Sources/froloth-remote/main.swift`) over the same `KcSecretCore`; same command set, flags, env vars, and exit codes as `kc-secret`. |
+
+Migration path (both are supported; no data migration is needed):
+
+- **Dual binaries:** install `kc-secret` and `froloth-remote` side by side.
+- **Alias/symlink:** `ln -sf ~/.local/bin/froloth-remote ~/.local/bin/kc-secret` once `froloth-remote` is installed.
+
+`MigratingSecretStore.withDefaultLegacyFallback` is wired into `AppRunner` (CLI) and `KCSecretMacApp`, so
+both binaries and the Mac app read and migrate every legacy service listed in §3.1.
 
 ### 3.3 PadVNC migration [wave 1]
 

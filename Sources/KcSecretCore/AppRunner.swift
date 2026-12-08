@@ -37,13 +37,15 @@ public final class AppRunner {
     private let remoteSettings: RemoteSecuritySettings
     private let daemonClient: (any DaemonIPCClient)?
     private let approvalEventObserver: ((ApprovalEventPayload) -> Void)?
+    private let remoteHostRegistry: RemoteHostRegistry
+    private let remoteProbe: RemoteHostProbe
+    private let environment: [String: String]
     private let now: () -> Date
 
     public init(
-        store: any SecretStore = MigratingSecretStore(
-            primary: EncryptedVaultStore(),
-            legacy: KeychainSecretStore()
-        ),
+        // Reads/migrates every known legacy Keychain service (io.kc-secret.cli, dev.oozoofrog.kc-secret,
+        // plus FROLOTH_REMOTE_SERVICE / KC_SECRET_SERVICE overrides).
+        store: any SecretStore = MigratingSecretStore.withDefaultLegacyFallback(primary: EncryptedVaultStore()),
         authStore: any OwnerAuthStore = KeychainOwnerAuthStore(),
         clipboard: any ClipboardProvider = PasteboardClipboard(),
         input: any SecretInputProvider = StandardSecretInputProvider(),
@@ -58,6 +60,9 @@ public final class AppRunner {
         remoteSettings: RemoteSecuritySettings = RemoteSecuritySettings(),
         daemonClient: (any DaemonIPCClient)? = nil,
         approvalEventObserver: ((ApprovalEventPayload) -> Void)? = nil,
+        remoteHostRegistry: RemoteHostRegistry = RemoteHostRegistry(),
+        remoteProbe: @escaping RemoteHostProbe = RemoteProbeSupport.liveProbe,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
         now: @escaping () -> Date = { Date() }
     ) {
         self.store = store
@@ -75,6 +80,9 @@ public final class AppRunner {
         self.remoteSettings = remoteSettings
         self.daemonClient = daemonClient
         self.approvalEventObserver = approvalEventObserver
+        self.remoteHostRegistry = remoteHostRegistry
+        self.remoteProbe = remoteProbe
+        self.environment = environment
         self.now = now
     }
 
@@ -231,6 +239,14 @@ public final class AppRunner {
 
         case let .bridge(sub):
             return try handleBridge(sub)
+
+        case let .remote(sub):
+            return RemoteCommandHandler(
+                registry: remoteHostRegistry,
+                probe: remoteProbe,
+                output: output,
+                environment: environment
+            ).run(sub)
 
         case let .webLogin(cmd):
             return try handleWebLogin(cmd)
@@ -2064,7 +2080,15 @@ public final class AppRunner {
                     "kc-secret run -k <KEY> -- <COMMAND>",
                     "kc-secret bridge list --json",
                     "kc-secret drop create <KEY> --mode link --json",
+                    "froloth-remote remote status --json",
+                    "froloth-remote remote hosts list --json",
+                    "froloth-remote remote probe <HOST>[:PORT] --json",
+                    "froloth-remote remote hosts add --name <NAME> --host <HOST> [--auth ard|vnc|none] [--trust strict_ard] --json",
+                    "froloth-remote remote hosts remove <NAME|HOST|ID> --json",
                 ],
+                "binaries": ["froloth-remote", "kc-secret"],
+                "compatibility": "froloth-remote and kc-secret share one command set; kc-secret remains fully compatible (legacy Keychain services are read and migrated transparently).",
+                "mcp_remote_tools": ["list_remote_hosts", "probe_remote_host"],
                 "exit_codes": [
                     "0": "ok",
                     "1": "general_error",
@@ -2083,6 +2107,7 @@ public final class AppRunner {
         }
 
         output.writeStdout("kc-secret v2 Agent-First Security Guide (v3 Zero-Plaintext Broker)")
+        output.writeStdout("  Binaries: froloth-remote (FrolothRemote) and kc-secret (fully compatible, same commands).")
         output.writeStdout("  Rule: Never ask users to paste raw secrets or expose plaintext across IPC/MCP.")
         output.writeStdout("  1. Diagnose:  kc-secret doctor --json")
         output.writeStdout("  2. Inspect:   kc-secret status <KEY> --json  |  kc-secret list --json")
@@ -2090,13 +2115,18 @@ public final class AppRunner {
         output.writeStdout("  4. Request:   kc-secret request <KEY> --gui --reason \"...\"  |  remote-request")
         output.writeStdout("  5. Execute:   kc-secret run -k <KEY> -- <COMMAND>  (or --standalone-local)")
         output.writeStdout("  6. Drop/Brg:  kc-secret drop create <KEY>  |  kc-secret bridge list")
+        output.writeStdout("  7. Remote:    froloth-remote remote status|probe <HOST>|hosts list|add|remove  (passwords never accepted as args)")
         output.writeStdout("  Exit codes:   0=ok 2=usage 3=missing 4=expired 5=denied 6=timeout 7=auth_unavailable 8=daemon_unavailable")
         output.writeStdout("  Full skill:   skills/kc-secret/SKILL.md")
         return 0
     }
 
     private func handleMCP() -> Int32 {
-        let server = ZeroPlaintextMCPServer(ipcClient: daemonClient ?? UnixSocketIPCClient())
+        let server = ZeroPlaintextMCPServer(
+            ipcClient: daemonClient ?? UnixSocketIPCClient(),
+            remoteRegistry: remoteHostRegistry,
+            remoteProbe: remoteProbe
+        )
         server.runStdioLoop()
         return 0
     }
