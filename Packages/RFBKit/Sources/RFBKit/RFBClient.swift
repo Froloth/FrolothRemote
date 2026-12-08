@@ -1,0 +1,397 @@
+import Foundation
+
+/// Configuration for an `RFBClient` session.
+public struct RFBClientConfiguration: Sendable, Equatable {
+    public var authMethod: RFBAuthMethod
+    public var sharedSession: Bool
+    public var preferredPixelFormat: RFBPixelFormat
+    public var encodings: [RFBEncoding]
+    /// Optional fixed private key for deterministic Apple DH (Type 30) unit tests.
+    public var fixedDHPrivateKey: Data?
+    /// Optional client-side security policy. When set, the requested security type must be permitted
+    /// by the policy or the connection fails closed before the server's offer is consulted.
+    public var trustPolicy: RFBTrustPolicy?
+
+    public init(
+        authMethod: RFBAuthMethod,
+        sharedSession: Bool = true,
+        preferredPixelFormat: RFBPixelFormat = .bgra32,
+        encodings: [RFBEncoding] = [.zrle, .copyRect, .raw, .desktopSize],
+        fixedDHPrivateKey: Data? = nil,
+        trustPolicy: RFBTrustPolicy? = nil
+    ) {
+        self.authMethod = authMethod
+        self.sharedSession = sharedSession
+        self.preferredPixelFormat = preferredPixelFormat
+        self.encodings = encodings
+        self.fixedDHPrivateKey = fixedDHPrivateKey
+        self.trustPolicy = trustPolicy
+    }
+}
+
+/// Asynchronous RFB 3.8 VNC client supporting macOS Screen Sharing (ARD Type 30 & VNC Auth Type 2).
+public actor RFBClient {
+    public nonisolated let framebuffer = RFBFramebuffer()
+
+    private let transport: any RFBTransport
+    private let stream: RFBBufferedStream
+    private let configuration: RFBClientConfiguration
+
+    private var state: RFBConnectionState = .disconnected
+    private var serverInfo: RFBServerInfo?
+    private var activePixelFormat: RFBPixelFormat = .bgra32
+    private var fbWidth: Int = 0
+    private var fbHeight: Int = 0
+    private var zrleDecompressor: RFBZlibDecompressor?
+    private var receiveTask: Task<Void, Never>?
+    private var eventContinuations: [UUID: AsyncStream<RFBEvent>.Continuation] = [:]
+
+    public init(transport: any RFBTransport, configuration: RFBClientConfiguration) {
+        self.transport = transport
+        self.stream = RFBBufferedStream(transport: transport)
+        self.configuration = configuration
+    }
+
+    public init(
+        host: String,
+        port: UInt16 = 5900,
+        configuration: RFBClientConfiguration,
+        connectTimeoutSeconds: TimeInterval = 15
+    ) {
+        let transport = NWConnectionTransport(
+            host: host,
+            port: port,
+            connectTimeoutSeconds: connectTimeoutSeconds
+        )
+        self.init(transport: transport, configuration: configuration)
+    }
+
+    /// Subscribes to client lifecycle, framebuffer update, resize, bell, and clipboard events.
+    public func events() -> AsyncStream<RFBEvent> {
+        let id = UUID()
+        return AsyncStream { continuation in
+            eventContinuations[id] = continuation
+            continuation.yield(.stateChanged(state))
+            continuation.onTermination = { [weak self] _ in
+                Task { await self?.removeEventContinuation(id: id) }
+            }
+        }
+    }
+
+    public func currentState() -> RFBConnectionState {
+        state
+    }
+
+    /// Connects, performs RFB 3.8 handshake & authentication, initializes pixel format & encodings,
+    /// and starts the background server message receive loop.
+    @discardableResult
+    public func connect() async throws -> RFBServerInfo {
+        updateState(.connecting)
+
+        do {
+            try await stream.connect()
+
+            // 1. ProtocolVersion handshake (accepts macOS RFB 003.889 and replies RFB 003.008)
+            let serverBanner = try await stream.readExactly(12)
+            let serverVersion = try RFBProtocolVersion.parse(serverBanner)
+            guard serverVersion.major == 3 && serverVersion.minor >= 8 else {
+                throw RFBError.unsupportedProtocolVersion(major: serverVersion.major, minor: serverVersion.minor)
+            }
+            try await stream.write(RFBProtocolVersion.v3_8.wireData)
+
+            // 2. Security negotiation (RFB 3.8)
+            updateState(.authenticating)
+            let securityTypeCount = Int(try await stream.readUInt8())
+            if securityTypeCount == 0 {
+                let reason = try await stream.readRFBString()
+                throw RFBError.serverRejected(reason)
+            }
+            let offeredData = try await stream.readExactly(securityTypeCount)
+            let offeredTypes = Array(offeredData)
+            let chosenType = try selectSecurityType(offered: offeredTypes)
+            try await stream.write(Data([chosenType.rawValue]))
+
+            // 3. Perform chosen authentication
+            try await authenticate(securityType: chosenType)
+
+            // 4. SecurityResult (RFC 6143 §7.1.3)
+            let securityResult = try await stream.readUInt32()
+            if securityResult != 0 {
+                let reason = try await stream.readRFBString()
+                throw RFBError.authenticationFailed(reason)
+            }
+
+            // 5. ClientInit & ServerInit
+            try await stream.write(RFBWireCodec.encodeClientInit(shared: configuration.sharedSession))
+
+            let width = Int(try await stream.readUInt16())
+            let height = Int(try await stream.readUInt16())
+            let serverPixelFormat = try RFBPixelFormat.decode(from: try await stream.readExactly(16))
+            let desktopName = try await stream.readRFBString()
+
+            let info = RFBServerInfo(
+                name: desktopName,
+                width: width,
+                height: height,
+                serverPixelFormat: serverPixelFormat,
+                protocolVersion: serverVersion,
+                negotiatedSecurityType: chosenType
+            )
+            self.serverInfo = info
+            self.fbWidth = width
+            self.fbHeight = height
+            self.activePixelFormat = configuration.preferredPixelFormat
+            self.zrleDecompressor = try RFBZlibDecompressor()
+            framebuffer.resize(width: width, height: height)
+
+            // 6. Negotiate pixel format (32-bit BGRA) & supported encodings
+            try await stream.write(RFBWireCodec.encodeSetPixelFormat(activePixelFormat))
+            try await stream.write(RFBWireCodec.encodeSetEncodings(configuration.encodings))
+
+            updateState(.connected(info))
+            emit(.framebufferResized(width: width, height: height))
+
+            // 7. Request initial full framebuffer and start server read loop
+            try await requestFramebufferUpdate(incremental: false)
+            startReceiveLoop()
+
+            return info
+        } catch {
+            await stream.close()
+            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            updateState(.failed(message))
+            throw error
+        }
+    }
+
+    /// Gracefully closes the RFB connection and stops the receive loop.
+    public func disconnect() async {
+        receiveTask?.cancel()
+        receiveTask = nil
+        await stream.close()
+        zrleDecompressor = nil
+        if case .disconnected = state {
+            return
+        }
+        updateState(.disconnected)
+    }
+
+    // MARK: - Client Input & Control Messages
+
+    public func sendKeyEvent(keySym: UInt32, down: Bool) async throws {
+        guard case .connected = state else { return }
+        try await stream.write(RFBWireCodec.encodeKeyEvent(keySym: keySym, down: down))
+    }
+
+    public func sendPointerEvent(buttons: RFBPointerButtonMask, x: Int, y: Int) async throws {
+        guard case .connected = state else { return }
+        let clampedX = UInt16(max(0, min(x, max(0, fbWidth - 1))))
+        let clampedY = UInt16(max(0, min(y, max(0, fbHeight - 1))))
+        try await stream.write(RFBWireCodec.encodePointerEvent(buttons: buttons, x: clampedX, y: clampedY))
+    }
+
+    public func sendClientCutText(_ text: String) async throws {
+        guard case .connected = state else { return }
+        try await stream.write(RFBWireCodec.encodeClientCutText(text))
+    }
+
+    public func requestFramebufferUpdate(incremental: Bool) async throws {
+        guard fbWidth > 0, fbHeight > 0 else { return }
+        let msg = RFBWireCodec.encodeFramebufferUpdateRequest(
+            incremental: incremental,
+            x: 0,
+            y: 0,
+            width: UInt16(clamping: fbWidth),
+            height: UInt16(clamping: fbHeight)
+        )
+        try await stream.write(msg)
+    }
+
+    // MARK: - Authentication Helpers
+
+    private func selectSecurityType(offered: [UInt8]) throws -> RFBSecurityType {
+        let requested = configuration.authMethod.securityType
+        if let trustPolicy = configuration.trustPolicy, !trustPolicy.permits(requested) {
+            throw RFBError.trustPolicyRejected(securityType: requested, policy: trustPolicy)
+        }
+        if offered.contains(requested.rawValue) {
+            return requested
+        }
+        throw RFBError.unsupportedSecurityTypes(offered: offered, requested: requested)
+    }
+
+    private func authenticate(securityType: RFBSecurityType) async throws {
+        switch (securityType, configuration.authMethod) {
+        case (.none, .none):
+            return
+
+        case (.vncAuthentication, .vncPassword(let password)):
+            let challenge = try await stream.readExactly(16)
+            let response = try RFBCrypto.vncAuthResponse(challenge: challenge, password: password)
+            try await stream.write(response)
+
+        case (.appleDH, .appleDH(let username, let password)):
+            let generator = try await stream.readUInt16()
+            let keyLength = Int(try await stream.readUInt16())
+            guard keyLength > 0, keyLength <= 1024 else {
+                throw RFBError.invalidData("Invalid Apple DH keyLength: \(keyLength)")
+            }
+            let prime = try await stream.readExactly(keyLength)
+            let serverPublicKey = try await stream.readExactly(keyLength)
+            let dhResult = try RFBCrypto.appleDHResponse(
+                generator: generator,
+                keyLength: keyLength,
+                prime: prime,
+                serverPublicKey: serverPublicKey,
+                username: username,
+                password: password,
+                privateKeyData: configuration.fixedDHPrivateKey
+            )
+            try await stream.write(dhResult.wirePayload)
+
+        default:
+            throw RFBError.invalidCredentials("Mismatched security type \(securityType.displayName) for configured auth method")
+        }
+    }
+
+    // MARK: - Server Message Loop
+
+    private func startReceiveLoop() {
+        receiveTask?.cancel()
+        receiveTask = Task { [weak self] in
+            await self?.runReceiveLoop()
+        }
+    }
+
+    private func runReceiveLoop() async {
+        do {
+            while !Task.isCancelled {
+                let messageTypeRaw = try await stream.readUInt8()
+                guard let messageType = RFBWireCodec.ServerMessageType(rawValue: messageTypeRaw) else {
+                    throw RFBError.invalidMessageType(messageTypeRaw)
+                }
+
+                switch messageType {
+                case .framebufferUpdate:
+                    try await handleFramebufferUpdate()
+
+                case .setColorMapEntries:
+                    _ = try await stream.readUInt8() // padding
+                    _ = try await stream.readUInt16() // firstColor
+                    let count = Int(try await stream.readUInt16())
+                    if count > 0 {
+                        _ = try await stream.readExactly(count * 6)
+                    }
+
+                case .bell:
+                    emit(.bell)
+
+                case .serverCutText:
+                    _ = try await stream.readExactly(3) // padding
+                    let text = try await stream.readRFBString()
+                    emit(.clipboardUpdated(text))
+                }
+            }
+        } catch is CancellationError {
+            return
+        } catch {
+            if case .disconnected = state {
+                return
+            }
+            await stream.close()
+            if case RFBError.unexpectedEOF = error {
+                updateState(.disconnected)
+            } else if case RFBError.connectionClosed = error {
+                updateState(.disconnected)
+            } else {
+                let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+                updateState(.failed(message))
+            }
+        }
+    }
+
+    private func handleFramebufferUpdate() async throws {
+        _ = try await stream.readUInt8() // padding
+        let rectCount = Int(try await stream.readUInt16())
+
+        var dirtyRects: [RFBRect] = []
+        dirtyRects.reserveCapacity(rectCount)
+        var didResize = false
+
+        for _ in 0..<rectCount {
+            let x = Int(try await stream.readUInt16())
+            let y = Int(try await stream.readUInt16())
+            let width = Int(try await stream.readUInt16())
+            let height = Int(try await stream.readUInt16())
+            let encodingRaw = try await stream.readInt32()
+
+            guard let encoding = RFBEncoding(rawValue: encodingRaw) else {
+                throw RFBError.unsupportedEncoding(encodingRaw)
+            }
+
+            let rect = RFBRect(x: x, y: y, width: width, height: height)
+
+            switch encoding {
+            case .raw:
+                let byteCount = width * height * activePixelFormat.bytesPerPixel
+                let rawData = try await stream.readExactly(byteCount)
+                try framebuffer.applyRaw(rect: rect, data: rawData, pixelFormat: activePixelFormat)
+                if !rect.isEmpty {
+                    dirtyRects.append(rect)
+                }
+
+            case .copyRect:
+                let srcX = Int(try await stream.readUInt16())
+                let srcY = Int(try await stream.readUInt16())
+                try framebuffer.applyCopyRect(destRect: rect, srcX: srcX, srcY: srcY)
+                if !rect.isEmpty {
+                    dirtyRects.append(rect)
+                }
+
+            case .zrle:
+                let length = Int(try await stream.readUInt32())
+                let compressed = try await stream.readExactly(length)
+                guard let decompressor = zrleDecompressor else {
+                    throw RFBError.decompressionFailed("ZRLE decompressor unavailable")
+                }
+                let uncompressed = try decompressor.decompress(compressed)
+                try framebuffer.applyZRLE(rect: rect, uncompressedData: uncompressed, pixelFormat: activePixelFormat)
+                if !rect.isEmpty {
+                    dirtyRects.append(rect)
+                }
+
+            case .desktopSize:
+                fbWidth = width
+                fbHeight = height
+                framebuffer.resize(width: width, height: height)
+                didResize = true
+                dirtyRects.removeAll(keepingCapacity: true)
+                emit(.framebufferResized(width: width, height: height))
+            }
+        }
+
+        if !dirtyRects.isEmpty {
+            emit(.framebufferUpdated(rects: dirtyRects))
+        }
+
+        // Request the next update immediately (non-incremental after resize, incremental otherwise).
+        try await requestFramebufferUpdate(incremental: !didResize)
+    }
+
+    // MARK: - Event Helpers
+
+    private func updateState(_ newState: RFBConnectionState) {
+        state = newState
+        emit(.stateChanged(newState))
+    }
+
+    private func emit(_ event: RFBEvent) {
+        for continuation in eventContinuations.values {
+            continuation.yield(event)
+        }
+    }
+
+    private func removeEventContinuation(id: UUID) {
+        eventContinuations.removeValue(forKey: id)
+    }
+}
