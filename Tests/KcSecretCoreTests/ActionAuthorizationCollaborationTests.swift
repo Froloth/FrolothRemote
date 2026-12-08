@@ -381,9 +381,15 @@ struct ActionAuthorizationCollaborationTests {
 
     @Test("Peer policy is configurable and all default first-party identifiers are accepted")
     func peerPolicyConfigurableAndDefaults() {
-        for identifier in ["com.kakao.mac-cu", "com.oozoofrog.Oozoofrog", "dev.oozoofrog.KCSecretMac"] {
+        let defaults = [
+            "com.kakao.mac-cu", "com.oozoofrog.Oozoofrog", "dev.oozoofrog.KCSecretMac",
+            "dev.oozoofrog.FrolothRemoteMac", "io.froloth.remote.mac",
+        ]
+        #expect(DaemonService.privilegedActionSigningIDs == Set(defaults))
+        for identifier in defaults {
             #expect(DaemonService.defaultPrivilegedActionPeerPolicy(Self.pinnedPeer(signingIdentifier: identifier)))
         }
+        #expect(!DaemonService.defaultPrivilegedActionPeerPolicy(Self.pinnedPeer(signingIdentifier: "io.froloth.remote.ios")))
         let permissive = makeDaemon(peerPolicy: { _ in true })
         let anonymous = IPCPeerContext(uid: getuid(), pid: getpid(), processName: "test")
         #expect(permissive.handle(authorizeRequest(), peer: anonymous).ok)

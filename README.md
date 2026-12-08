@@ -37,7 +37,7 @@ Passwords are never accepted on argv (`--password` exits 2). Weaker auth is opt-
 ## Core Architecture
 
 1. **Any-One-Device-Wins Multi-Device Approval (`ApprovalArbiter` + `HybridApprovalOrchestrator`)**:
-   - Broadcasts simultaneous approval prompts across same-Apple-Account devices (`KCSecretMac`, `KCSecretIOS`, multi-Mac, standalone `KCSecretWatch`, and live WebAuthn Passkey sessions) over **CloudKit Private DB** (`VaultZone` + `ApprovalRelayZone`, `.ifServerRecordUnchanged` atomic CAS, APNs/NSE) and **Swiftail** P2P.
+   - Broadcasts simultaneous approval prompts across same-Apple-Account devices (`FrolothRemoteMac`, `FrolothRemoteIOS`, multi-Mac, standalone `FrolothRemoteWatch`, and live WebAuthn Passkey sessions) over **CloudKit Private DB** (`VaultZone` + `ApprovalRelayZone`, `.ifServerRecordUnchanged` atomic CAS, APNs/NSE) and **Swiftail** P2P.
    - The first cryptographically valid P-256 hardware-signed terminal decision (`approve` / `deny`) wins immediately, dismisses all losing devices, and ignores late arrivals.
    - Short-lived session caching is scoped by `(callerIdentityDigest, action, domain, command)` and enabled ONLY by explicit approval-card opt-in (disabled automatically for `.strict`, `--once`, `Sealed Drop`, and shell/interpreter invocations).
 
@@ -51,7 +51,7 @@ Passwords are never accepted on argv (`--password` exits 2). Weaker auth is opt-
    - **`kc-secret run`** executes subprocesses inside the broker daemon and returns only `[REDACTED]` stdout/stderr. Plaintext secrets never cross `ipc.sock`.
    - **Capability Leases** (`issue`, `delegate`, `revoke`, `exec`, `http`) issue opaque `lease_id` handles with monotonic `ContinuousClock` TTLs, atomic parent-budget debiting on delegation, and cascading subtree revocation.
    - **`kc-secret mcp`** runs a JSON-RPC 2.0 stdio MCP server exposing 13 zero-plaintext tools (`list_secrets`, `secret_status`, `request_secret_from_owner`, `request_lease`, `delegate_lease`, `revoke_lease`, `http_request_with_lease`, `exec_with_lease`, `create_sealed_drop`, `list_pending_host_gates`, `request_host_gate_approval`, plus the remote tools `list_remote_hosts` and `probe_remote_host`, which need no daemon).
-   - **Fail-Closed CLI**: Refuses unbrokered execution when `KCSecretMac` is unreachable (`exit 8`) unless explicitly opted in with `--standalone-local` + mandatory `LocalAuthentication`.
+   - **Fail-Closed CLI**: Refuses unbrokered execution when the `FrolothRemoteMac` app is unreachable (`exit 8`) unless explicitly opted in with `--standalone-local` + mandatory `LocalAuthentication`.
 
 4. **`login.keychain-db` Bridge & E2EE Sealed Drops**:
    - Allowlisted `login.keychain-db` items mirror into the E2EE Vault while unlocked (`kSecReturnAttributes` zero-popup drift detection; completely blocked when Mac is locked).
@@ -59,32 +59,34 @@ Passwords are never accepted on argv (`--password` exits 2). Weaker auth is opt-
 
 5. **Cross-Platform Targets (`Packages/KcSecretShared` + `Apps/`)**:
    - **`Packages/KcSecretShared`**: Zero-dependency shared Swift package targeting **macOS 15+**, **iOS 18+**, and **watchOS 11+** (`KcSecretDomain`, `KcSecretCrypto`, `KcSecretStorage`, `KcSecretProtocol`).
-   - **`Apps/KCSecret/KCSecret.xcodeproj`** (unified Xcode JSON project, `project.xcproj`) contains all app targets:
-     - **`KCSecretMac`**: Signed macOS menu-bar `.app` bundle (Multi-Mac cross-approval, Vault manager, `login.keychain-db` bridge, Capability Lease controls, Swiftail & live WebAuthn HTTP server).
-     - **`KCSecretIOS`**: iPhone/iPad app (`TARGETED_DEVICE_FAMILY = 1,2`) bundling `KCSecretNSE` (`UNNotificationServiceExtension` with locked-keychain `-25308` fallback), embedded standalone-capable `KCSecretWatch` (`watchOS 11+`, `WKRunsIndependentlyOfCompanionApp = true`, `CloudKit` + bidirectional `WCSession`), and offline Sealed Drop creation.
+   - **`Apps/FrolothRemote/FrolothRemote.xcodeproj`** (unified Xcode JSON project, `project.xcproj`) contains all app targets (shared schemes `FrolothRemoteMac`, `FrolothRemoteIOS`, `FrolothRemoteWatch`):
+     - **`FrolothRemoteMac`**: Signed macOS menu-bar `.app` bundle (Multi-Mac cross-approval, Vault manager, `login.keychain-db` bridge, Capability Lease controls, Swiftail & live WebAuthn HTTP server).
+     - **`FrolothRemoteIOS`**: iPhone/iPad app (`TARGETED_DEVICE_FAMILY = 1,2`) bundling `FrolothRemoteNSE` (`UNNotificationServiceExtension` with locked-keychain `-25308` fallback), `FrolothRemoteNCE` (`KC_SECRET_APPROVAL` notification content extension), embedded standalone-capable `FrolothRemoteWatch` (`watchOS 11+`, `WKRunsIndependentlyOfCompanionApp = true`, `CloudKit` + bidirectional `WCSession`), and offline Sealed Drop creation.
 
 ## Requirements & OSS Clean Build
 
 - **macOS 15+** / **iOS 18+** / **watchOS 11+**
 - **Swift 6.0+** toolchain (Xcode with JSON `project.xcproj` support)
 
-Every OSS build works out of the box with zero personal Apple Developer Team IDs via `Base.xcconfig` (`Apps/KCSecret/Config.xcconfig` is gitignored):
+Every OSS build works out of the box with zero personal Apple Developer Team IDs via `Base.xcconfig` (`Apps/FrolothRemote/Config.xcconfig` is gitignored). OSS defaults: `BUNDLE_ID_PREFIX = io.froloth.remote`, `ICLOUD_CONTAINER_IDENTIFIER = iCloud.io.froloth.remote.vault`, `KEYCHAIN_ACCESS_GROUP = io.froloth.remote.shared`:
 
 ```sh
 # 1. Build cross-platform shared package (macOS / iOS / watchOS)
 swift build --package-path Packages/KcSecretShared
 
-# 2. Run full SwiftPM test suite & build CLI + KCSecretMac targets
+# 2. Run full SwiftPM test suite & build CLI (`kc-secret`, `froloth-remote`) + SwiftPM `KCSecretMac` targets
 swift build && swift test
 
 # 3. Build unified Xcode project targets (no personal Team ID required on Simulator/unsigned macOS)
-xcodebuild -project Apps/KCSecret/KCSecret.xcodeproj -scheme KCSecretMac -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
+xcodebuild -project Apps/FrolothRemote/FrolothRemote.xcodeproj -scheme FrolothRemoteMac -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build
 
-xcodebuild -project Apps/KCSecret/KCSecret.xcodeproj -scheme KCSecretIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
-xcodebuild -project Apps/KCSecret/KCSecret.xcodeproj -scheme KCSecretWatch -destination 'generic/platform=watchOS Simulator' CODE_SIGNING_ALLOWED=NO build
+xcodebuild -project Apps/FrolothRemote/FrolothRemote.xcodeproj -scheme FrolothRemoteIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build
+xcodebuild -project Apps/FrolothRemote/FrolothRemote.xcodeproj -scheme FrolothRemoteWatch -destination 'generic/platform=watchOS Simulator' CODE_SIGNING_ALLOWED=NO build
 ```
 
-For signed hardware deployment with personal iCloud Keychain & CloudKit entitlements, copy `Apps/KCSecret/Config.xcconfig.example` to `Apps/KCSecret/Config.xcconfig` (gitignored) and set `DEVELOPMENT_TEAM` and the bundle IDs.
+For signed hardware deployment with personal iCloud Keychain & CloudKit entitlements, copy `Apps/FrolothRemote/Config.xcconfig.example` to `Apps/FrolothRemote/Config.xcconfig` (gitignored) and set `DEVELOPMENT_TEAM` and the bundle IDs.
+
+Upgrading an existing `kc-secret` install in place: keep your existing `ICLOUD_CONTAINER_IDENTIFIER` and `KEYCHAIN_ACCESS_GROUP` in `Config.xcconfig` to retain access to your existing CloudKit vault and Keychain items. Both `froloth-remote://` and legacy `kc-secret://` URL schemes are registered by the Mac and iOS apps.
 
 ## Agent Discovery
 

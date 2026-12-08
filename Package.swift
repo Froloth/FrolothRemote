@@ -3,7 +3,7 @@
 import PackageDescription
 
 let package = Package(
-    name: "kc-secret",
+    name: "FrolothRemote",
     platforms: [
         .macOS(.v15),
         .iOS(.v18),

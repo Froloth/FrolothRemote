@@ -9,7 +9,10 @@ Merged verification state (`feat/froloth-remote`):
 - `Packages/RFBKit`: 31/31 Swift Testing tests pass; live `RFBServerProbe` verified against `100.112.88.120:5900` (`RFB 003.889`, `[30, 33, 36, 35]`, `supportsAppleARD: true`, `allowsWeakVNC: false`, `isTailscaleHost: true`).
 - `Packages/KcSecretShared`: builds cleanly on macOS (and for iOS/watchOS via the Xcode targets).
 - Root `FrolothRemote`: 212/212 Swift Testing tests in 24 suites pass on re-run (including 27/27 tests in the 3 new `BackwardCompatAndRemoteHostTests` + `RemoteCLIMCPTests` suites; note 1 initial parallel run hit a pre-existing intermittent timeout flake at `PhaseCV3HybridOrchestratorTests.swift:250` before passing cleanly on re-run). Live CLI smoke checks passed (`froloth-remote remote probe 100.112.88.120 --json`, `froloth-remote remote status --json`, `kc-secret doctor --json`).
-- Unified Xcode project (`Apps/KCSecret/KCSecret.xcodeproj`): `KCSecretMac` (`platform=macOS`), `KCSecretIOS` (`generic/platform=iOS Simulator`, including `CompileMetalFile VNCShaders.metal`), and `KCSecretWatch` (`generic/platform=watchOS Simulator`) all build with `CODE_SIGNING_ALLOWED=NO` (`** BUILD SUCCEEDED **`).
+- Unified Xcode project (`Apps/FrolothRemote/FrolothRemote.xcodeproj`, renamed from `Apps/KCSecret/KCSecret.xcodeproj` on `feat/froloth-remote-app-rebrand`): shared schemes `FrolothRemoteMac` (`platform=macOS`), `FrolothRemoteIOS` (`generic/platform=iOS Simulator`, including `CompileMetalFile VNCShaders.metal`; embeds `FrolothRemoteNSE`, `FrolothRemoteNCE`, `FrolothRemoteWatch`), and `FrolothRemoteWatch` (`generic/platform=watchOS Simulator`) all build with `CODE_SIGNING_ALLOWED=NO` (`** BUILD SUCCEEDED **`). Build commands:
+  - `xcodebuild -project Apps/FrolothRemote/FrolothRemote.xcodeproj -scheme FrolothRemoteMac -destination 'platform=macOS' CODE_SIGNING_ALLOWED=NO build`
+  - `xcodebuild -project Apps/FrolothRemote/FrolothRemote.xcodeproj -scheme FrolothRemoteIOS -destination 'generic/platform=iOS Simulator' CODE_SIGNING_ALLOWED=NO build`
+  - `xcodebuild -project Apps/FrolothRemote/FrolothRemote.xcodeproj -scheme FrolothRemoteWatch -destination 'generic/platform=watchOS Simulator' CODE_SIGNING_ALLOWED=NO build`
 - `not measured`: interactive iOS/iPadOS simulator or device UI execution, live Metal framebuffer streaming, Face ID runtime unlock/reveal, and physical device Apple ARD Type 30 full desktop sessions.
 
 ## 1. Project evolution
@@ -84,8 +87,8 @@ Lower layers never import upper layers. `Packages/KcSecretShared` stays zero-dep
 |---|---|---|
 | `RemoteHostProfile`, `RemoteHostSummary`, `RemoteAuthKind`, `RemoteTrustRequirement`, `RemoteHostAddressClassifier` | [impl] `KcSecretDomain/RemoteHostProfile.swift` | Platform-neutral model shared by CLI, MCP, iOS, Mac. |
 | `RemoteHostRegistry` | [impl] `KcSecretStorage/RemoteHostStore.swift` | Non-secret profiles in `~/Library/Application Support/FrolothRemote/remote-hosts.json` (0600, atomic rename, `{schemaVersion, profiles}`). |
-| `Packages/RFBKit` | [impl] `Packages/RFBKit` | Pure Swift 6 RFB 3.8 client: version/security negotiation, ARD type 30, framebuffer decoding, credential-free `RFBServerProbe`, and `RFBTrustPolicy`. Wired into root `Package.swift` and `KCSecret.xcodeproj`. |
-| iOS/iPadOS viewer (`KCSecretIOS`) | [impl] `Apps/KCSecret/iOS/Sources/RemoteControl/**` & `KCSecretIOSApp.swift` | 4th tab (`원격 제어`) using `RFBKit` + Metal renderer (`VNCShaders.metal`) + `RemoteHostRegistry` + optional Vault key binding (`VaultSession.reveal`). Simulator compile verified; runtime UI `not measured`. |
+| `Packages/RFBKit` | [impl] `Packages/RFBKit` | Pure Swift 6 RFB 3.8 client: version/security negotiation, ARD type 30, framebuffer decoding, credential-free `RFBServerProbe`, and `RFBTrustPolicy`. Wired into root `Package.swift` and `FrolothRemote.xcodeproj`. |
+| iOS/iPadOS viewer (`FrolothRemoteIOS`) | [impl] `Apps/FrolothRemote/iOS/Sources/RemoteControl/**` & `KCSecretIOSApp.swift` | 4th tab (`원격 제어`) using `RFBKit` + Metal renderer (`VNCShaders.metal`) + `RemoteHostRegistry` + optional Vault key binding (`VaultSession.reveal`). Simulator compile verified; runtime UI `not measured`. |
 | CLI `remote …` | [impl] `Sources/KcSecretCore/Command.swift` (`RemoteSubcommand`), `RemoteCommandHandler.swift` | `remote probe`, `remote hosts list/add/remove`, `remote status`; on both binaries. Injectable `RemoteHostRegistry` + probe closure for deterministic tests. |
 | MCP `list_remote_hosts`, `probe_remote_host` | [impl] `MCPServer.swift` | Zero-plaintext JSON; no daemon round-trip. A probe records `lastProbeBanner` / `lastProbeSecurityTypes` on a matching saved profile. |
 
@@ -144,6 +147,31 @@ Migration path (both are supported; no data migration is needed):
 
 `MigratingSecretStore.withDefaultLegacyFallback` is wired into `AppRunner` (CLI) and `KCSecretMacApp`, so
 both binaries and the Mac app read and migrate every legacy service listed in §3.1.
+
+### 3.2a Apps (Xcode project) [impl]
+
+The Xcode project lives at `Apps/FrolothRemote/FrolothRemote.xcodeproj`. Targets and shared schemes
+are `FrolothRemoteMac`, `FrolothRemoteIOS`, `FrolothRemoteWatch`, plus the iOS-embedded
+`FrolothRemoteNSE` and `FrolothRemoteNCE` extensions. Target UUIDs are unchanged from the
+`KCSecret*` era. Swift module names (`KcSecret*`), SwiftPM product/target names (`kc-secret`,
+`froloth-remote`, `KCSecretMac`, `KcSecretMacRuntime`, `KcSecretCore`) and app source file names
+are unchanged; the root package name is `FrolothRemote`.
+
+Compatibility rules kept by the app rebrand:
+
+- OSS defaults (`Base.xcconfig`): `BUNDLE_ID_PREFIX = io.froloth.remote`,
+  `ICLOUD_CONTAINER_IDENTIFIER = iCloud.io.froloth.remote.vault`,
+  `KEYCHAIN_ACCESS_GROUP = io.froloth.remote.shared`. Existing `kc-secret` owners upgrading in place
+  keep their previous container and access group in the gitignored `Config.xcconfig` to retain their
+  CloudKit vault and Keychain data.
+- Info.plist keys `KCSecretCloudKitContainerIdentifier` / `KCSecretKeychainAccessGroup` are read by
+  code and stay as-is.
+- Mac and iOS register both `froloth-remote` (`io.froloth.remote.pair`) and legacy `kc-secret`
+  (`io.kc-secret.pair`) URL schemes. Pairing URLs emitted by `PairingSupport` still use `kc-secret`.
+- `FrolothRemoteNCE` keeps `UNNotificationExtensionCategory = KC_SECRET_APPROVAL`.
+- `DaemonService.privilegedActionSigningIDs` accepts the new Mac signing IDs
+  `dev.oozoofrog.FrolothRemoteMac` and `io.froloth.remote.mac` in addition to the legacy
+  `dev.oozoofrog.KCSecretMac`, `com.kakao.mac-cu`, and `com.oozoofrog.Oozoofrog`.
 
 ### 3.3 PadVNC migration [impl]
 

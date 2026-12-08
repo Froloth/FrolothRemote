@@ -94,7 +94,7 @@ struct VaultAndSettingsView: View {
                         .frame(width: 24, height: 24)
                         .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                 }
-                Text("kc-secret")
+                Text("FrolothRemote")
                     .font(.headline)
             }
 

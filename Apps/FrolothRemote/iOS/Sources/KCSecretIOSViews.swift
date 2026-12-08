@@ -71,7 +71,7 @@ struct LockScreenView: View {
                 .clipShape(RoundedRectangle(cornerRadius: 22))
                 .shadow(color: .indigo.opacity(0.25), radius: 14, y: 6)
 
-            Text(model.pendingApprovalPromptFromPush ? "승인 요청 도착" : "kc-secret")
+            Text(model.pendingApprovalPromptFromPush ? "승인 요청 도착" : "FrolothRemote")
                 .font(.largeTitle.bold())
             Text("Face ID 또는 기기 암호로 보관함 잠금을 해제하세요.")
                 .font(.subheadline)
