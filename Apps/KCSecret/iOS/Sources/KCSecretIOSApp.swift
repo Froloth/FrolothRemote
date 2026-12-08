@@ -18,6 +18,7 @@ enum IOSAppTab: Int, Hashable {
     case vault
     case approvals
     case pairing
+    case remoteControl
 }
 
 private enum IOSPresenceError: LocalizedError {
@@ -753,6 +754,10 @@ struct KCSecretIOSApp: App {
                         PairingSettingsView(model: model)
                             .tabItem { Label("Mac 연결", systemImage: "icloud") }
                             .tag(IOSAppTab.pairing)
+
+                        RemoteHostListView(vault: model.core.vault)
+                            .tabItem { Label("원격 제어", systemImage: "desktopcomputer") }
+                            .tag(IOSAppTab.remoteControl)
                     }
                 } else {
                     LockScreenView(model: model)
