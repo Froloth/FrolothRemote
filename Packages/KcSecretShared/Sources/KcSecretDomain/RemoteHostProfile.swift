@@ -162,6 +162,8 @@ public struct RemoteHostProfile: Identifiable, Codable, Hashable, Sendable {
     public var requireTailscalePeer: Bool
     /// Optional binding to an `EncryptedVaultStore` key used instead of a standalone Keychain password.
     public var vaultKeyName: String?
+    public var pairedDeviceID: UUID?
+    public var screenSharingEnabled: Bool?
     public var lastConnectedAt: Date?
     public var lastProbeBanner: String?
     public var lastProbeSecurityTypes: [UInt8]?
@@ -176,6 +178,8 @@ public struct RemoteHostProfile: Identifiable, Codable, Hashable, Sendable {
         trustRequirement: RemoteTrustRequirement = .strictAppleARD,
         requireTailscalePeer: Bool = true,
         vaultKeyName: String? = nil,
+        pairedDeviceID: UUID? = nil,
+        screenSharingEnabled: Bool? = nil,
         lastConnectedAt: Date? = nil,
         lastProbeBanner: String? = nil,
         lastProbeSecurityTypes: [UInt8]? = nil
@@ -189,6 +193,8 @@ public struct RemoteHostProfile: Identifiable, Codable, Hashable, Sendable {
         self.trustRequirement = trustRequirement
         self.requireTailscalePeer = requireTailscalePeer
         self.vaultKeyName = vaultKeyName
+        self.pairedDeviceID = pairedDeviceID
+        self.screenSharingEnabled = screenSharingEnabled
         self.lastConnectedAt = lastConnectedAt
         self.lastProbeBanner = lastProbeBanner
         self.lastProbeSecurityTypes = lastProbeSecurityTypes
@@ -196,7 +202,7 @@ public struct RemoteHostProfile: Identifiable, Codable, Hashable, Sendable {
 
     enum CodingKeys: String, CodingKey {
         case id, name, host, port, authKind, username, trustRequirement, requireTailscalePeer
-        case vaultKeyName, lastConnectedAt, lastProbeBanner, lastProbeSecurityTypes
+        case vaultKeyName, pairedDeviceID, screenSharingEnabled, lastConnectedAt, lastProbeBanner, lastProbeSecurityTypes
     }
 
     /// Tolerant decoder: legacy PadVNC profiles carry only
@@ -215,6 +221,8 @@ public struct RemoteHostProfile: Identifiable, Codable, Hashable, Sendable {
             .flatMap(RemoteTrustRequirement.init(rawValue:)) ?? .strictAppleARD
         requireTailscalePeer = try container.decodeIfPresent(Bool.self, forKey: .requireTailscalePeer) ?? true
         vaultKeyName = try container.decodeIfPresent(String.self, forKey: .vaultKeyName)
+        pairedDeviceID = try container.decodeIfPresent(UUID.self, forKey: .pairedDeviceID)
+        screenSharingEnabled = try container.decodeIfPresent(Bool.self, forKey: .screenSharingEnabled)
         lastConnectedAt = try container.decodeIfPresent(Date.self, forKey: .lastConnectedAt)
         lastProbeBanner = try container.decodeIfPresent(String.self, forKey: .lastProbeBanner)
         lastProbeSecurityTypes = try container.decodeIfPresent([UInt8].self, forKey: .lastProbeSecurityTypes)
@@ -255,6 +263,8 @@ public struct RemoteHostSummary: Codable, Equatable, Sendable {
     public let isTailscaleHost: Bool
     public let hasVaultKeyBinding: Bool
     public let vaultKeyName: String?
+    public let pairedDeviceID: UUID?
+    public let screenSharingEnabled: Bool?
     public let hasStoredCredential: Bool
     public let lastConnectedAt: Date?
     public let lastProbeBanner: String?
@@ -272,6 +282,8 @@ public struct RemoteHostSummary: Codable, Equatable, Sendable {
         self.isTailscaleHost = profile.isTailscaleHost
         self.hasVaultKeyBinding = profile.vaultKeyName != nil
         self.vaultKeyName = profile.vaultKeyName
+        self.pairedDeviceID = profile.pairedDeviceID
+        self.screenSharingEnabled = profile.screenSharingEnabled
         self.hasStoredCredential = hasStoredCredential
         self.lastConnectedAt = profile.lastConnectedAt
         self.lastProbeBanner = profile.lastProbeBanner

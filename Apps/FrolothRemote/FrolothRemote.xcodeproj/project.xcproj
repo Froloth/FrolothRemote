@@ -25,6 +25,12 @@
   "files": [
     {
       "kind": "group",
+      "path": "Mac",
+      "children": [
+        { "path": "Assets.xcassets", "target-membership": [ "FrolothRemoteMac/resources" ] },
+      ],
+    }, {
+      "kind": "group",
       "path": "iOS",
       "children": [
         { "path": "Assets.xcassets", "target-membership": [ "FrolothRemoteIOS/resources" ] },
@@ -161,6 +167,9 @@
           "build-phase": { "build-phase": "frameworks" },
         }, {
           "product-name": "KcSecretDomain",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "KcSecretDesign",
           "build-phase": { "build-phase": "frameworks" },
         }, {
           "product-name": "KcSecretMacRuntime",
@@ -309,6 +318,9 @@
         }, {
           "product-name": "KcSecretStorage",
           "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "KcSecretDesign",
+          "build-phase": { "build-phase": "frameworks" },
         },
       ],
       "build-settings": {
@@ -366,6 +378,9 @@
           "build-phase": { "build-phase": "frameworks" },
         }, {
           "product-name": "KcSecretStorage",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "KcSecretDesign",
           "build-phase": { "build-phase": "frameworks" },
         }, {
           "product-name": "RFBKit",

@@ -1,4 +1,5 @@
 import Foundation
+import KcSecretDomain
 
 /// Foundation descriptors for Phase 3 (WebAuthn Passkey) and Phase 4 (iPhone Secure Enclave Device Key).
 public struct PasskeyCredentialDescriptor: Codable, Equatable, Sendable {
@@ -32,17 +33,51 @@ public struct DeviceKeyDescriptor: Codable, Equatable, Sendable {
     public let deviceName: String
     public let publicKeyX963: Data
     public let pairedAt: Date
+    public let remoteEndpoint: RemoteEndpointMetadata?
 
     public init(
         deviceID: UUID = UUID(),
         deviceName: String,
         publicKeyX963: Data,
-        pairedAt: Date = Date()
+        pairedAt: Date = Date(),
+        remoteEndpoint: RemoteEndpointMetadata? = nil
     ) {
         self.deviceID = deviceID
         self.deviceName = deviceName
         self.publicKeyX963 = publicKeyX963
         self.pairedAt = pairedAt
+        self.remoteEndpoint = remoteEndpoint
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case deviceID, deviceName, publicKeyX963, pairedAt, remoteEndpoint
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        deviceID = try container.decode(UUID.self, forKey: .deviceID)
+        deviceName = try container.decode(String.self, forKey: .deviceName)
+        publicKeyX963 = try container.decode(Data.self, forKey: .publicKeyX963)
+        pairedAt = try container.decode(Date.self, forKey: .pairedAt)
+        remoteEndpoint = try container.decodeIfPresent(RemoteEndpointMetadata.self, forKey: .remoteEndpoint)
+    }
+
+    /// True when cryptographic identity and connectivity endpoint match (ignoring `updatedAt`).
+    public func isPublishEquivalent(to other: DeviceKeyDescriptor) -> Bool {
+        guard deviceID == other.deviceID,
+              deviceName == other.deviceName,
+              publicKeyX963 == other.publicKeyX963
+        else {
+            return false
+        }
+        switch (remoteEndpoint, other.remoteEndpoint) {
+        case (nil, nil):
+            return true
+        case let (lhs?, rhs?):
+            return lhs.isEquivalentIgnoringTimestamp(to: rhs)
+        default:
+            return false
+        }
     }
 }
 

@@ -56,7 +56,7 @@ public actor CloudKitSyncGate {
 }
 
 public actor TrustedDeviceDirectory {
-    private var publishedIDs: Set<UUID> = []
+    private var publishedDescriptors: [UUID: DeviceKeyDescriptor] = [:]
 
     public init() {}
 
@@ -66,9 +66,13 @@ public actor TrustedDeviceDirectory {
         force: Bool = false,
         via transport: any CloudKitApprovalRelayTransport
     ) throws -> Bool {
-        guard force || !publishedIDs.contains(descriptor.deviceID) else { return false }
+        if !force,
+           let previous = publishedDescriptors[descriptor.deviceID],
+           previous.isPublishEquivalent(to: descriptor) {
+            return false
+        }
         try transport.publishTrustedDevice(descriptor)
-        publishedIDs.insert(descriptor.deviceID)
+        publishedDescriptors[descriptor.deviceID] = descriptor
         return true
     }
 

@@ -1,7 +1,8 @@
 import Foundation
 import KcSecretCrypto
+import KcSecretDomain
 
-/// Structured payload carried inside a `kc-secret://pair#<base64url>` QR code or invite link.
+/// Structured payload carried inside a `kc-secret://pair#<base64url>` or `froloth-remote://pair#<base64url>` invite link.
 public struct PairingInvitePayload: Codable, Equatable, Sendable {
     public let version: Int
     public let pairingID: UUID
@@ -10,6 +11,7 @@ public struct PairingInvitePayload: Codable, Equatable, Sendable {
     public let hostE2EEPublicKey: Data
     public let issuedAt: Date
     public let expiresAt: Date
+    public let remoteEndpoint: RemoteEndpointMetadata?
 
     public static let defaultTTL: TimeInterval = 5 * 60
 
@@ -20,7 +22,8 @@ public struct PairingInvitePayload: Codable, Equatable, Sendable {
         hostDNSName: String,
         hostE2EEPublicKey: Data,
         issuedAt: Date = Date(),
-        expiresAt: Date? = nil
+        expiresAt: Date? = nil,
+        remoteEndpoint: RemoteEndpointMetadata? = nil
     ) {
         self.version = version
         self.pairingID = pairingID
@@ -29,6 +32,23 @@ public struct PairingInvitePayload: Codable, Equatable, Sendable {
         self.hostE2EEPublicKey = hostE2EEPublicKey
         self.issuedAt = issuedAt
         self.expiresAt = expiresAt ?? issuedAt.addingTimeInterval(Self.defaultTTL)
+        self.remoteEndpoint = remoteEndpoint
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case version, pairingID, hostDisplayName, hostDNSName, hostE2EEPublicKey, issuedAt, expiresAt, remoteEndpoint
+    }
+
+    public init(from decoder: any Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        version = try container.decode(Int.self, forKey: .version)
+        pairingID = try container.decode(UUID.self, forKey: .pairingID)
+        hostDisplayName = try container.decode(String.self, forKey: .hostDisplayName)
+        hostDNSName = try container.decode(String.self, forKey: .hostDNSName)
+        hostE2EEPublicKey = try container.decode(Data.self, forKey: .hostE2EEPublicKey)
+        issuedAt = try container.decode(Date.self, forKey: .issuedAt)
+        expiresAt = try container.decode(Date.self, forKey: .expiresAt)
+        remoteEndpoint = try container.decodeIfPresent(RemoteEndpointMetadata.self, forKey: .remoteEndpoint)
     }
 
     public func isExpired(asOf now: Date = Date()) -> Bool {
@@ -108,22 +128,23 @@ public enum PairingInviteParseError: Error, Equatable, CustomStringConvertible {
         case .invalidURL:
             return "올바른 초대 링크 형식이 아닙니다. `kc-secret://pair#...` 전체 링크를 붙여넣어 주세요."
         case let .unsupportedScheme(scheme):
-            return "지원하지 않는 링크 형식(\(scheme))입니다. KCSecretMac에서 생성한 `kc-secret://pair#...` 링크를 사용해 주세요."
+            return "지원하지 않는 링크 형식(\(scheme))입니다. FrolothRemote에서 생성한 `kc-secret://pair#...` 또는 `froloth-remote://pair#...` 링크를 사용해 주세요."
         case .missingPayload:
             return "초대 링크에 페어링 데이터가 빠져 있습니다. 링크 끝의 `#...` 부분이 잘리지 않았는지 확인해 주세요."
         case .corruptedPayload:
             return "초대 링크를 해석할 수 없습니다. Mac에서 초대 링크를 다시 복사하거나 새 QR 코드를 생성해 주세요."
         case .expired:
-            return "초대 코드가 만료되었습니다. Mac의 KCSecretMac 설정에서 [초대 재생성]을 눌러 새 QR·링크를 만들어 주세요."
+            return "초대 코드가 만료되었습니다. FrolothRemote 설정에서 [초대 다시 만들기]를 눌러 새 QR·링크를 생성해 주세요."
         }
     }
 
     public var description: String { userMessage }
 }
 
-/// Encodes and decodes `kc-secret://pair#<base64url>` invite links while keeping key material in the URL fragment.
+/// Encodes and decodes `kc-secret://pair#<base64url>` and `froloth-remote://pair#<base64url>` invite links while keeping key material in the URL fragment.
 public enum PairingInviteCodec {
     public static let scheme = "kc-secret"
+    public static let supportedSchemes: Set<String> = ["kc-secret", "froloth-remote"]
     public static let host = "pair"
 
     public static func encode(_ payload: PairingInvitePayload) throws -> String {
@@ -146,7 +167,7 @@ public enum PairingInviteCodec {
         guard let urlScheme = components.scheme?.lowercased() else {
             throw PairingInviteParseError.invalidURL
         }
-        guard urlScheme == scheme else {
+        guard supportedSchemes.contains(urlScheme) else {
             throw PairingInviteParseError.unsupportedScheme(urlScheme)
         }
         let hostMatch = components.host?.lowercased() == host

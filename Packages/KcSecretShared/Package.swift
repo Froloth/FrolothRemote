@@ -15,6 +15,7 @@ let package = Package(
         .library(name: "KcSecretStorage", targets: ["KcSecretStorage"]),
         .library(name: "KcSecretProtocol", targets: ["KcSecretProtocol"]),
         .library(name: "KcSecretAppCore", targets: ["KcSecretAppCore"]),
+        .library(name: "KcSecretDesign", targets: ["KcSecretDesign"]),
     ],
     targets: [
         .target(
@@ -35,6 +36,10 @@ let package = Package(
         .target(
             name: "KcSecretAppCore",
             dependencies: ["KcSecretDomain", "KcSecretCrypto", "KcSecretProtocol", "KcSecretStorage"]
+        ),
+        .target(
+            name: "KcSecretDesign",
+            resources: [.process("Assets.xcassets")]
         ),
     ]
 )

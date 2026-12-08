@@ -62,6 +62,7 @@ let package = Package(
                 .product(name: "KcSecretCrypto", package: "KcSecretShared"),
                 .product(name: "KcSecretStorage", package: "KcSecretShared"),
                 .product(name: "KcSecretProtocol", package: "KcSecretShared"),
+                .product(name: "KcSecretDesign", package: "KcSecretShared"),
                 "KcSecretMacRuntime",
             ],
             resources: [
@@ -77,6 +78,7 @@ let package = Package(
                 .product(name: "KcSecretCrypto", package: "KcSecretShared"),
                 .product(name: "KcSecretStorage", package: "KcSecretShared"),
                 .product(name: "KcSecretProtocol", package: "KcSecretShared"),
+                .product(name: "KcSecretDesign", package: "KcSecretShared"),
                 "KcSecretMacRuntime",
                 .product(name: "RFBKit", package: "RFBKit"),
                 .product(name: "SwiftailPairing", package: "Swiftail"),

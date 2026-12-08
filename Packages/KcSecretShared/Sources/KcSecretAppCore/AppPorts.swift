@@ -8,16 +8,29 @@ public struct DeviceIdentity: Sendable {
     public let name: String
     public let deviceClass: AppleDeviceClass
     public let signer: any DeviceKeyProvider
+    public let remoteEndpointProvider: (@Sendable () -> RemoteEndpointMetadata?)?
 
-    public init(id: UUID, name: String, deviceClass: AppleDeviceClass, signer: any DeviceKeyProvider) {
+    public init(
+        id: UUID,
+        name: String,
+        deviceClass: AppleDeviceClass,
+        signer: any DeviceKeyProvider,
+        remoteEndpointProvider: (@Sendable () -> RemoteEndpointMetadata?)? = nil
+    ) {
         self.id = id
         self.name = name
         self.deviceClass = deviceClass
         self.signer = signer
+        self.remoteEndpointProvider = remoteEndpointProvider
     }
 
     public func descriptor() throws -> DeviceKeyDescriptor {
-        try DeviceKeyDescriptor(deviceID: id, deviceName: name, publicKeyX963: signer.publicKeyX963())
+        try DeviceKeyDescriptor(
+            deviceID: id,
+            deviceName: name,
+            publicKeyX963: signer.publicKeyX963(),
+            remoteEndpoint: remoteEndpointProvider?()
+        )
     }
 }
 
