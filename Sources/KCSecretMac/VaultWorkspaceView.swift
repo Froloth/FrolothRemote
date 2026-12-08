@@ -1,5 +1,7 @@
 import KcSecretAppCore
+import KcSecretDesign
 import KcSecretDomain
+import KcSecretMacRuntime
 import SwiftUI
 
 // MARK: - Tab 0: 보관함 (Master-Detail + Focused Composer)
@@ -152,11 +154,11 @@ struct VaultWorkspaceTab: View {
             Spacer()
             ZStack {
                 Circle()
-                    .fill(Color.accentColor.opacity(0.12))
-                    .frame(width: 76, height: 76)
+                    .fill(DesignTokens.Colors.accent.opacity(0.12))
+                    .scaledSquare(76, relativeTo: .largeTitle)
                 Image(systemName: canUseRemote ? "faceid" : "lock.fill")
-                    .font(.system(size: 34, weight: .medium))
-                    .foregroundStyle(Color.accentColor)
+                    .font(DesignTokens.Typography.display.weight(.medium))
+                    .foregroundStyle(DesignTokens.Colors.accent)
             }
 
             VStack(spacing: 6) {
@@ -168,7 +170,7 @@ struct VaultWorkspaceTab: View {
                         : "암호화된 항목 \(model.protectedItemCount)개가 보호 중입니다.\n잠금을 해제해 조회·추가하세요."
                 )
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 460)
             }
@@ -221,13 +223,13 @@ struct VaultWorkspaceTab: View {
         VStack(spacing: 12) {
             Spacer()
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 36))
-                .foregroundStyle(.orange)
+                .font(DesignTokens.Typography.display)
+                .foregroundStyle(DesignTokens.Colors.warning)
             Text("보관함을 읽지 못했습니다")
                 .font(.title3.bold())
             Text(message)
                 .font(.callout)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .multilineTextAlignment(.center)
                 .frame(maxWidth: 460)
                 .textSelection(.enabled)
@@ -259,7 +261,7 @@ struct VaultWorkspaceTab: View {
             HStack(spacing: 8) {
                 HStack(spacing: 6) {
                     Image(systemName: "magnifyingglass")
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .font(.caption)
                     TextField("이름, 키, 도메인, 태그 검색", text: Bindable(vault).query.text)
                         .textFieldStyle(.plain)
@@ -268,7 +270,7 @@ struct VaultWorkspaceTab: View {
                             vault.query.text = ""
                         } label: {
                             Image(systemName: "xmark.circle.fill")
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
                         }
                         .buttonStyle(.plain)
                         .accessibilityLabel("검색어 지우기")
@@ -299,13 +301,13 @@ struct VaultWorkspaceTab: View {
                 VStack(spacing: 10) {
                     Spacer()
                     Image(systemName: "tray")
-                        .font(.system(size: 30))
-                        .foregroundStyle(.secondary)
+                        .font(DesignTokens.Typography.display)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                     Text("저장된 항목이 없습니다")
                         .font(.headline)
                     Text("통관부호, 복구 코드, API 키, 웹사이트 로그인을 안전하게 저장해 보세요.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .multilineTextAlignment(.center)
                     Button {
                         openComposer()
@@ -322,8 +324,8 @@ struct VaultWorkspaceTab: View {
                 VStack(spacing: 10) {
                     Spacer()
                     Image(systemName: "line.3.horizontal.decrease.circle")
-                        .font(.system(size: 28))
-                        .foregroundStyle(.secondary)
+                        .font(DesignTokens.Typography.title)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                     Text("조건에 맞는 항목이 없습니다")
                         .font(.headline)
                     Button("검색·필터 초기화") {
@@ -376,7 +378,7 @@ struct VaultWorkspaceTab: View {
                         .padding(.horizontal, 9)
                         .padding(.vertical, 4)
                         .background(
-                            isSelected ? Color.accentColor.opacity(0.18) : Color(nsColor: .controlBackgroundColor),
+                            isSelected ? DesignTokens.Colors.accent.opacity(0.18) : Color(nsColor: .controlBackgroundColor),
                             in: Capsule()
                         )
                         .overlay(
@@ -476,8 +478,8 @@ struct VaultWorkspaceTab: View {
         VStack(spacing: 12) {
             Spacer()
             Image(systemName: "key.viewfinder")
-                .font(.system(size: 36))
-                .foregroundStyle(.secondary)
+                .font(DesignTokens.Typography.display)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
             Text("항목을 선택하거나 새로 추가하세요")
                 .font(.headline)
             Button {
@@ -511,9 +513,9 @@ private struct VaultSidebarRow: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 8, style: .continuous)
                     .fill(kind.tint.opacity(isSelected ? 0.22 : 0.12))
-                    .frame(width: 34, height: 34)
+                    .scaledSquare(34, relativeTo: .body)
                 Image(systemName: kind.systemImage)
-                    .font(.system(size: 14, weight: .semibold))
+                    .font(DesignTokens.Typography.callout.weight(.semibold))
                     .foregroundStyle(kind.tint)
             }
 
@@ -524,25 +526,25 @@ private struct VaultSidebarRow: View {
                         .lineLimit(1)
                     if record.policy.effectiveAuthLevel == .strict {
                         Text("엄격")
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 5)
+                            .font(DesignTokens.Typography.caption2.weight(.semibold))
+                            .padding(.horizontal, DesignTokens.Spacing.xs)
                             .padding(.vertical, 1)
-                            .background(Color.orange.opacity(0.16), in: Capsule())
-                            .foregroundStyle(.orange)
+                            .background(DesignTokens.Colors.warning.opacity(0.16), in: Capsule())
+                            .foregroundStyle(DesignTokens.Colors.warning)
                     }
                     if record.policy.oneTime {
                         Text("1회용")
-                            .font(.system(size: 10, weight: .semibold))
-                            .padding(.horizontal, 5)
+                            .font(DesignTokens.Typography.caption2.weight(.semibold))
+                            .padding(.horizontal, DesignTokens.Spacing.xs)
                             .padding(.vertical, 1)
-                            .background(Color.red.opacity(0.14), in: Capsule())
-                            .foregroundStyle(.red)
+                            .background(DesignTokens.Colors.danger.opacity(0.14), in: Capsule())
+                            .foregroundStyle(DesignTokens.Colors.danger)
                     }
                 }
 
                 Text(subtitleText)
                     .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
                     .lineLimit(1)
             }
 
@@ -552,7 +554,7 @@ private struct VaultSidebarRow: View {
                 // Non-color selection cue; the selection trait itself is announced by `List`.
                 Image(systemName: "checkmark.circle.fill")
                     .font(.caption)
-                    .foregroundStyle(Color.accentColor)
+                    .foregroundStyle(DesignTokens.Colors.accent)
                     .accessibilityHidden(true)
             }
 
@@ -602,6 +604,7 @@ private struct VaultItemDetailView: View {
                 header
                 encryptedValueCard
                 metadataCard
+                recentActivityCard
             }
             .padding(20)
         }
@@ -612,9 +615,9 @@ private struct VaultItemDetailView: View {
             ZStack {
                 RoundedRectangle(cornerRadius: 12, style: .continuous)
                     .fill(kind.tint.opacity(0.15))
-                    .frame(width: 46, height: 46)
+                    .scaledSquare(46, relativeTo: .title2)
                 Image(systemName: kind.systemImage)
-                    .font(.system(size: 20, weight: .semibold))
+                    .font(DesignTokens.Typography.title.weight(.semibold))
                     .foregroundStyle(kind.tint)
             }
 
@@ -637,16 +640,16 @@ private struct VaultItemDetailView: View {
                     .font(.caption.weight(.medium))
                     .padding(.horizontal, 8)
                     .padding(.vertical, 3)
-                    .background(Color.secondary.opacity(0.12), in: Capsule())
-                    .foregroundStyle(.secondary)
+                    .background(DesignTokens.Colors.surface, in: Capsule())
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
 
                     if record.policy.oneTime {
                         Label("1회용", systemImage: "flame.fill")
                             .font(.caption.weight(.medium))
                             .padding(.horizontal, 8)
                             .padding(.vertical, 3)
-                            .background(Color.red.opacity(0.12), in: Capsule())
-                            .foregroundStyle(.red)
+                            .background(DesignTokens.Colors.danger.opacity(0.12), in: Capsule())
+                            .foregroundStyle(DesignTokens.Colors.danger)
                     }
                 }
             }
@@ -679,7 +682,7 @@ private struct VaultItemDetailView: View {
                 Spacer()
                 Text("AES-GCM E2EE")
                     .font(.caption2.monospaced())
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
             }
 
             Group {
@@ -691,7 +694,7 @@ private struct VaultItemDetailView: View {
                 } else {
                     Text(record.maskedPreview.isEmpty ? "••••••••••••" : record.maskedPreview)
                         .font(.system(.body, design: .monospaced))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
                 }
             }
@@ -733,10 +736,10 @@ private struct VaultItemDetailView: View {
             }
         }
         .padding(16)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(DesignTokens.Colors.surface, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.75), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.border, lineWidth: DesignTokens.Border.width)
         )
     }
 
@@ -761,7 +764,7 @@ private struct VaultItemDetailView: View {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("메모 (검색용 메타데이터)")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                     Text(notes)
                         .font(.callout)
                         .textSelection(.enabled)
@@ -784,10 +787,55 @@ private struct VaultItemDetailView: View {
         }
         .padding(16)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12, style: .continuous))
+        .background(DesignTokens.Colors.surface, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous))
         .overlay(
-            RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .strokeBorder(Color(nsColor: .separatorColor).opacity(0.75), lineWidth: 0.75)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.border, lineWidth: DesignTokens.Border.width)
+        )
+    }
+
+    /// Latest audit entries that mention this item's environment key or title (values are never logged).
+    private var recentEntries: [AuditEntry] {
+        let needles = [record.envKey, record.title].compactMap { $0 }.filter { !$0.isEmpty }
+        return model.auditEntries
+            .filter { entry in entry.keys.contains(where: { needles.contains($0) }) }
+            .prefix(3)
+            .map { $0 }
+    }
+
+    private var recentActivityCard: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.rowGap) {
+            Label("최근 활동", systemImage: "clock.arrow.circlepath")
+                .font(DesignTokens.Typography.subheadline.weight(.semibold))
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
+
+            if recentEntries.isEmpty {
+                Text("이 항목의 활동 기록이 없습니다.")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+            } else {
+                ForEach(recentEntries) { entry in
+                    HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.sm) {
+                        Text(AuditLogTab.actionLabel(entry.action))
+                            .font(DesignTokens.Typography.callout)
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                            .lineLimit(1)
+                        Spacer(minLength: DesignTokens.Spacing.sm)
+                        Text(entry.timestamp.formatted(date: .abbreviated, time: .shortened))
+                            .font(DesignTokens.Typography.caption2Mono)
+                            .monospacedDigit()
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .lineLimit(1)
+                    }
+                }
+            }
+        }
+        .padding(DesignTokens.Spacing.panelPadding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(DesignTokens.Colors.surface, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous))
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.border, lineWidth: DesignTokens.Border.width)
         )
     }
 
@@ -795,8 +843,8 @@ private struct VaultItemDetailView: View {
         HStack(alignment: .firstTextBaseline) {
             Text(label)
                 .font(.caption)
-                .foregroundStyle(.secondary)
-                .frame(width: 110, alignment: .leading)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                .frame(minWidth: 96, idealWidth: 110, maxWidth: 130, alignment: .leading)
             Text(value)
                 .font(monospaced ? .callout.monospaced() : .callout)
                 .textSelection(.enabled)

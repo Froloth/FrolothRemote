@@ -1,5 +1,6 @@
 import AppKit
 import KcSecretAppCore
+import KcSecretDesign
 import KcSecretDomain
 import KcSecretMacRuntime
 import KcSecretProtocol
@@ -8,11 +9,12 @@ import SwiftUI
 struct MenuBarPopoverView: View {
     @ObservedObject var model: KCSecretMacAppModel
     @Environment(\.openWindow) private var openWindow
+    @ScaledMetric(relativeTo: .headline) private var brandIconSize: CGFloat = 30
 
     private var vault: VaultSession { model.core.vault }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 12) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
             headerBar
 
             if let banner = model.statusBanner {
@@ -21,11 +23,14 @@ struct MenuBarPopoverView: View {
                 }
             }
 
+            remoteControlRow
+
             if model.pendingApprovalCount > 0 {
                 approvalSection
             }
 
             Divider()
+                .overlay(DesignTokens.Colors.border)
 
             if !model.isUnlocked {
                 lockedStateView
@@ -36,9 +41,11 @@ struct MenuBarPopoverView: View {
             Spacer(minLength: 0)
             footerBar
         }
-        .padding(14)
+        .padding(DesignTokens.Spacing.md)
+        .background(DesignTokens.Colors.canvas)
         .onAppear {
             model.refresh()
+            Task { await model.refreshLocalRemoteEndpoint() }
             if model.cloudKitSyncEnabled {
                 model.refreshRemoteRelayRequests(silent: true)
             }
@@ -60,35 +67,38 @@ struct MenuBarPopoverView: View {
     }
 
     private var headerBar: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: DesignTokens.Spacing.rowGap) {
             if let icon = KCSecretMacBrandIcon.nsImage {
                 Image(nsImage: icon)
                     .resizable()
-                    .frame(width: 30, height: 30)
-                    .clipShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
+                    .scaledToFit()
+                    .frame(minWidth: brandIconSize, maxWidth: brandIconSize, minHeight: brandIconSize, maxHeight: brandIconSize)
+                    .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous))
+                    .accessibilityHidden(true)
             } else {
                 Image(systemName: model.isUnlocked ? "lock.open.fill" : "lock.fill")
-                    .foregroundStyle(model.isUnlocked ? .green : .orange)
+                    .foregroundStyle(model.isUnlocked ? DesignTokens.Colors.success : DesignTokens.Colors.warning)
             }
 
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 5) {
-                    Text("kc-secret")
-                        .font(.headline)
-                    Label(
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    Text("FrolothRemote")
+                        .font(DesignTokens.Typography.headline)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    FrolothStatusPill(
                         model.isUnlocked ? "잠금 해제됨" : "잠김",
-                        systemImage: model.isUnlocked ? "lock.open.fill" : "lock.fill"
+                        systemImage: model.isUnlocked ? "lock.open.fill" : "lock.fill",
+                        tone: model.isUnlocked ? .success : .warning
                     )
-                    .font(.caption2.weight(.semibold))
-                    .foregroundStyle(model.isUnlocked ? .green : .orange)
+                    .designMotion(trigger: model.isUnlocked)
                 }
                 Text(remoteStatusText)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(DesignTokens.Typography.caption2)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
                     .lineLimit(2)
             }
 
-            Spacer()
+            Spacer(minLength: DesignTokens.Spacing.sm)
 
             if model.isUnlocked {
                 Button("잠금") { model.lock() }
@@ -133,11 +143,64 @@ struct MenuBarPopoverView: View {
         }
     }
 
+    private var remoteControlPill: (title: String, icon: String, tone: FrolothStatusTone) {
+        guard let endpoint = model.localRemoteEndpoint else { return ("확인 중", "hourglass", .neutral) }
+        if endpoint.screenSharingEnabled == false { return ("화면 공유 꺼짐", "exclamationmark.triangle.fill", .warning) }
+        if endpoint.tailscaleIPs.isEmpty && endpoint.magicDNSName == nil { return ("Tailscale 대기", "network.slash", .warning) }
+        return ("화면 공유 활성", "checkmark.seal.fill", .success)
+    }
+
+    /// Compact "이 Mac 원격 제어 준비" surface: state pill, reachable address, and a one-tap path to recovery.
+    private var remoteControlRow: some View {
+        let pill = remoteControlPill
+        let endpoint = model.localRemoteEndpoint
+        return HStack(spacing: DesignTokens.Spacing.sm) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                Text("이 Mac 원격 제어")
+                    .font(DesignTokens.Typography.caption.weight(.semibold))
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                if let endpoint, let host = endpoint.preferredHost {
+                    Text("\(host):\(String(endpoint.rfbPort))")
+                        .font(DesignTokens.Typography.caption2Mono)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+            }
+            Spacer(minLength: DesignTokens.Spacing.sm)
+            FrolothStatusPill(pill.title, systemImage: pill.icon, tone: pill.tone)
+                .designMotion(trigger: pill.title)
+            if pill.tone == .warning, model.localRemoteEndpoint?.screenSharingEnabled == false {
+                Button("시스템 설정 열기") { model.openScreenSharingSettings() }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+            } else {
+                Button {
+                    openWindowTab(MacWindowSection.devicesAndSettings.rawValue)
+                } label: {
+                    Image(systemName: "chevron.right")
+                }
+                .buttonStyle(.borderless)
+                .help("기기 및 원격 제어 열기")
+                .accessibilityLabel("기기 및 원격 제어 열기")
+            }
+        }
+        .padding(DesignTokens.Spacing.rowGap)
+        .background(
+            DesignTokens.Colors.surface,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(pill.tone.borderColor.opacity(0.65), lineWidth: DesignTokens.Border.width)
+        )
+    }
+
     private var approvalSection: some View {
         VStack(alignment: .leading, spacing: 8) {
             Label("대기 중인 승인 요청 (\(model.pendingApprovalCount))", systemImage: "hand.raised.fill")
-                .font(.subheadline.bold())
-                .foregroundStyle(.orange)
+                .font(DesignTokens.Typography.subheadline.bold())
+                .foregroundStyle(DesignTokens.Colors.warning)
 
             ScrollView {
                 VStack(spacing: 8) {
@@ -149,7 +212,7 @@ struct MenuBarPopoverView: View {
                     }
                 }
             }
-            .frame(maxHeight: 280)
+            .frame(maxHeight: 190)
         }
     }
 
@@ -157,17 +220,17 @@ struct MenuBarPopoverView: View {
         VStack(spacing: 10) {
             Spacer()
             Image(systemName: canUnlockRemotely ? "faceid" : "touchid")
-                .font(.system(size: 36))
-                .foregroundStyle(.secondary)
+                .font(DesignTokens.Typography.display)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
             Text("보관함이 잠겨 있습니다")
-                .font(.headline)
+                .font(DesignTokens.Typography.headline)
             Text(
                 canUnlockRemotely
                     ? "Mac 암호 입력 없이 iPhone Face ID만으로 바로 잠금을 해제할 수 있습니다."
                     : "Touch ID, Apple Watch 또는 Mac 암호로 잠금을 해제하세요."
             )
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .multilineTextAlignment(.center)
             if canUnlockRemotely {
                 if model.isWaitingForRemoteUnlock {
@@ -224,13 +287,13 @@ struct MenuBarPopoverView: View {
     private func loadFailedView(_ message: String) -> some View {
         VStack(spacing: 8) {
             Image(systemName: "exclamationmark.triangle.fill")
-                .font(.system(size: 24))
-                .foregroundStyle(.orange)
+                .font(DesignTokens.Typography.title)
+                .foregroundStyle(DesignTokens.Colors.warning)
             Text("보관함을 읽지 못했습니다")
                 .font(.subheadline.weight(.semibold))
             Text(message)
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .multilineTextAlignment(.center)
                 .lineLimit(3)
             Button("다시 시도") { vault.reload() }
@@ -247,13 +310,13 @@ struct MenuBarPopoverView: View {
             VStack(spacing: 10) {
                 Spacer(minLength: 16)
                 Image(systemName: "key.horizontal")
-                    .font(.system(size: 28))
-                    .foregroundStyle(.secondary)
+                    .font(DesignTokens.Typography.title)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
                 Text("저장된 시크릿이 없습니다")
                     .font(.subheadline.weight(.semibold))
                 Text("자주 쓰는 API 키나 웹사이트 로그인을 보관함에 추가해 보세요.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
                     .multilineTextAlignment(.center)
                 Button {
                     openNewItemComposer()
@@ -269,7 +332,7 @@ struct MenuBarPopoverView: View {
             VStack(spacing: 8) {
                 Text("검색 결과가 없습니다.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
                 Button("검색 초기화") {
                     model.searchText = ""
                 }
@@ -291,17 +354,18 @@ struct MenuBarPopoverView: View {
 
     private func quickRow(_ record: SecretRecordMetadata) -> some View {
         HStack {
-            VStack(alignment: .leading, spacing: 2) {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
                 Text(record.title)
-                    .font(.callout.weight(.medium))
-                HStack(spacing: 4) {
+                    .font(DesignTokens.Typography.callout.weight(.medium))
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                HStack(spacing: DesignTokens.Spacing.xs) {
                     Text(record.maskedPreview)
-                        .font(.caption2.monospaced())
-                        .foregroundStyle(.secondary)
+                        .font(DesignTokens.Typography.caption2Mono)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                     if let domain = record.domain, !domain.isEmpty {
                         Text("· \(domain)")
-                            .font(.caption2)
-                            .foregroundStyle(Color.accentColor)
+                            .font(DesignTokens.Typography.caption2)
+                            .foregroundStyle(DesignTokens.Colors.accent)
                     }
                 }
             }
@@ -315,8 +379,15 @@ struct MenuBarPopoverView: View {
             .help("복사 (30초 후 자동 삭제)")
             .accessibilityLabel("\(record.title) 값 복사")
         }
-        .padding(8)
-        .background(.quaternary.opacity(0.5), in: RoundedRectangle(cornerRadius: 8))
+        .padding(DesignTokens.Spacing.sm)
+        .background(
+            DesignTokens.Colors.surface,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.border.opacity(0.5), lineWidth: 1)
+        )
     }
 
     private var footerBar: some View {
@@ -341,7 +412,7 @@ struct MenuBarPopoverView: View {
                     .controlSize(.small)
                 } else if let status = model.proxyAuthStatusText, status != model.statusBanner?.text {
                     Text(status)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                 }
             }
             HStack(spacing: 8) {
@@ -354,7 +425,7 @@ struct MenuBarPopoverView: View {
                 .controlSize(.small)
                 .help(model.isUnlocked ? "새 보안 항목 추가" : "잠금을 해제하면 새 항목 작성 화면이 열립니다")
 
-                Button("Mac KCSecret 열기") {
+                Button("FrolothRemote 열기") {
                     openWindowTab(0)
                     model.presentPendingApprovalPanelIfNeeded()
                 }
@@ -362,24 +433,25 @@ struct MenuBarPopoverView: View {
                 .controlSize(.small)
 
                 Button {
-                    openWindowTab(2)
+                    openWindowTab(MacWindowSection.devicesAndSettings.rawValue)
                 } label: {
-                    Label("기기 설정", systemImage: "iphone.and.arrow.forward")
+                    Label("기기 및 원격 제어", systemImage: "desktopcomputer")
+                        .lineLimit(1)
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
 
-                Spacer()
+                Spacer(minLength: 0)
 
                 Button("종료") {
                     model.prepareForQuit()
                     NSApp.terminate(nil)
                 }
                 .buttonStyle(.borderless)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
             }
         }
-        .font(.caption)
+        .font(DesignTokens.Typography.caption)
     }
 
     /// Records the intent; `VaultWorkspaceTab` opens the composer once it is mounted and unlocked.

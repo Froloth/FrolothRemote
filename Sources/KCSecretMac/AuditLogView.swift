@@ -1,3 +1,4 @@
+import KcSecretDesign
 import KcSecretMacRuntime
 import KcSecretProtocol
 import SwiftUI
@@ -91,7 +92,7 @@ struct AuditLogTab: View {
                 VStack(spacing: 10) {
                     Spacer()
                     Image(systemName: "list.bullet.rectangle")
-                        .font(.system(size: 32))
+                        .font(DesignTokens.Typography.display)
                         .foregroundStyle(.secondary)
                     Text("기록된 활동이 없습니다")
                         .font(.headline)
@@ -169,7 +170,7 @@ struct AuditLogTab: View {
         }
     }
 
-    private static func actionLabel(_ action: String) -> String {
+    static func actionLabel(_ action: String) -> String {
         switch action {
         case "run_with_broker": return "명령 실행"
         case "vault_save": return "항목 저장"

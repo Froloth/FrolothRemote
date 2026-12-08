@@ -1,4 +1,5 @@
 import KcSecretProtocol
+import KcSecretDesign
 import SwiftUI
 
 /// Mac help content. Apple Account CloudKit auto-sync is the primary path; Swiftail, manual QR and Passkey are
@@ -11,21 +12,21 @@ enum MacConnectionGuide {
         PairingHelpStep(
             number: 1,
             title: "같은 Apple 계정으로 자동 동기화 켜기",
-            detail: "Mac과 iPhone(또는 Apple Watch)이 같은 Apple 계정의 iCloud에 로그인되어 있는지 확인하세요. 기기 및 설정 > 보안 및 동기화 정책에서 'CloudKit 자동 동기화'를 켭니다.",
+            detail: "Mac과 iPhone(또는 Apple Watch)이 같은 Apple 계정의 iCloud에 로그인되어 있는지 확인하세요. 기기 및 원격 제어 > 보안 및 동기화 정책에서 'CloudKit 자동 동기화'를 켭니다.",
             tip: "자동 동기화가 꺼져 있으면 Mac은 CloudKit으로 아무것도 보내거나 받지 않습니다.",
             systemImage: "icloud"
         ),
         PairingHelpStep(
             number: 2,
             title: "iPhone 앱에서 동기화 1회 실행",
-            detail: "iPhone의 KCSecret 앱을 열고 동기화를 한 번 실행하세요. 각 기기는 자신의 기기 키를 CloudKit에 한 번 게시하고, 다른 기기의 키를 자동으로 발견합니다.",
+            detail: "iPhone의 FrolothRemote 앱을 열고 동기화를 한 번 실행하세요. 각 기기는 자신의 기기 키를 CloudKit에 한 번 게시하고, 다른 기기의 키를 자동으로 발견합니다.",
             tip: "Mac에서는 '지금 동기화'를 눌러 바로 확인할 수 있습니다.",
             systemImage: "iphone.and.arrow.forward"
         ),
         PairingHelpStep(
             number: 3,
             title: "등록 기기 수와 마지막 성공 시각 확인",
-            detail: "기기 및 설정 상단에서 '자동 동기화 켜짐 · 등록 기기 N대 · 마지막 CloudKit 성공 시각'을 확인하세요. 시각이 '미확인'이면 아직 CloudKit 응답을 받은 적이 없다는 뜻입니다.",
+            detail: "기기 및 원격 제어 상단에서 '자동 동기화 켜짐 · 등록 기기 N대 · 마지막 CloudKit 성공 시각'을 확인하세요. 시각이 '미확인'이면 아직 CloudKit 응답을 받은 적이 없다는 뜻입니다.",
             tip: "등록 기기가 0대이면 iPhone 앱에서 동기화를 다시 실행해 주세요.",
             systemImage: "checkmark.icloud"
         ),
@@ -63,14 +64,15 @@ struct MacPairingHelpSheetView: View {
                 if let icon = KCSecretMacBrandIcon.nsImage {
                     Image(nsImage: icon)
                         .resizable()
-                        .frame(width: 40, height: 40)
+                        .scaledToFit()
+                        .scaledSquare(40, relativeTo: .title3)
                 }
                 VStack(alignment: .leading, spacing: 2) {
                     Text(MacConnectionGuide.title)
                         .font(.title3.bold())
                     Text(MacConnectionGuide.subtitle)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                 }
                 Spacer()
                 Button("닫기") { dismiss() }
@@ -85,7 +87,7 @@ struct MacPairingHelpSheetView: View {
                     .padding(16)
             }
         }
-        .frame(width: 540, height: 600)
+        .frame(minWidth: 540, idealWidth: 540, maxWidth: 540, minHeight: 480, idealHeight: 600, maxHeight: 600)
     }
 }
 
@@ -115,7 +117,7 @@ private struct MacPairingHelpBody: View {
                 VStack(alignment: .leading, spacing: 18) {
                     Text("CloudKit을 쓸 수 없거나 같은 Apple 계정이 아닌 기기를 연결해야 할 때만 사용하세요.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                     HelpStepList(title: "Swiftail · 수동 QR 페어링 단계", steps: PairingHelpGuide.steps)
                     HelpFAQList(title: "Swiftail · QR 문제 해결", faqs: PairingHelpGuide.faqs)
                 }
@@ -139,18 +141,18 @@ private struct HelpStepList: View {
                 HStack(alignment: .top, spacing: 10) {
                     ZStack {
                         Circle()
-                            .fill(Color.accentColor.opacity(0.16))
-                            .frame(width: 26, height: 26)
+                            .fill(DesignTokens.Colors.accent.opacity(0.16))
+                            .scaledSquare(26, relativeTo: .caption)
                         Text("\(step.number)")
                             .font(.caption.bold())
-                            .foregroundStyle(Color.accentColor)
+                            .foregroundStyle(DesignTokens.Colors.accent)
                     }
                     VStack(alignment: .leading, spacing: 3) {
                         Label(step.title, systemImage: step.systemImage)
                             .font(.subheadline.bold())
                         Text(step.detail)
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
                             .fixedSize(horizontal: false, vertical: true)
                         if let tip = step.tip {
                             Text("팁: \(tip)")
@@ -183,7 +185,7 @@ private struct HelpFAQList: View {
                         .font(.subheadline.weight(.semibold))
                     Text(item.answer)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 .padding(10)

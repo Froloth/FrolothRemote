@@ -1,6 +1,7 @@
 import KcSecretAppCore
 import KcSecretMacRuntime
 import KcSecretProtocol
+import KcSecretDesign
 import SwiftUI
 
 /// A labelled value that clamps to two lines by default and can be expanded, so long commands and paths
@@ -107,7 +108,7 @@ struct MacApprovalCardView: View {
                 tint: request.isPermanentLease ? .red : .orange
             )
             if request.isPermanentLease {
-                Label("영구 리스 승인 시 KCSecretMac 재시작 후에도 유지되며, 직접 폐기할 때까지 만료·횟수 제한 없이 실행됩니다.", systemImage: "exclamationmark.triangle.fill")
+                Label("영구 리스 승인 시 FrolothRemote 재시작 후에도 유지되며, 직접 폐기할 때까지 만료·횟수 제한 없이 실행됩니다.", systemImage: "exclamationmark.triangle.fill")
                     .font(.caption2)
                     .foregroundStyle(.red)
                     .fixedSize(horizontal: false, vertical: true)
@@ -217,7 +218,7 @@ struct RemoteApprovalCardView: View {
                 systemImage: presentation.systemImage,
                 target: presentation.targetSummary,
                 sender: presentation.requesterLabel,
-                tint: item.envelope.request.isPermanentLease ? .red : .indigo
+                tint: item.envelope.request.isPermanentLease ? DesignTokens.Colors.danger : DesignTokens.Colors.accent
             )
             if let reason = request.reason, !reason.isEmpty, reason != request.commandSummary {
                 ExpandableDetailRow(label: "사유", text: reason, monospaced: false)
@@ -309,7 +310,14 @@ struct RemoteApprovalCardView: View {
         }
         .padding(10)
         .frame(maxWidth: .infinity, alignment: .leading)
-        .background(.indigo.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .background(
+            DesignTokens.Colors.surfaceElevated,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.border, lineWidth: DesignTokens.Border.width)
+        )
         .accessibilityElement(children: .contain)
         .onChange(of: item.envelope) { _, _ in ephemeralSecretInput = "" }
         .onDisappear { ephemeralSecretInput = "" }

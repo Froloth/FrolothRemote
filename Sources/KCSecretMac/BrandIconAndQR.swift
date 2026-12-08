@@ -2,6 +2,8 @@ import AppKit
 import CoreGraphics
 import CoreImage
 import Foundation
+import KcSecretDesign
+import SwiftUI
 
 enum KCSecretMacBrandIcon {
     private static var resourceBundle: Bundle {
@@ -78,5 +80,24 @@ enum PairingQRCodeRenderer {
         ctx.interpolationQuality = .none
         ctx.draw(rawCG, in: CGRect(x: offset, y: offset, width: qrSize, height: qrSize))
         return ctx.makeImage()
+    }
+}
+
+/// Dynamic Type–aware square frame; replaces fixed `.frame(width:height:)` so icon badges grow with text size.
+struct ScaledSquareFrame: ViewModifier {
+    @ScaledMetric private var side: CGFloat
+
+    init(_ side: CGFloat, relativeTo style: Font.TextStyle) {
+        _side = ScaledMetric(wrappedValue: side, relativeTo: style)
+    }
+
+    func body(content: Content) -> some View {
+        content.frame(minWidth: side, maxWidth: side, minHeight: side, maxHeight: side)
+    }
+}
+
+extension View {
+    func scaledSquare(_ side: CGFloat, relativeTo style: Font.TextStyle = .body) -> some View {
+        modifier(ScaledSquareFrame(side, relativeTo: style))
     }
 }

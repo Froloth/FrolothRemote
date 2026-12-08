@@ -1,4 +1,5 @@
 import KcSecretAppCore
+import KcSecretDesign
 import SwiftUI
 
 enum MacStatusBannerKind: Equatable {

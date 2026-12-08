@@ -1,10 +1,12 @@
 import KcSecretAppCore
 import KcSecretCrypto
+import KcSecretDesign
 import KcSecretMacRuntime
+import KcSecretDomain
 import KcSecretProtocol
 import SwiftUI
 
-// MARK: - Tab 2: 기기 및 설정 (CloudKit first; Swiftail / QR / Passkey under Advanced)
+// MARK: - Tab 3: 기기 및 원격 제어 (원격 제어 준비 · CloudKit; Swiftail / QR / Passkey under Advanced)
 
 struct DevicesAndSettingsTab: View {
     @ObservedObject var model: KCSecretMacAppModel
@@ -20,6 +22,11 @@ struct DevicesAndSettingsTab: View {
     @State private var bridgeClass = "genp"
     @State private var peerDeviceName = "Owner iPhone"
     @State private var peerPublicKeyB64 = ""
+    @ScaledMetric(relativeTo: .title2) private var heroBadgeSize: CGFloat = 48
+    @ScaledMetric(relativeTo: .body) private var deviceIconWidth: CGFloat = 22
+    @ScaledMetric(relativeTo: .body) private var pickerWidth: CGFloat = 100
+    @ScaledMetric(relativeTo: .body) private var peerNameWidth: CGFloat = 110
+    @ScaledMetric(relativeTo: .body) private var qrSize: CGFloat = 150
 
     private var status: MacCloudKitStatusSummary { model.cloudKitStatus }
 
@@ -38,6 +45,7 @@ struct DevicesAndSettingsTab: View {
 
     var body: some View {
         Form {
+            remoteControlReadinessSection
             cloudKitStatusSection
 
             if !model.core.inbox.items.isEmpty {
@@ -94,6 +102,147 @@ struct DevicesAndSettingsTab: View {
         }
     }
 
+    // MARK: 0. 이 Mac 원격 제어 준비
+
+    private var endpoint: RemoteEndpointMetadata? { model.localRemoteEndpoint }
+
+    private var readiness: (title: String, icon: String, tone: FrolothStatusTone) {
+        guard let endpoint else { return ("확인 중", "hourglass", .neutral) }
+        if endpoint.screenSharingEnabled == false { return ("화면 공유 꺼짐", "exclamationmark.triangle.fill", .warning) }
+        if endpoint.tailscaleIPs.isEmpty && endpoint.magicDNSName == nil { return ("Tailscale 대기", "network.slash", .warning) }
+        return ("화면 공유 활성", "checkmark.seal.fill", .success)
+    }
+
+    private var remoteControlReadinessSection: some View {
+        Section {
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
+                HStack(alignment: .firstTextBaseline, spacing: DesignTokens.Spacing.sm) {
+                    Label("이 Mac 원격 제어 준비", systemImage: "desktopcomputer")
+                        .font(DesignTokens.Typography.headline)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    FrolothStatusPill(readiness.title, systemImage: readiness.icon, tone: readiness.tone)
+                        .designMotion(trigger: readiness.title)
+                    Spacer(minLength: DesignTokens.Spacing.sm)
+                    Button {
+                        Task { await model.refreshLocalRemoteEndpoint() }
+                    } label: {
+                        if model.isRefreshingLocalRemoteEndpoint {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("다시 확인", systemImage: "arrow.clockwise")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(model.isRefreshingLocalRemoteEndpoint)
+                    .accessibilityLabel("원격 제어 상태 다시 확인")
+                }
+
+                if let endpoint {
+                    VStack(spacing: DesignTokens.Spacing.sm) {
+                        if endpoint.tailscaleIPs.isEmpty {
+                            endpointRow("Tailscale IP", value: "연결 대기 중", copyable: nil)
+                        } else {
+                            ForEach(endpoint.tailscaleIPs, id: \.self) { ip in
+                                endpointRow("Tailscale IP", value: ip, copyable: ip)
+                            }
+                        }
+                        endpointRow(
+                            "호스트 이름",
+                            value: endpoint.magicDNSName ?? endpoint.localHostName ?? "확인할 수 없음",
+                            copyable: endpoint.magicDNSName ?? endpoint.localHostName
+                        )
+                        endpointRow("화면 공유 포트 (RFB)", value: String(endpoint.rfbPort), copyable: String(endpoint.rfbPort))
+                        endpointRow("macOS 사용자", value: endpoint.macUsername ?? "확인할 수 없음", copyable: endpoint.macUsername)
+                    }
+
+                    if endpoint.screenSharingEnabled == false {
+                        screenSharingRecovery
+                    } else if endpoint.tailscaleIPs.isEmpty && endpoint.magicDNSName == nil {
+                        Label("Tailscale에 로그인하면 iPhone에서 이 Mac으로 바로 화면 제어할 수 있습니다.", systemImage: "network")
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    }
+                } else {
+                    ProgressView("이 Mac의 연결 정보를 확인하는 중…")
+                        .controlSize(.small)
+                }
+            }
+            .padding(DesignTokens.Spacing.panelPadding)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                DesignTokens.Colors.surfaceElevated,
+                in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .strokeBorder(readiness.tone.borderColor, lineWidth: DesignTokens.Border.width)
+            )
+            .accessibilityElement(children: .contain)
+        }
+    }
+
+    private var screenSharingRecovery: some View {
+        HStack(alignment: .top, spacing: DesignTokens.Spacing.md) {
+            Image(systemName: "exclamationmark.triangle.fill")
+                .foregroundStyle(DesignTokens.Colors.warning)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                Text("화면 공유가 꺼져 있어 원격 제어를 받을 수 없습니다.")
+                    .font(DesignTokens.Typography.callout.weight(.semibold))
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                Text("시스템 설정 › 일반 › 공유 › 화면 공유를 켠 뒤 '다시 확인'을 누르세요.")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            Spacer(minLength: DesignTokens.Spacing.sm)
+            Button {
+                model.openScreenSharingSettings()
+            } label: {
+                Label("시스템 설정 열기", systemImage: "gearshape")
+            }
+            .buttonStyle(.borderedProminent)
+            .controlSize(.small)
+            .tint(DesignTokens.Colors.accent)
+        }
+        .padding(DesignTokens.Spacing.md)
+        .background(
+            DesignTokens.Colors.surface,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(DesignTokens.Colors.warning.opacity(0.7), lineWidth: DesignTokens.Border.width)
+        )
+    }
+
+    private func endpointRow(_ label: String, value: String, copyable: String?) -> some View {
+        HStack(spacing: DesignTokens.Spacing.sm) {
+            Text(label)
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+            Spacer(minLength: DesignTokens.Spacing.sm)
+            Text(value)
+                .font(DesignTokens.Typography.captionMono)
+                .monospacedDigit()
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
+                .textSelection(.enabled)
+                .lineLimit(1)
+                .truncationMode(.middle)
+            if let copyable {
+                Button {
+                    model.copyEndpointValue(copyable, label: label)
+                } label: {
+                    Image(systemName: "doc.on.doc")
+                }
+                .buttonStyle(.borderless)
+                .help("\(label) 복사")
+                .accessibilityLabel("\(label) 복사")
+            }
+        }
+    }
+
     // MARK: 1. CloudKit status (three independent facts)
 
     private var heroTitle: String {
@@ -124,11 +273,11 @@ struct DevicesAndSettingsTab: View {
         Section {
             HStack(spacing: 14) {
                 ZStack {
-                    RoundedRectangle(cornerRadius: 12, style: .continuous)
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
                         .fill(status.tint.opacity(0.14))
-                        .frame(width: 48, height: 48)
+                        .frame(minWidth: heroBadgeSize, maxWidth: heroBadgeSize, minHeight: heroBadgeSize, maxHeight: heroBadgeSize)
                     Image(systemName: status.systemImage)
-                        .font(.system(size: 22, weight: .semibold))
+                        .font(DesignTokens.Typography.title.weight(.semibold))
                         .foregroundStyle(status.tint)
                 }
 
@@ -138,15 +287,15 @@ struct DevicesAndSettingsTab: View {
                             .font(.headline)
 
                         Text("v\(Self.appVersionDisplay)")
-                            .font(.caption2.monospaced())
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 2)
-                            .background(Color.secondary.opacity(0.14), in: Capsule())
-                            .foregroundStyle(.secondary)
+                            .font(DesignTokens.Typography.caption2Mono)
+                            .padding(.horizontal, DesignTokens.Spacing.sm)
+                            .padding(.vertical, DesignTokens.Spacing.xs)
+                            .background(DesignTokens.Colors.surface, in: Capsule())
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
                     }
                     Text(heroDetail)
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
 
@@ -192,20 +341,20 @@ struct DevicesAndSettingsTab: View {
 
             LabeledContent("자동 동기화") {
                 Label(status.autoSyncEnabled ? "켜짐" : "꺼짐", systemImage: status.autoSyncEnabled ? "checkmark.circle.fill" : "minus.circle")
-                    .foregroundStyle(status.autoSyncEnabled ? .green : .secondary)
+                    .foregroundStyle(status.autoSyncEnabled ? DesignTokens.Colors.success : DesignTokens.Colors.textSecondary)
             }
             LabeledContent("등록 기기", value: "\(status.deviceCount)대")
             LabeledContent("마지막 CloudKit 성공") {
                 if let at = status.lastSuccessAt {
                     Text(at.formatted(date: .abbreviated, time: .shortened))
                 } else {
-                    Text("미확인").foregroundStyle(.secondary)
+                    Text("미확인").foregroundStyle(DesignTokens.Colors.textSecondary)
                 }
             }
             if let failure = status.failureText {
                 Label(failure, systemImage: "exclamationmark.triangle.fill")
                     .font(.caption)
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(DesignTokens.Colors.warning)
                     .fixedSize(horizontal: false, vertical: true)
             }
         }
@@ -218,25 +367,25 @@ struct DevicesAndSettingsTab: View {
             if model.pairedDevices.isEmpty {
                 Text("등록된 신뢰 기기가 없습니다. iPhone 앱에서 동기화를 실행하세요. CloudKit을 쓸 수 없을 때만 '고급'의 수동 QR 페어링을 사용합니다.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
             } else {
                 ForEach(model.pairedDevices, id: \.deviceID) { dev in
                     HStack(spacing: 10) {
                         Image(systemName: PairedDeviceDisplay.systemImage(forDeviceName: dev.deviceName))
                             .font(.body)
-                            .foregroundStyle(Color.accentColor)
-                            .frame(width: 22)
+                            .foregroundStyle(DesignTokens.Colors.accent)
+                            .frame(minWidth: deviceIconWidth, maxWidth: deviceIconWidth)
                         VStack(alignment: .leading, spacing: 1) {
                             Text(dev.deviceName)
                                 .font(.callout.weight(.medium))
                             Text("\(PairedDeviceDisplay.classLabel(forDeviceName: dev.deviceName)) · P-256 신뢰 키 \(dev.deviceID.uuidString.prefix(8))…")
                                 .font(.caption2.monospaced())
-                                .foregroundStyle(.secondary)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
                         }
                         Spacer()
                         Label("등록됨", systemImage: "checkmark.seal.fill")
                             .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
                         Button("제거", role: .destructive) {
                             pendingRemoveDevice = dev
                         }
@@ -270,7 +419,7 @@ struct DevicesAndSettingsTab: View {
             HStack {
                 LabeledContent("활성 에이전트 임대") {
                     Text(permanentCount > 0 ? "\(model.activeLeaseCount)건 (영구 \(permanentCount)건)" : "\(model.activeLeaseCount)건")
-                        .foregroundStyle(permanentCount > 0 ? .red : .secondary)
+                        .foregroundStyle(permanentCount > 0 ? DesignTokens.Colors.danger : DesignTokens.Colors.textSecondary)
                 }
                 Spacer()
                 Button("모든 임대 즉시 폐기", role: .destructive) {
@@ -284,7 +433,7 @@ struct DevicesAndSettingsTab: View {
             if model.activeLeases.isEmpty {
                 Text("활성화된 에이전트 리스가 없습니다.")
                     .font(.caption)
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
             } else {
                 ForEach(model.activeLeases) { lease in
                     HStack(alignment: .top, spacing: 10) {
@@ -293,15 +442,15 @@ struct DevicesAndSettingsTab: View {
                                 if lease.isPermanent {
                                     Label("영구 리스 · 만료 없음 · 무제한", systemImage: "infinity.circle.fill")
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.red)
+                                        .foregroundStyle(DesignTokens.Colors.danger)
                                 } else {
                                     Label("임시 리스 (\(lease.remainingUses ?? 0)회 남음)", systemImage: "clock.badge.checkmark")
                                         .font(.caption.weight(.semibold))
-                                        .foregroundStyle(.secondary)
+                                        .foregroundStyle(DesignTokens.Colors.textSecondary)
                                 }
                                 Text(lease.id.uuidString.prefix(8))
                                     .font(.caption2.monospaced())
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
                             }
                             Text(lease.scopeSummary)
                                 .font(.caption.monospaced())
@@ -319,7 +468,7 @@ struct DevicesAndSettingsTab: View {
                                 }
                             }
                             .font(.caption2)
-                            .foregroundStyle(.secondary)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
                         }
                         Spacer()
                         Button("폐기", role: .destructive) {
@@ -334,7 +483,7 @@ struct DevicesAndSettingsTab: View {
         } header: {
             Text("Capability Lease (에이전트 임대)")
         } footer: {
-            Text("영구 리스는 KCSecretMac을 재시작해도 유지되며 평문 비밀 값은 저장되지 않습니다. 필요 없을 때 언제든 폐기할 수 있습니다.")
+            Text("영구 리스는 FrolothRemote를 재시작해도 유지되며 평문 비밀 값은 저장되지 않습니다. 필요 없을 때 언제든 폐기할 수 있습니다.")
         }
     }
 
@@ -346,7 +495,7 @@ struct DevicesAndSettingsTab: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("login.keychain-db 허용 목록 등록")
                         .font(.caption.weight(.semibold))
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
 
                     HStack(spacing: 8) {
                         TextField("Vault 키 이름", text: $bridgeKeyName)
@@ -362,7 +511,7 @@ struct DevicesAndSettingsTab: View {
                             Text("Internet").tag("inet")
                         }
                         .labelsHidden()
-                        .frame(width: 100)
+                        .frame(minWidth: pickerWidth, maxWidth: pickerWidth)
                         Button("등록") {
                             model.enrollBridgeItem(
                                 vaultKeyName: bridgeKeyName,
@@ -388,7 +537,7 @@ struct DevicesAndSettingsTab: View {
                                 Text(item.vaultKeyName).font(.callout.monospaced().bold())
                                 Text("\(item.service) · \(item.account) (\(item.itemClass))")
                                     .font(.caption2)
-                                    .foregroundStyle(.secondary)
+                                    .foregroundStyle(DesignTokens.Colors.textSecondary)
                             }
                             Spacer()
                             Button("해제", role: .destructive) {
@@ -411,7 +560,7 @@ struct DevicesAndSettingsTab: View {
                 VStack(alignment: .leading, spacing: 12) {
                     Text("같은 Apple 계정의 CloudKit 자동 동기화를 쓸 수 없을 때만 사용하세요.")
                         .font(.caption)
-                        .foregroundStyle(.secondary)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
 
                     swiftailRow
 
@@ -421,12 +570,12 @@ struct DevicesAndSettingsTab: View {
 
                     if !model.passkeys.isEmpty {
                         Divider()
-                        Text("등록된 웹 패스키").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                        Text("등록된 웹 패스키").font(.caption.weight(.semibold)).foregroundStyle(DesignTokens.Colors.textSecondary)
                         ForEach(model.passkeys, id: \.credentialID) { pk in
                             HStack {
                                 Text(pk.label).font(.callout)
                                 Spacer()
-                                Text(pk.rpID).font(.caption2.monospaced()).foregroundStyle(.secondary)
+                                Text(pk.rpID).font(.caption2.monospaced()).foregroundStyle(DesignTokens.Colors.textSecondary)
                                 Button(role: .destructive) {
                                     pendingDeletePasskey = pk
                                 } label: {
@@ -451,7 +600,7 @@ struct DevicesAndSettingsTab: View {
                     systemImage: isSwiftailStopped ? "pause.circle" : "checkmark.circle.fill"
                 )
                 .font(.callout)
-                .foregroundStyle(isSwiftailStopped ? Color.secondary : Color.green)
+                .foregroundStyle(isSwiftailStopped ? DesignTokens.Colors.textSecondary : DesignTokens.Colors.success)
                 Spacer()
                 Button(isSwiftailStopped ? "Swiftail 시작" : "Swiftail 중지") {
                     model.toggleSwiftail()
@@ -499,13 +648,14 @@ struct DevicesAndSettingsTab: View {
                         .interpolation(.none)
                         .resizable()
                         .aspectRatio(1, contentMode: .fit)
-                        .frame(width: 150, height: 150)
-                        .padding(10)
-                        .background(Color.white, in: RoundedRectangle(cornerRadius: 10))
+                        .frame(minWidth: qrSize, maxWidth: qrSize, minHeight: qrSize, maxHeight: qrSize)
+                        .padding(DesignTokens.Spacing.rowGap)
+                        // QR codes need a light quiet zone regardless of appearance.
+                        .background(Color.white, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card))
                     VStack(alignment: .leading, spacing: 8) {
-                        Text("이 Mac의 초대 상태").font(.caption).foregroundStyle(.secondary)
+                        Text("이 Mac의 초대 상태").font(.caption).foregroundStyle(DesignTokens.Colors.textSecondary)
                         Text(sas).font(.title3.monospaced().bold()).textSelection(.enabled)
-                        Text("대상 Mac: \(invite.hostDisplayName)").font(.caption2).foregroundStyle(.secondary)
+                        Text("대상 Mac: \(invite.hostDisplayName)").font(.caption2).foregroundStyle(DesignTokens.Colors.textSecondary)
 
                         if let pending = model.pendingManualPeer {
                             manualPeerConfirmation(pending)
@@ -523,7 +673,7 @@ struct DevicesAndSettingsTab: View {
             HStack {
                 TextField("기기 이름", text: $peerDeviceName)
                     .textFieldStyle(.roundedBorder)
-                    .frame(width: 110)
+                    .frame(minWidth: peerNameWidth, maxWidth: peerNameWidth)
                 TextField("상대 기기 P-256 공개키 (Base64)", text: $peerPublicKeyB64)
                     .textFieldStyle(.roundedBorder)
                 Button("코드 확인") {
@@ -533,7 +683,7 @@ struct DevicesAndSettingsTab: View {
             }
             Text("공개키를 입력하면 확인 코드가 먼저 표시됩니다. 상대 기기 화면의 코드와 같을 때만 등록하세요.")
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
         }
     }
 
@@ -544,9 +694,10 @@ struct DevicesAndSettingsTab: View {
                 .font(.callout.weight(.semibold))
             Text("상대 기기에 표시된 6자리 코드와 비교하세요")
                 .font(.caption)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
             Text(pending.formattedSASCode)
-                .font(.system(size: 28, weight: .bold, design: .monospaced))
+                .font(DesignTokens.Typography.title.monospaced().bold())
+                .monospacedDigit()
                 .textSelection(.enabled)
                 .accessibilityLabel("확인 코드 \(pending.formattedSASCode.replacingOccurrences(of: " ", with: ", "))")
             HStack(spacing: 8) {
@@ -566,9 +717,13 @@ struct DevicesAndSettingsTab: View {
             }
             Text("코드가 다르면 취소하세요. 다른 기기가 가로채고 있을 수 있습니다.")
                 .font(.caption2)
-                .foregroundStyle(.secondary)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
         }
         .padding(10)
-        .background(Color.accentColor.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
+        .background(DesignTokens.Colors.surfaceElevated, in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card))
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card)
+                .strokeBorder(DesignTokens.Colors.border, lineWidth: DesignTokens.Border.width)
+        )
     }
 }

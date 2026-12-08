@@ -1,4 +1,5 @@
 import KcSecretAppCore
+import KcSecretDesign
 import SwiftUI
 
 /// Three independent CloudKit facts. None of them implies another:
@@ -34,9 +35,9 @@ struct MacCloudKitStatusSummary: Equatable {
     }
 
     var tint: Color {
-        if !autoSyncEnabled { return .secondary }
-        if failureText != nil { return .orange }
-        return isReadyForRemoteApproval ? .green : .orange
+        if !autoSyncEnabled { return DesignTokens.Colors.textSecondary }
+        if failureText != nil { return DesignTokens.Colors.warning }
+        return isReadyForRemoteApproval ? DesignTokens.Colors.success : DesignTokens.Colors.warning
     }
 
     var accessibilitySummary: String {
@@ -51,22 +52,26 @@ struct MacCloudKitStatusPill: View {
     var body: some View {
         HStack(spacing: 6) {
             Image(systemName: summary.systemImage)
-                .font(.caption)
+                .font(DesignTokens.Typography.caption)
                 .foregroundStyle(summary.tint)
             VStack(alignment: .leading, spacing: 0) {
                 Text("\(summary.autoSyncText) · \(summary.deviceText)")
-                    .font(.caption.weight(.medium))
+                    .font(DesignTokens.Typography.caption.weight(.medium))
                 Text(summary.lastSuccessText)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+                    .font(DesignTokens.Typography.caption2)
+                    .monospacedDigit()
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
             }
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(summary.tint.opacity(0.1), in: RoundedRectangle(cornerRadius: 8, style: .continuous))
+        .padding(.horizontal, DesignTokens.Spacing.rowGap)
+        .padding(.vertical, DesignTokens.Spacing.xs)
+        .background(
+            DesignTokens.Colors.surface,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+        )
         .overlay(
-            RoundedRectangle(cornerRadius: 8, style: .continuous)
-                .strokeBorder(summary.tint.opacity(0.25), lineWidth: 1)
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(summary.tint.opacity(0.5), lineWidth: DesignTokens.Border.width)
         )
         .accessibilityElement(children: .ignore)
         .accessibilityLabel(summary.accessibilitySummary)

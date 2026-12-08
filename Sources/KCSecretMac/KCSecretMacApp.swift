@@ -4,6 +4,7 @@ import CryptoKit
 import Foundation
 import KcSecretAppCore
 import KcSecretCrypto
+import KcSecretDesign
 import KcSecretDomain
 import KcSecretMacRuntime
 import KcSecretProtocol
@@ -40,6 +41,9 @@ final class KCSecretMacAppModel: ObservableObject {
     @Published var activeLeaseCount: Int = 0
     @Published var activeLeases: [CapabilityLeaseRecord] = []
     @Published var swiftailSnapshot: SwiftailNodeSnapshot = SwiftailNodeSnapshot()
+    /// Live Tailscale / hostname / RFB / Screen Sharing facts for this Mac. `nil` until the first off-main inspection.
+    @Published private(set) var localRemoteEndpoint: RemoteEndpointMetadata?
+    @Published private(set) var isRefreshingLocalRemoteEndpoint: Bool = false
     @Published var pairingQRImage: CGImage?
     @Published var pairingLinkPreview: String?
     @Published var activePairingInvite: PairingInvitePayload?
@@ -67,6 +71,7 @@ final class KCSecretMacAppModel: ObservableObject {
     var localDeviceID: UUID { identity.id }
 
     private let authRecorder: MacAuthMethodRecorder
+    private let remoteEndpointCache: MacRemoteEndpointCache
     private var activePairingPrivateKey: Curve25519.KeyAgreement.PrivateKey?
     private let localHostName: String
     private var dismissedPanelRequestIDs: Set<UUID> = []
@@ -117,8 +122,13 @@ final class KCSecretMacAppModel: ObservableObject {
             isCloudKitEnabled: loadedSettings.cloudKitSyncEnabled,
             cloudKitTransport: CloudKitPrivateDatabaseTransport()
         )
+        let endpointCache = MacRemoteEndpointCache()
         let identity = DeviceIdentity(
-            id: deviceID, name: hostName, deviceClass: .mac, signer: SoftwareDeviceKeyProvider()
+            id: deviceID,
+            name: hostName,
+            deviceClass: .mac,
+            signer: SoftwareDeviceKeyProvider(),
+            remoteEndpointProvider: { endpointCache.current }
         )
         let orchestrator = HybridApprovalOrchestrator(
             pairedDevices: { deviceStore.list().filter { $0.deviceID != deviceID } },
@@ -210,6 +220,7 @@ final class KCSecretMacAppModel: ObservableObject {
         self.swiftailProvider = swiftail
         self.clipboardManager = clipboard
         self.authRecorder = recorder
+        self.remoteEndpointCache = endpointCache
         self.localHostName = hostName
 
         let queue = ApprovalQueueController(localAuthenticator: localAuth, timeoutSeconds: 95)
@@ -263,7 +274,12 @@ final class KCSecretMacAppModel: ObservableObject {
 
         swiftail.setSnapshotObserver { [weak self] snapshot in
             Task { @MainActor [weak self] in
-                self?.swiftailSnapshot = snapshot
+                guard let self else { return }
+                let previous = self.swiftailSnapshot
+                self.swiftailSnapshot = snapshot
+                if previous.state != snapshot.state || previous.fqdn != snapshot.fqdn {
+                    await self.refreshLocalRemoteEndpoint()
+                }
             }
         }
 
@@ -271,6 +287,7 @@ final class KCSecretMacAppModel: ObservableObject {
 
         startIPCServer()
         refresh()
+        Task { [weak self] in await self?.refreshLocalRemoteEndpoint() }
         observeCore()
         if loadedSettings.cloudKitSyncEnabled {
             registerCloudKitSubscriptions()
@@ -430,7 +447,13 @@ final class KCSecretMacAppModel: ObservableObject {
         guard core.settings.cloudKitSyncEnabled else { return }
         // Captured before the sync runs, so a CLI write that lands mid-sync still differs from this value.
         lastSeenVaultModificationDate = currentVaultModificationDate()
-        Task { [core] in _ = try? await core.sync.request(trigger) }
+        Task { [weak self, core] in
+            // The first publish must carry live endpoint metadata, so seed the cache before the sync reads it.
+            if let self, self.remoteEndpointCache.current == nil {
+                await self.refreshLocalRemoteEndpoint(resync: false)
+            }
+            _ = try? await core.sync.request(trigger)
+        }
     }
 
     /// User-initiated sync: reports the truthful outcome, including "not synced because auto-sync is off".
@@ -463,7 +486,7 @@ final class KCSecretMacAppModel: ObservableObject {
             do {
                 try relay.registerSilentSubscriptions()
             } catch {
-                fputs("[kc-secret] CloudKit registerSilentSubscriptions failed: \(error.localizedDescription)\n", stderr)
+                fputs("[FrolothRemote] CloudKit registerSilentSubscriptions failed: \(error.localizedDescription)\n", stderr)
             }
         }
     }
@@ -540,7 +563,7 @@ final class KCSecretMacAppModel: ObservableObject {
         authRecorder.markPreferLocalNext()
         Task {
             do {
-                try await core.vault.unlock(reason: "kc-secret 보관함 잠금 해제")
+                try await core.vault.unlock(reason: "FrolothRemote 보관함 잠금 해제")
                 core.status.dismiss()
                 refresh(reloadVault: false)
             } catch {
@@ -554,7 +577,7 @@ final class KCSecretMacAppModel: ObservableObject {
     func unlockWithRemoteIOS() {
         guard core.vault.lockState == .locked, !isWaitingForRemoteUnlock else { return }
         guard core.settings.cloudKitSyncEnabled else {
-            setBanner(.error, "자동 동기화가 꺼져 있어 iPhone 잠금 해제를 요청할 수 없습니다. 기기 및 설정에서 켜 주세요.")
+            setBanner(.error, "자동 동기화가 꺼져 있어 iPhone 잠금 해제를 요청할 수 없습니다. 기기 및 원격 제어에서 켜 주세요.")
             return
         }
         guard hybridOrchestrator.isAvailable else {
@@ -571,10 +594,10 @@ final class KCSecretMacAppModel: ObservableObject {
             do {
                 try await core.vault.unlockRemotely {
                     let request = ApprovalRequest(
-                        keys: ["KCSecretMac"],
+                        keys: ["FrolothRemote"],
                         action: ApprovalActionKind.unlockMacVault.rawValue,
                         reason: "Mac 보관함 잠금 해제 (iPhone Face ID)",
-                        commandSummary: "KCSecretMac 보관함 열기",
+                        commandSummary: "FrolothRemote 보관함 열기",
                         callerProcess: "KCSecretMac",
                         requiredAuthLevel: .standard,
                         allowRemoteUnlock: true,
@@ -916,6 +939,49 @@ final class KCSecretMacAppModel: ObservableObject {
         setBanner(.info, "대리인증 요청을 취소했습니다.")
     }
 
+    // MARK: - Remote-control readiness (this Mac)
+
+    /// Inspects Tailscale addresses, hostname, user and the local RFB listener off the MainActor, then publishes the
+    /// result to the UI and to the CloudKit trusted-device descriptor provider.
+    func refreshLocalRemoteEndpoint(resync: Bool = true) async {
+        guard !isRefreshingLocalRemoteEndpoint else { return }
+        isRefreshingLocalRemoteEndpoint = true
+        defer { isRefreshingLocalRemoteEndpoint = false }
+
+        let fqdn = swiftailSnapshot.fqdn
+        let inspected = await Task.detached(priority: .utility) {
+            MacRemoteEndpointInspector.inspect(swiftailFQDN: fqdn)
+        }.value
+
+        let previous = remoteEndpointCache.current
+        remoteEndpointCache.store(inspected)
+        localRemoteEndpoint = inspected
+
+        if resync, let previous, !previous.isEquivalentIgnoringTimestamp(to: inspected) {
+            requestSync(.localWrite)
+        }
+    }
+
+    /// Opens System Settings › General › Sharing; falls back to the legacy Sharing pane, then System Settings itself.
+    func openScreenSharingSettings() {
+        let candidates = [
+            "x-apple.systempreferences:com.apple.Sharing-Settings.extension",
+            "x-apple.systempreferences:com.apple.preference.sharing",
+        ]
+        for candidate in candidates {
+            if let url = URL(string: candidate), NSWorkspace.shared.open(url) { return }
+        }
+        NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/System Settings.app"))
+    }
+
+    /// Copies non-secret connection facts (IP, host, port, user). Never used for vault values.
+    func copyEndpointValue(_ value: String, label: String) {
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(value, forType: .string)
+        setBanner(.success, "\(label)을(를) 복사했습니다.")
+    }
+
     // MARK: - Swiftail / manual pairing
 
     func toggleSwiftail() {
@@ -933,12 +999,21 @@ final class KCSecretMacAppModel: ObservableObject {
     }
 
     func generatePairingInvite() {
+        Task { [weak self] in
+            // Attach fresh endpoint metadata so the scanning device can add a one-tap remote-control Mac.
+            await self?.refreshLocalRemoteEndpoint(resync: false)
+            self?.buildPairingInvite()
+        }
+    }
+
+    private func buildPairingInvite() {
         let dnsName = swiftailSnapshot.fqdn ?? swiftailProvider.configuration.hostname
         let keyPair = E2EEChannelCrypto.generateKeyPair()
         let invite = PairingInvitePayload(
             hostDisplayName: localHostName,
             hostDNSName: dnsName,
-            hostE2EEPublicKey: keyPair.publicKey.rawRepresentation
+            hostE2EEPublicKey: keyPair.publicKey.rawRepresentation,
+            remoteEndpoint: localRemoteEndpoint
         )
         do {
             let link = try PairingInviteCodec.encode(invite)
@@ -1027,6 +1102,18 @@ final class KCSecretMacAppModel: ObservableObject {
     }
 }
 
+/// Thread-safe holder read by `DeviceIdentity.remoteEndpointProvider` from background sync work.
+final class MacRemoteEndpointCache: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value: RemoteEndpointMetadata?
+
+    var current: RemoteEndpointMetadata? { lock.withLock { value } }
+
+    func store(_ metadata: RemoteEndpointMetadata) {
+        lock.withLock { value = metadata }
+    }
+}
+
 private struct NativeGUIEntryAdapter: InteractiveSecretEntryHandler {
     private let prompt = NativeSecurePromptProvider()
 
@@ -1082,7 +1169,7 @@ final class MacApprovalPanelController: NSObject, NSWindowDelegate {
             backing: .buffered,
             defer: false
         )
-        panel.title = "kc-secret Mac 승인 요청"
+        panel.title = "FrolothRemote 승인 요청"
         panel.delegate = self
         panel.level = .floating
         panel.becomesKeyOnlyIfNeeded = false
@@ -1148,7 +1235,7 @@ final class KCSecretMacAppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func application(_ application: NSApplication, didFailToRegisterForRemoteNotificationsWithError error: Error) {
-        fputs("[kc-secret] Remote notification registration failed: \(error.localizedDescription)\n", stderr)
+        fputs("[FrolothRemote] Remote notification registration failed: \(error.localizedDescription)\n", stderr)
     }
 
     func application(_ application: NSApplication, didReceiveRemoteNotification userInfo: [String: Any]) {
@@ -1176,10 +1263,10 @@ struct KCSecretMacApp: App {
     var body: some Scene {
         MenuBarExtra {
             MenuBarPopoverView(model: model)
-                .frame(width: 380, height: 500)
+                .frame(minWidth: 380, idealWidth: 380, maxWidth: 380, minHeight: 480, idealHeight: 480, maxHeight: 480)
         } label: {
             Label(
-                model.pendingApprovalCount == 0 ? "kc-secret" : "kc-secret (\(model.pendingApprovalCount))",
+                model.pendingApprovalCount == 0 ? "FrolothRemote" : "FrolothRemote (\(model.pendingApprovalCount))",
                 systemImage: model.pendingApprovalCount == 0 ? "key.fill" : "exclamationmark.shield.fill"
             )
             // Idempotent fallback in case the delegate instance was not reachable during `init()`.
@@ -1187,7 +1274,7 @@ struct KCSecretMacApp: App {
         }
         .menuBarExtraStyle(.window)
 
-        Window("kc-secret 보관함 및 설정", id: "vault-window") {
+        Window("FrolothRemote 보관함 및 설정", id: "vault-window") {
             VaultAndSettingsView(model: model)
                 .frame(minWidth: 840, minHeight: 580)
         }

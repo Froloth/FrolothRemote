@@ -1,5 +1,6 @@
 import AppKit
 import KcSecretAppCore
+import KcSecretDesign
 import KcSecretDomain
 import SwiftUI
 
@@ -14,7 +15,7 @@ enum MacWindowSection: Int, CaseIterable, Identifiable {
         switch self {
         case .vault: return "보관함"
         case .activity: return "활동 기록"
-        case .devicesAndSettings: return "기기 및 설정"
+        case .devicesAndSettings: return "기기 및 원격 제어"
         }
     }
 
@@ -31,9 +32,9 @@ extension VaultItemKind {
     /// Mac-only presentation tint; title and symbol come from `KcSecretDomain`.
     var tint: Color {
         switch self {
-        case .personal: return .indigo
-        case .apiKey: return .teal
-        case .webLogin: return .blue
+        case .personal: return DesignTokens.Colors.warning
+        case .apiKey: return DesignTokens.Colors.accent
+        case .webLogin: return DesignTokens.Colors.textSecondary
         }
     }
 }
@@ -72,7 +73,7 @@ struct VaultAndSettingsView: View {
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
         }
-        .background(Color(nsColor: .windowBackgroundColor))
+        .background(DesignTokens.Colors.canvas)
         .onAppear {
             if model.selectedWindowTab > 2 {
                 model.selectedWindowTab = 2
@@ -91,11 +92,13 @@ struct VaultAndSettingsView: View {
                 if let icon = KCSecretMacBrandIcon.nsImage {
                     Image(nsImage: icon)
                         .resizable()
-                        .frame(width: 24, height: 24)
-                        .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                        .scaledToFit()
+                        .scaledSquare(24, relativeTo: .headline)
+                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous))
                 }
                 Text("FrolothRemote")
-                    .font(.headline)
+                    .font(DesignTokens.Typography.headline)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
             }
 
             Picker("화면 선택", selection: Binding(
@@ -112,7 +115,7 @@ struct VaultAndSettingsView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(maxWidth: 340)
+            .frame(minWidth: 280, maxWidth: 360)
 
             Spacer()
 
@@ -137,7 +140,7 @@ struct VaultAndSettingsView: View {
             .keyboardShortcut("r", modifiers: .command)
             .help(model.cloudKitSyncEnabled
                 ? "CloudKit E2EE 보관함 및 신뢰 기기 동기화 (⌘R)"
-                : "CloudKit 자동 동기화가 꺼져 있습니다. 기기 및 설정에서 켜 주세요.")
+                : "CloudKit 자동 동기화가 꺼져 있습니다. 기기 및 원격 제어에서 켜 주세요.")
 
             if model.isUnlocked {
                 Button {
