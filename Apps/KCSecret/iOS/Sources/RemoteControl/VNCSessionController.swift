@@ -1,0 +1,389 @@
+import CoreGraphics
+import Foundation
+import KcSecretDomain
+import Observation
+import RFBKit
+import UIKit
+
+/// Touch interaction mode for the remote desktop viewport.
+enum VNCInputMode: String, CaseIterable, Identifiable, Sendable {
+    case trackpad
+    case directTouch
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .trackpad: return "Trackpad"
+        case .directTouch: return "Touch"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .trackpad: return "hand.draw"
+        case .directTouch: return "hand.point.up.left"
+        }
+    }
+}
+
+/// Active modifier keys toggled from the compact on-screen modifier bar.
+struct StickyModifiers: OptionSet, Sendable, Equatable {
+    let rawValue: UInt8
+
+    static let command = StickyModifiers(rawValue: 1 << 0)
+    static let option = StickyModifiers(rawValue: 1 << 1)
+    static let control = StickyModifiers(rawValue: 1 << 2)
+    static let shift = StickyModifiers(rawValue: 1 << 3)
+
+    var keySyms: [UInt32] {
+        var result: [UInt32] = []
+        if contains(.command) { result.append(RFBKeySym.commandLeft) }
+        if contains(.option) { result.append(RFBKeySym.optionLeft) }
+        if contains(.control) { result.append(RFBKeySym.controlLeft) }
+        if contains(.shift) { result.append(RFBKeySym.shiftLeft) }
+        return result
+    }
+}
+
+extension RemoteTrustRequirement {
+    /// Client-side RFB policy enforced by `RFBClient` before any credential is sent.
+    var rfbTrustPolicy: RFBTrustPolicy {
+        switch self {
+        case .strictAppleARD: return .requireAppleARD
+        case .allowLegacyVNC: return .allowVNCAuth
+        case .allowUnauthenticated: return .allowUnauthenticated
+        }
+    }
+}
+
+extension RemoteHostProfile {
+    func makeRFBAuthMethod(password: String) -> RFBAuthMethod {
+        switch authKind {
+        case .appleAccountARD:
+            return .appleDH(username: username, password: password)
+        case .vncPassword:
+            return .vncPassword(password)
+        case .none:
+            return .none
+        }
+    }
+}
+
+/// Manages a live VNC session: connects `RFBClient`, drives `VNCMetalRenderer` partial updates,
+/// coordinates Trackpad / Direct Touch pointer state, hardware + on-screen keyboard input, and clipboard sync.
+@MainActor
+@Observable
+final class VNCSessionController {
+    static let tailscaleRequiredMessage =
+        "Tailscale peer required by host trust policy. Disable 'Require Tailscale' to connect to non-Tailscale hosts."
+
+    let profile: RemoteHostProfile
+    let renderer = VNCMetalRenderer()
+
+    private(set) var connectionState: RFBConnectionState = .disconnected
+    private(set) var remoteSize: CGSize = .zero
+    private(set) var lastClipboardNotice: String?
+
+    var inputMode: VNCInputMode = .trackpad
+    var stickyModifiers: StickyModifiers = []
+    /// Virtual cursor position in remote framebuffer pixels (used in Trackpad Mode).
+    var cursorPosition: CGPoint = .zero
+    var isSoftwareKeyboardVisible: Bool = false
+
+    private var client: RFBClient?
+    private var eventTask: Task<Void, Never>?
+    private var activeButtons: RFBPointerButtonMask = []
+    private let passwordProvider: @MainActor (RemoteHostProfile) async throws -> String
+    private let onConnected: @MainActor (UUID) -> Void
+
+    init(
+        profile: RemoteHostProfile,
+        passwordProvider: @escaping @MainActor (RemoteHostProfile) async throws -> String,
+        onConnected: @escaping @MainActor (UUID) -> Void
+    ) {
+        self.profile = profile
+        self.passwordProvider = passwordProvider
+        self.onConnected = onConnected
+    }
+
+    var isConnected: Bool {
+        if case .connected = connectionState { return true }
+        return false
+    }
+
+    var statusLabel: String {
+        switch connectionState {
+        case .disconnected: return "Disconnected"
+        case .connecting: return "Connecting to \(profile.endpointSummary)…"
+        case .authenticating: return "Authenticating (\(profile.authKind.displayName))…"
+        case .connected(let info): return "\(info.name) (\(info.width)×\(info.height))"
+        case .failed(let message): return message
+        }
+    }
+
+    func connect() {
+        disconnect()
+
+        // Fail closed before any socket is opened when the host policy demands a Tailscale peer.
+        if profile.requireTailscalePeer && !profile.isTailscaleHost {
+            connectionState = .failed(Self.tailscaleRequiredMessage)
+            return
+        }
+
+        connectionState = .connecting
+        let profile = profile
+        eventTask = Task { [weak self] in
+            let password: String
+            do {
+                password = profile.authKind.requiresPassword
+                    ? try await self?.passwordProvider(profile) ?? ""
+                    : ""
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.connectionState = .failed("Credential unavailable: \(error.localizedDescription)")
+                return
+            }
+            guard !Task.isCancelled, let self else { return }
+            await self.run(profile: profile, password: password)
+        }
+    }
+
+    private func run(profile: RemoteHostProfile, password: String) async {
+        let config = RFBClientConfiguration(
+            authMethod: profile.makeRFBAuthMethod(password: password),
+            sharedSession: true,
+            preferredPixelFormat: .bgra32,
+            encodings: [.zrle, .copyRect, .raw, .desktopSize],
+            trustPolicy: profile.trustRequirement.rfbTrustPolicy
+        )
+
+        let newClient = RFBClient(host: profile.host, port: profile.port, configuration: config)
+        client = newClient
+
+        let stream = await newClient.events()
+        let connectTask = Task {
+            try? await newClient.connect()
+        }
+        for await event in stream {
+            guard !Task.isCancelled else { break }
+            handleEvent(event, from: newClient)
+        }
+        connectTask.cancel()
+    }
+
+    func disconnect() {
+        eventTask?.cancel()
+        eventTask = nil
+        stickyModifiers = []
+        activeButtons = []
+
+        let existing = client
+        client = nil
+        renderer.clearTexture()
+        connectionState = .disconnected
+
+        if let existing {
+            Task { await existing.disconnect() }
+        }
+    }
+
+    func resetZoom() {
+        renderer.transform.reset()
+    }
+
+    // MARK: - Pointer & Touch Actions
+
+    func moveCursor(by deltaInViewPoints: CGSize) {
+        guard remoteSize.width > 0, remoteSize.height > 0 else { return }
+        let contentRect = renderer.transform.contentRect
+        let scaleX = contentRect.width > 0 ? remoteSize.width / contentRect.width : 1.0
+        let scaleY = contentRect.height > 0 ? remoteSize.height / contentRect.height : 1.0
+        // Slight trackpad gain for comfortable full-screen travel.
+        let gain: CGFloat = 1.35
+        let nextX = min(max(cursorPosition.x + deltaInViewPoints.width * scaleX * gain, 0), remoteSize.width - 1)
+        let nextY = min(max(cursorPosition.y + deltaInViewPoints.height * scaleY * gain, 0), remoteSize.height - 1)
+        cursorPosition = CGPoint(x: nextX, y: nextY)
+        sendPointer(buttons: activeButtons, at: cursorPosition)
+    }
+
+    func setCursorPosition(_ remotePoint: CGPoint, buttons: RFBPointerButtonMask? = nil) {
+        guard remoteSize.width > 0, remoteSize.height > 0 else { return }
+        let clamped = CGPoint(
+            x: min(max(remotePoint.x, 0), remoteSize.width - 1),
+            y: min(max(remotePoint.y, 0), remoteSize.height - 1)
+        )
+        cursorPosition = clamped
+        if let buttons {
+            activeButtons = buttons
+        }
+        sendPointer(buttons: activeButtons, at: clamped)
+    }
+
+    func click(button: RFBPointerButtonMask, at remotePoint: CGPoint? = nil, count: Int = 1) {
+        let target = remotePoint ?? cursorPosition
+        cursorPosition = target
+        Task { [weak self] in
+            guard let self, let client = self.client else { return }
+            let x = Int(target.x.rounded())
+            let y = Int(target.y.rounded())
+            for _ in 0..<count {
+                try? await client.sendPointerEvent(buttons: button, x: x, y: y)
+                try? await Task.sleep(for: .milliseconds(25))
+                try? await client.sendPointerEvent(buttons: [], x: x, y: y)
+                if count > 1 {
+                    try? await Task.sleep(for: .milliseconds(35))
+                }
+            }
+        }
+    }
+
+    func beginDrag(button: RFBPointerButtonMask = .left, at remotePoint: CGPoint? = nil) {
+        let target = remotePoint ?? cursorPosition
+        setCursorPosition(target, buttons: button)
+    }
+
+    func endDrag() {
+        activeButtons = []
+        sendPointer(buttons: [], at: cursorPosition)
+    }
+
+    func scroll(deltaX: CGFloat, deltaY: CGFloat, at remotePoint: CGPoint? = nil) {
+        let target = remotePoint ?? cursorPosition
+        var mask: RFBPointerButtonMask = []
+        if deltaY > 0 {
+            mask.insert(.scrollUp)
+        } else if deltaY < 0 {
+            mask.insert(.scrollDown)
+        }
+        if deltaX > 0 {
+            mask.insert(.scrollLeft)
+        } else if deltaX < 0 {
+            mask.insert(.scrollRight)
+        }
+        guard !mask.isEmpty else { return }
+        Task { [weak self] in
+            guard let self, let client = self.client else { return }
+            let x = Int(target.x.rounded())
+            let y = Int(target.y.rounded())
+            try? await client.sendPointerEvent(buttons: mask, x: x, y: y)
+            try? await client.sendPointerEvent(buttons: self.activeButtons, x: x, y: y)
+        }
+    }
+
+    private func sendPointer(buttons: RFBPointerButtonMask, at point: CGPoint) {
+        guard let client else { return }
+        let x = Int(point.x.rounded())
+        let y = Int(point.y.rounded())
+        Task {
+            try? await client.sendPointerEvent(buttons: buttons, x: x, y: y)
+        }
+    }
+
+    // MARK: - Keyboard Actions
+
+    func toggleModifier(_ modifier: StickyModifiers) {
+        let isNowActive: Bool
+        if stickyModifiers.contains(modifier) {
+            stickyModifiers.remove(modifier)
+            isNowActive = false
+        } else {
+            stickyModifiers.insert(modifier)
+            isNowActive = true
+        }
+        for sym in modifier.keySyms {
+            sendRawKeyEvent(keySym: sym, down: isNowActive)
+        }
+    }
+
+    func sendRawKeyEvent(keySym: UInt32, down: Bool) {
+        guard let client else { return }
+        Task {
+            try? await client.sendKeyEvent(keySym: keySym, down: down)
+        }
+    }
+
+    /// Sends a press+release key tap, automatically releasing latched on-screen modifiers afterwards.
+    func tapKey(keySym: UInt32) {
+        let latched = stickyModifiers
+        stickyModifiers = []
+        Task { [weak self] in
+            guard let self, let client = self.client else { return }
+            try? await client.sendKeyEvent(keySym: keySym, down: true)
+            try? await Task.sleep(for: .milliseconds(20))
+            try? await client.sendKeyEvent(keySym: keySym, down: false)
+            for modSym in latched.keySyms {
+                try? await client.sendKeyEvent(keySym: modSym, down: false)
+            }
+        }
+    }
+
+    /// Types Unicode text from the software keyboard.
+    func typeText(_ text: String) {
+        let latched = stickyModifiers
+        stickyModifiers = []
+        Task { [weak self] in
+            guard let self, let client = self.client else { return }
+            for scalar in text.unicodeScalars {
+                if let sym = RFBKeySym.fromUnicodeScalar(scalar) {
+                    try? await client.sendKeyEvent(keySym: sym, down: true)
+                    try? await client.sendKeyEvent(keySym: sym, down: false)
+                }
+            }
+            for modSym in latched.keySyms {
+                try? await client.sendKeyEvent(keySym: modSym, down: false)
+            }
+        }
+    }
+
+    // MARK: - Clipboard Sync
+
+    func pushLocalClipboardToRemote() {
+        guard let text = UIPasteboard.general.string, !text.isEmpty, let client else {
+            showClipboardNotice("Clipboard is empty")
+            return
+        }
+        Task {
+            try? await client.sendClientCutText(text)
+        }
+        showClipboardNotice("Sent clipboard to Mac")
+    }
+
+    private func showClipboardNotice(_ message: String) {
+        lastClipboardNotice = message
+        Task { [weak self] in
+            try? await Task.sleep(for: .seconds(2.2))
+            if self?.lastClipboardNotice == message {
+                self?.lastClipboardNotice = nil
+            }
+        }
+    }
+
+    // MARK: - Event Handling
+
+    private func handleEvent(_ event: RFBEvent, from client: RFBClient) {
+        switch event {
+        case .stateChanged(let newState):
+            connectionState = newState
+            if case .connected = newState {
+                onConnected(profile.id)
+            }
+
+        case .framebufferResized(let width, let height):
+            remoteSize = CGSize(width: width, height: height)
+            cursorPosition = CGPoint(x: CGFloat(width) * 0.5, y: CGFloat(height) * 0.5)
+            renderer.handleResize(width: width, height: height, framebuffer: client.framebuffer)
+
+        case .framebufferUpdated(let rects):
+            renderer.uploadDirtyRects(rects, from: client.framebuffer)
+
+        case .clipboardUpdated(let text):
+            UIPasteboard.general.string = text
+            showClipboardNotice("Received Mac clipboard")
+
+        case .bell:
+            let generator = UINotificationFeedbackGenerator()
+            generator.notificationOccurred(.warning)
+        }
+    }
+}

@@ -35,6 +35,8 @@
 	<string>$(ICLOUD_CONTAINER_IDENTIFIER)</string>
 	<key>KCSecretKeychainAccessGroup</key>
 	<string>$(AppIdentifierPrefix)$(KEYCHAIN_ACCESS_GROUP)</string>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>FrolothRemote connects to your Mac running Screen Sharing over Tailscale or your local network.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>remote-notification</string>

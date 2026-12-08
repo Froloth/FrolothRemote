@@ -16,6 +16,9 @@
       "path": "../../Packages/KcSecretShared",
     }, {
       "kind": "local",
+      "path": "../../Packages/RFBKit",
+    }, {
+      "kind": "local",
       "path": "../..",
     },
   ],
@@ -82,6 +85,7 @@
       "children": [
         { "path": "<PROJECT>/../.." },
         { "path": "<PROJECT>/../../Packages/KcSecretShared" },
+        { "path": "<PROJECT>/../../Packages/RFBKit" },
       ],
     }, {
       "kind": "group",
@@ -91,6 +95,22 @@
         { "path": "KCSecretIOSApp.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
         { "path": "KCSecretIOSViews.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
         { "path": "QRCodeScannerView.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
+        {
+          "kind": "group",
+          "path": "RemoteControl",
+          "children": [
+            { "path": "RemoteHostEditorSheet.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
+            { "path": "RemoteHostListModel.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
+            { "path": "RemoteHostListView.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
+            { "path": "VNCMetalRenderer.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
+            { "path": "VNCModifierBar.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
+            { "path": "VNCSessionController.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
+            { "path": "VNCSessionView.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
+            { "path": "VNCShaders.metal", "target-membership": [ "KCSecretIOS/compile-sources" ] },
+            { "path": "VNCViewportTransform.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
+            { "path": "VNCViewportView.swift", "target-membership": [ "KCSecretIOS/compile-sources" ] },
+          ],
+        },
       ],
     }, {
       "kind": "group",
@@ -346,6 +366,9 @@
           "build-phase": { "build-phase": "frameworks" },
         }, {
           "product-name": "KcSecretStorage",
+          "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "RFBKit",
           "build-phase": { "build-phase": "frameworks" },
         },
       ],
