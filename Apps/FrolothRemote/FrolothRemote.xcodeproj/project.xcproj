@@ -97,7 +97,9 @@
       "kind": "group",
       "path": "iOS/Sources",
       "children": [
+        { "path": "IOSDesignComponents.swift", "target-membership": [ "FrolothRemoteIOS/compile-sources" ] },
         { "path": "IOSPairingHelpView.swift", "target-membership": [ "FrolothRemoteIOS/compile-sources" ] },
+        { "path": "IOSRootView.swift", "target-membership": [ "FrolothRemoteIOS/compile-sources" ] },
         { "path": "KCSecretIOSApp.swift", "target-membership": [ "FrolothRemoteIOS/compile-sources" ] },
         { "path": "KCSecretIOSViews.swift", "target-membership": [ "FrolothRemoteIOS/compile-sources" ] },
         { "path": "QRCodeScannerView.swift", "target-membership": [ "FrolothRemoteIOS/compile-sources" ] },
@@ -105,6 +107,8 @@
           "kind": "group",
           "path": "RemoteControl",
           "children": [
+            { "path": "MacConnectPanel.swift", "target-membership": [ "FrolothRemoteIOS/compile-sources" ] },
+            { "path": "MacHubView.swift", "target-membership": [ "FrolothRemoteIOS/compile-sources" ] },
             { "path": "RemoteHostEditorSheet.swift", "target-membership": [ "FrolothRemoteIOS/compile-sources" ] },
             { "path": "RemoteHostListModel.swift", "target-membership": [ "FrolothRemoteIOS/compile-sources" ] },
             { "path": "RemoteHostListView.swift", "target-membership": [ "FrolothRemoteIOS/compile-sources" ] },

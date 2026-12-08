@@ -14,8 +14,8 @@ enum VNCInputMode: String, CaseIterable, Identifiable, Sendable {
 
     var label: String {
         switch self {
-        case .trackpad: return "Trackpad"
-        case .directTouch: return "Touch"
+        case .trackpad: return "트랙패드"
+        case .directTouch: return "직접 터치"
         }
     }
 
@@ -76,7 +76,7 @@ extension RemoteHostProfile {
 @Observable
 final class VNCSessionController {
     static let tailscaleRequiredMessage =
-        "Tailscale peer required by host trust policy. Disable 'Require Tailscale' to connect to non-Tailscale hosts."
+        "Tailscale 주소만 허용하도록 설정되어 연결을 막았습니다. 편집에서 Tailscale 주소로 바꾸거나 ‘Tailscale 주소만 허용’을 끄세요."
 
     let profile: RemoteHostProfile
     let renderer = VNCMetalRenderer()
@@ -114,10 +114,10 @@ final class VNCSessionController {
 
     var statusLabel: String {
         switch connectionState {
-        case .disconnected: return "Disconnected"
-        case .connecting: return "Connecting to \(profile.endpointSummary)…"
-        case .authenticating: return "Authenticating (\(profile.authKind.displayName))…"
-        case .connected(let info): return "\(info.name) (\(info.width)×\(info.height))"
+        case .disconnected: return "연결 끊김"
+        case .connecting: return "\(profile.endpointSummary)에 연결 중…"
+        case .authenticating: return "인증 중 · \(profile.authKind.koreanTitle)…"
+        case .connected(let info): return "연결됨 · \(info.width)×\(info.height)"
         case .failed(let message): return message
         }
     }
@@ -141,7 +141,7 @@ final class VNCSessionController {
                     : ""
             } catch {
                 guard !Task.isCancelled else { return }
-                self?.connectionState = .failed("Credential unavailable: \(error.localizedDescription)")
+                self?.connectionState = .failed("암호를 가져오지 못했습니다. \(error.localizedDescription)")
                 return
             }
             guard !Task.isCancelled, let self else { return }
@@ -340,13 +340,13 @@ final class VNCSessionController {
 
     func pushLocalClipboardToRemote() {
         guard let text = UIPasteboard.general.string, !text.isEmpty, let client else {
-            showClipboardNotice("Clipboard is empty")
+            showClipboardNotice("클립보드가 비어 있습니다")
             return
         }
         Task {
             try? await client.sendClientCutText(text)
         }
-        showClipboardNotice("Sent clipboard to Mac")
+        showClipboardNotice("클립보드를 Mac으로 보냈습니다")
     }
 
     private func showClipboardNotice(_ message: String) {
@@ -379,7 +379,7 @@ final class VNCSessionController {
 
         case .clipboardUpdated(let text):
             UIPasteboard.general.string = text
-            showClipboardNotice("Received Mac clipboard")
+            showClipboardNotice("Mac 클립보드를 받았습니다")
 
         case .bell:
             let generator = UINotificationFeedbackGenerator()

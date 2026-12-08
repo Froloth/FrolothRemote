@@ -1,308 +1,142 @@
-import KcSecretAppCore
+import KcSecretDesign
 import KcSecretDomain
 import RFBKit
 import SwiftUI
 
-/// Remote Control tab: saved Macs with trust badges, probe status, edit, and fullscreen connect.
-struct RemoteHostListView: View {
-    @State private var model: RemoteHostListModel
-    @State private var isAddingHost = false
-    @State private var editingProfile: RemoteHostProfile?
-    @State private var activeSessionProfile: RemoteHostProfile?
-    @State private var pendingDeletion: RemoteHostProfile?
+// Shared remote-control presentation helpers used by the `내 Mac` hub, the iPad detail column,
+// and the host editor. The hub itself lives in `MacHubView.swift`.
 
-    init(vault: VaultSession?) {
-        _model = State(initialValue: RemoteHostListModel(vault: vault))
-    }
+// MARK: - Korean labels for domain enums
 
-    var body: some View {
-        NavigationStack {
-            content
-                .navigationTitle("원격 제어")
-                .toolbar {
-                    ToolbarItem(placement: .primaryAction) {
-                        Button {
-                            isAddingHost = true
-                        } label: {
-                            Label("Add Mac", systemImage: "plus")
-                        }
-                    }
-                }
-                .refreshable { model.reload() }
-                .task { model.reload() }
-                .sheet(isPresented: $isAddingHost) {
-                    RemoteHostEditorSheet(model: model, profile: nil)
-                }
-                .sheet(item: $editingProfile) { profile in
-                    RemoteHostEditorSheet(model: model, profile: profile)
-                }
-                .fullScreenCover(item: $activeSessionProfile) { profile in
-                    VNCSessionView(
-                        profile: profile,
-                        passwordProvider: { try await model.resolvePassword(for: $0) },
-                        onConnected: { model.markConnected($0) },
-                        onClose: { activeSessionProfile = nil }
-                    )
-                }
-                .confirmationDialog(
-                    "Delete \(pendingDeletion?.displayTitle ?? "Mac")?",
-                    isPresented: Binding(
-                        get: { pendingDeletion != nil },
-                        set: { if !$0 { pendingDeletion = nil } }
-                    ),
-                    titleVisibility: .visible,
-                    presenting: pendingDeletion
-                ) { profile in
-                    Button("Delete", role: .destructive) { model.delete(profile) }
-                } message: { _ in
-                    Text("The saved host and its Keychain password are removed from this device.")
-                }
+extension RemoteAuthKind {
+    var koreanTitle: String {
+        switch self {
+        case .appleAccountARD: return "Apple 계정 (ARD)"
+        case .vncPassword: return "VNC 암호 (레거시)"
+        case .none: return "인증 없음"
         }
     }
 
-    @ViewBuilder
-    private var content: some View {
-        if model.profiles.isEmpty {
-            ContentUnavailableView {
-                Label("No Saved Macs", systemImage: "desktopcomputer")
-            } description: {
-                if let error = model.lastErrorMessage {
-                    Text(error)
-                } else {
-                    Text("Add your Mac's Tailscale IP or MagicDNS name to connect to macOS Screen Sharing.")
-                }
-            } actions: {
-                Button("Add Mac") { isAddingHost = true }
-                    .buttonStyle(.borderedProminent)
-            }
-        } else {
-            List {
-                if let error = model.lastErrorMessage {
-                    Section {
-                        Label(error, systemImage: "exclamationmark.triangle.fill")
-                            .foregroundStyle(.orange)
-                    }
-                }
-
-                Section("Saved Macs") {
-                    ForEach(model.profiles) { profile in
-                        RemoteHostRow(
-                            profile: profile,
-                            hasStoredCredential: model.hasStoredCredential(profile),
-                            probeState: model.probeStates[profile.id],
-                            onProbe: { Task { await model.probe(profile) } },
-                            onEdit: { editingProfile = profile },
-                            onConnect: { activeSessionProfile = profile }
-                        )
-                        .swipeActions(edge: .trailing) {
-                            Button("Delete", systemImage: "trash", role: .destructive) {
-                                pendingDeletion = profile
-                            }
-                            Button("Edit", systemImage: "pencil") { editingProfile = profile }
-                                .tint(.gray)
-                        }
-                        .swipeActions(edge: .leading) {
-                            Button("Probe", systemImage: "antenna.radiowaves.left.and.right") {
-                                Task { await model.probe(profile) }
-                            }
-                            .tint(.blue)
-                        }
-                        .contextMenu {
-                            Button("Connect", systemImage: "play.display") { activeSessionProfile = profile }
-                            Button("Probe", systemImage: "antenna.radiowaves.left.and.right") {
-                                Task { await model.probe(profile) }
-                            }
-                            Button("Edit", systemImage: "pencil") { editingProfile = profile }
-                            Divider()
-                            Button("Delete", systemImage: "trash", role: .destructive) {
-                                pendingDeletion = profile
-                            }
-                        }
-                    }
-                }
-            }
+    var koreanHelper: String {
+        switch self {
+        case .appleAccountARD:
+            return "macOS 사용자 이름과 암호로 Apple Remote Desktop 인증을 사용합니다."
+        case .vncPassword:
+            return "오래된 VNC 암호 방식입니다. 신뢰하는 네트워크에서만 사용하세요."
+        case .none:
+            return "자격 증명 없이 연결합니다. Tailscale 안에서만 접근 가능한 Mac에만 사용하세요."
         }
     }
 }
 
-// MARK: - Row
-
-private struct RemoteHostRow: View {
-    let profile: RemoteHostProfile
-    let hasStoredCredential: Bool
-    let probeState: RemoteProbeState?
-    let onProbe: () -> Void
-    let onEdit: () -> Void
-    let onConnect: () -> Void
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            HStack(alignment: .top, spacing: 12) {
-                Image(systemName: "desktopcomputer")
-                    .font(.title2)
-                    .foregroundStyle(.tint)
-                    .frame(width: 32)
-                    .accessibilityHidden(true)
-
-                VStack(alignment: .leading, spacing: 4) {
-                    Text(profile.displayTitle)
-                        .font(.headline)
-                    Text(profile.endpointSummary)
-                        .font(.subheadline.monospaced())
-                        .foregroundStyle(.secondary)
-                    RemoteTrustBadges(profile: profile)
-                    Text(credentialSummary)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer(minLength: 8)
-
-                Menu {
-                    Button("Probe", systemImage: "antenna.radiowaves.left.and.right", action: onProbe)
-                    Button("Edit", systemImage: "pencil", action: onEdit)
-                } label: {
-                    Image(systemName: "ellipsis.circle")
-                        .font(.title3)
-                }
-                .accessibilityLabel("More actions for \(profile.displayTitle)")
-
-                Button("Connect", action: onConnect)
-                    .buttonStyle(.borderedProminent)
-            }
-            .buttonStyle(.borderless)
-
-            probeSummary
+extension RemoteTrustRequirement {
+    var koreanTitle: String {
+        switch self {
+        case .strictAppleARD: return "엄격 (ARD만 허용)"
+        case .allowLegacyVNC: return "레거시 VNC 허용"
+        case .allowUnauthenticated: return "인증 없는 연결 허용"
         }
-        .padding(.vertical, 4)
     }
 
-    private var credentialSummary: String {
-        var parts = [profile.authKind.displayName]
-        if !profile.username.isEmpty { parts.append(profile.username) }
-        if let key = profile.vaultKeyName, !key.isEmpty {
-            parts.append("Vault: \(key)")
-        } else if profile.authKind.requiresPassword {
-            parts.append(hasStoredCredential ? "Keychain" : "No password saved")
-        }
-        if let last = profile.lastConnectedAt {
-            parts.append("Last connected \(last.formatted(date: .abbreviated, time: .shortened))")
-        }
-        return parts.joined(separator: " · ")
-    }
-
-    @ViewBuilder
-    private var probeSummary: some View {
-        switch probeState {
-        case .running:
-            HStack(spacing: 8) {
-                ProgressView().controlSize(.small)
-                Text("Probing \(profile.endpointSummary)…")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        case let .succeeded(result):
-            RemoteProbeResultView(result: result)
-        case let .failed(message):
-            Label(message, systemImage: "xmark.octagon.fill")
-                .font(.caption)
-                .foregroundStyle(.red)
-        case nil:
-            if let banner = profile.lastProbeBanner {
-                Label {
-                    Text("Last probe: \(banner) · \(RemoteSecurityTypeName.list(profile.lastProbeSecurityTypes ?? []))")
-                } icon: {
-                    Image(systemName: "clock.arrow.circlepath")
-                }
-                .font(.caption)
-                .foregroundStyle(.secondary)
-            }
+    var koreanHelper: String {
+        switch self {
+        case .strictAppleARD:
+            return "Mac이 Apple Remote Desktop 인증을 제공하지 않으면 연결하지 않습니다."
+        case .allowLegacyVNC:
+            return "ARD가 없을 때 약한 VNC 암호 방식을 허용합니다."
+        case .allowUnauthenticated:
+            return "인증 없이 열린 Mac에도 연결합니다. 권장하지 않습니다."
         }
     }
 }
 
-// MARK: - Shared components
+// MARK: - Trust pills
 
-/// Tailscale and authentication trust badges for a profile.
+/// Tailscale and authentication trust pills for a profile (icon + text + semantic border).
 struct RemoteTrustBadges: View {
     let profile: RemoteHostProfile
 
     var body: some View {
-        HStack(spacing: 6) {
-            if profile.isTailscaleHost {
-                RemoteBadge(text: "Tailscale", systemImage: "network.badge.shield.half.filled", tint: .green)
-            } else if profile.requireTailscalePeer {
-                RemoteBadge(text: "Not Tailscale · Blocked", systemImage: "network.slash", tint: .red)
-            } else {
-                RemoteBadge(text: "Any Network", systemImage: "network", tint: .orange)
-            }
+        ViewThatFits(in: .horizontal) {
+            HStack(spacing: DesignTokens.Spacing.sm) { pills }
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) { pills }
+        }
+    }
 
-            switch profile.trustRequirement {
-            case .strictAppleARD:
-                RemoteBadge(text: "Apple ARD", systemImage: "lock.shield.fill", tint: .blue)
-            case .allowLegacyVNC:
-                RemoteBadge(text: "Legacy VNC", systemImage: "exclamationmark.shield", tint: .orange)
-            case .allowUnauthenticated:
-                RemoteBadge(text: "Unauthenticated", systemImage: "shield.slash", tint: .red)
-            }
+    @ViewBuilder
+    private var pills: some View {
+        if profile.isTailscaleHost {
+            FrolothStatusPill("Tailscale", systemImage: "network.badge.shield.half.filled", tone: .success)
+        } else if profile.requireTailscalePeer {
+            FrolothStatusPill("Tailscale 아님 · 차단", systemImage: "network.slash", tone: .danger)
+        } else {
+            FrolothStatusPill("모든 네트워크", systemImage: "network", tone: .warning)
+        }
+
+        switch profile.trustRequirement {
+        case .strictAppleARD:
+            FrolothStatusPill("Apple ARD", systemImage: "lock.shield.fill", tone: .success)
+        case .allowLegacyVNC:
+            FrolothStatusPill("레거시 VNC", systemImage: "exclamationmark.shield", tone: .warning)
+        case .allowUnauthenticated:
+            FrolothStatusPill("인증 없음", systemImage: "shield.slash", tone: .danger)
         }
     }
 }
 
-struct RemoteBadge: View {
-    let text: String
-    let systemImage: String
-    let tint: Color
+// MARK: - Probe presentation
 
-    var body: some View {
-        Label(text, systemImage: systemImage)
-            .labelStyle(.titleAndIcon)
-            .font(.caption2.weight(.semibold))
-            .foregroundStyle(tint)
-            .padding(.horizontal, 7)
-            .padding(.vertical, 3)
-            .background(tint.opacity(0.12), in: Capsule())
+enum RemoteProbeSummary {
+    /// `RFB 003.889 · 26ms · Apple ARD`
+    static func line(for result: RFBProbeResult) -> String {
+        "\(result.protocolBanner) · \(result.latencyMilliseconds)ms · \(result.supportsAppleARD ? "Apple ARD" : "ARD 미지원")"
     }
 }
 
-/// Live probe details: RFB banner, offered security types, Apple ARD status, latency.
+/// Live probe details: RFB banner, latency, offered security types, Apple ARD availability.
 struct RemoteProbeResultView: View {
     let result: RFBProbeResult
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
             Label {
-                Text("\(result.protocolBanner) · \(result.latencyMilliseconds) ms")
+                Text(RemoteProbeSummary.line(for: result))
+                    .font(DesignTokens.Typography.captionMono)
             } icon: {
-                Image(systemName: "checkmark.circle.fill").foregroundStyle(.green)
+                Image(systemName: "checkmark.circle.fill")
+                    .foregroundStyle(DesignTokens.Colors.success)
             }
-            Text("Offered: \(RemoteSecurityTypeName.list(result.offeredSecurityTypes))")
-                .foregroundStyle(.secondary)
+            Text("제공 인증: \(RemoteSecurityTypeName.list(result.offeredSecurityTypes))")
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
             Label(
-                result.supportsAppleARD ? "Apple ARD (Type 30) available" : "Apple ARD not offered",
+                result.supportsAppleARD ? "Apple ARD (유형 30) 사용 가능" : "Apple ARD를 제공하지 않음",
                 systemImage: result.supportsAppleARD ? "lock.shield.fill" : "exclamationmark.shield.fill"
             )
-            .foregroundStyle(result.supportsAppleARD ? Color.green : Color.orange)
+            .foregroundStyle(result.supportsAppleARD ? DesignTokens.Colors.success : DesignTokens.Colors.warning)
             if result.allowsUnauthenticated {
-                Label("Server accepts unauthenticated sessions", systemImage: "shield.slash")
-                    .foregroundStyle(.red)
+                Label("인증 없는 연결을 허용하는 Mac입니다", systemImage: "shield.slash")
+                    .foregroundStyle(DesignTokens.Colors.danger)
             }
         }
-        .font(.caption)
+        .font(DesignTokens.Typography.caption)
     }
 }
 
 enum RemoteSecurityTypeName {
     static func name(_ type: UInt8) -> String {
         switch type {
-        case RFBSecurityType.none.rawValue: return "None (1)"
+        case RFBSecurityType.none.rawValue: return "인증 없음 (1)"
         case RFBSecurityType.vncAuthentication.rawValue: return "VNC (2)"
         case RFBSecurityType.appleDH.rawValue: return "Apple ARD (30)"
-        default: return "Type \(type)"
+        default: return "유형 \(type)"
         }
     }
 
     static func list(_ types: [UInt8]) -> String {
-        types.isEmpty ? "none" : types.map(name).joined(separator: ", ")
+        types.isEmpty ? "없음" : types.map(name).joined(separator: ", ")
+    }
+
+    static func ardSummary(_ types: [UInt8]) -> String {
+        types.contains(RFBSecurityType.appleDH.rawValue) ? "Apple ARD" : "ARD 미지원"
     }
 }

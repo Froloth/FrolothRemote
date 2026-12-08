@@ -1,3 +1,4 @@
+import KcSecretDesign
 import KcSecretDomain
 import RFBKit
 import SwiftUI
@@ -14,7 +15,7 @@ struct RemoteHostEditorSheet: View {
         var label: String {
             switch self {
             case .keychain: return "Keychain"
-            case .vault: return "Vault Key"
+            case .vault: return "보관함 항목"
             }
         }
     }
@@ -22,7 +23,10 @@ struct RemoteHostEditorSheet: View {
     @Environment(\.dismiss) private var dismiss
 
     let model: RemoteHostListModel
+    /// Saved profile being edited, or the draft seeded from a paired Mac.
     private let existingProfile: RemoteHostProfile?
+    private let isNew: Bool
+    private let notice: String?
     private let hasStoredPassword: Bool
 
     @State private var name: String
@@ -39,9 +43,11 @@ struct RemoteHostEditorSheet: View {
     @State private var probeState: RemoteProbeState?
     @State private var probeTask: Task<Void, Never>?
 
-    init(model: RemoteHostListModel, profile: RemoteHostProfile?) {
+    init(model: RemoteHostListModel, profile: RemoteHostProfile?, isNew: Bool? = nil, notice: String? = nil) {
         self.model = model
         self.existingProfile = profile
+        self.isNew = isNew ?? (profile == nil)
+        self.notice = notice
         self.hasStoredPassword = profile.map(model.hasStoredCredential) ?? false
         _name = State(initialValue: profile?.name ?? "")
         _host = State(initialValue: profile?.host ?? "")
@@ -76,17 +82,17 @@ struct RemoteHostEditorSheet: View {
         case .none: requested = .none
         }
         guard !trustRequirement.rfbTrustPolicy.permits(requested) else { return nil }
-        return "\(authKind.displayName) is not allowed by \"\(trustRequirement.displayName)\". Choose a matching trust policy."
+        return "‘\(trustRequirement.koreanTitle)’ 정책에서는 \(authKind.koreanTitle)을 사용할 수 없습니다. 맞는 보안 정책을 고르세요."
     }
 
     private var validationMessage: String? {
-        if trimmedHost.isEmpty { return "Enter a host." }
-        if parsedPort == nil { return "Port must be between 1 and 65535." }
+        if trimmedHost.isEmpty { return "주소를 입력하세요." }
+        if parsedPort == nil { return "포트는 1에서 65535 사이여야 합니다." }
         if authKind.requiresUsername, username.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            return "Enter the macOS user name."
+            return "macOS 사용자 이름을 입력하세요."
         }
         if authKind.requiresPassword, credentialSource == .vault, trimmedVaultKey.isEmpty {
-            return "Enter a vault key name."
+            return "보관함 항목 이름을 입력하세요."
         }
         return authConflictMessage
     }
@@ -96,6 +102,13 @@ struct RemoteHostEditorSheet: View {
     var body: some View {
         NavigationStack {
             Form {
+                if let notice {
+                    Section {
+                        Label(notice, systemImage: "info.circle.fill")
+                            .font(DesignTokens.Typography.footnote)
+                            .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    }
+                }
                 connectionSection
                 securitySection
                 authenticationSection
@@ -103,18 +116,18 @@ struct RemoteHostEditorSheet: View {
                 if let message = validationMessage {
                     Section {
                         Label(message, systemImage: "exclamationmark.circle")
-                            .foregroundStyle(.orange)
+                            .foregroundStyle(DesignTokens.Colors.warning)
                     }
                 }
             }
-            .navigationTitle(existingProfile == nil ? "New Mac" : "Edit Mac")
+            .navigationTitle(isNew ? "Mac 추가" : "Mac 편집")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
                 ToolbarItem(placement: .cancellationAction) {
-                    Button("Cancel") { dismiss() }
+                    Button("취소") { dismiss() }
                 }
                 ToolbarItem(placement: .confirmationAction) {
-                    Button("Save", action: save)
+                    Button("저장", action: save)
                         .disabled(validationMessage != nil)
                 }
             }
@@ -123,39 +136,40 @@ struct RemoteHostEditorSheet: View {
     }
 
     private var connectionSection: some View {
-        Section("Connection") {
-            TextField("Name (e.g. Mac Studio)", text: $name)
-            TextField("Host (Tailscale IP or MagicDNS)", text: $host)
+        Section("연결") {
+            TextField("이름 (예: Mac Studio)", text: $name)
+            TextField("주소 (Tailscale IP 또는 MagicDNS)", text: $host)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
                 .keyboardType(.URL)
                 .textContentType(.URL)
-            LabeledContent("Port") {
+            LabeledContent("포트") {
                 TextField("5900", text: $portText)
                     .keyboardType(.numberPad)
                     .multilineTextAlignment(.trailing)
+                    .monospacedDigit()
             }
         }
     }
 
     private var securitySection: some View {
         Section {
-            Toggle("Require Tailscale", isOn: $requireTailscalePeer)
-            Picker("Trust Policy", selection: $trustRequirement) {
+            Toggle("Tailscale 주소만 허용", isOn: $requireTailscalePeer)
+            Picker("보안 정책", selection: $trustRequirement) {
                 ForEach(RemoteTrustRequirement.allCases) { requirement in
-                    Text(requirement.displayName).tag(requirement)
+                    Text(requirement.koreanTitle).tag(requirement)
                 }
             }
         } header: {
-            Text("Security")
+            Text("보안")
         } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(trustRequirement.helperText)
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                Text(trustRequirement.koreanHelper)
                 if requireTailscalePeer && !trimmedHost.isEmpty && !isTailscaleHost {
-                    Text("This host is not a Tailscale address (100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net). Connections will be blocked.")
-                        .foregroundStyle(.red)
+                    Text("Tailscale 주소(100.64.0.0/10, fd7a:115c:a1e0::/48, *.ts.net)가 아니어서 연결이 차단됩니다.")
+                        .foregroundStyle(DesignTokens.Colors.danger)
                 } else if !requireTailscalePeer {
-                    Text("Connections may leave your tailnet. Use only on a network you trust.")
+                    Text("Tailscale 밖으로 연결될 수 있습니다. 신뢰하는 네트워크에서만 사용하세요.")
                 }
             }
         }
@@ -163,21 +177,21 @@ struct RemoteHostEditorSheet: View {
 
     private var authenticationSection: some View {
         Section {
-            Picker("Auth Method", selection: $authKind) {
+            Picker("인증 방식", selection: $authKind) {
                 ForEach(RemoteAuthKind.allCases) { kind in
-                    Text(kind.displayName).tag(kind)
+                    Text(kind.koreanTitle).tag(kind)
                 }
             }
 
             if authKind.requiresUsername {
-                TextField("macOS User Name", text: $username)
+                TextField("macOS 사용자 이름", text: $username)
                     .textInputAutocapitalization(.never)
                     .autocorrectionDisabled()
                     .textContentType(.username)
             }
 
             if authKind.requiresPassword {
-                Picker("Password Source", selection: $credentialSource) {
+                Picker("암호 출처", selection: $credentialSource) {
                     ForEach(CredentialSource.allCases) { source in
                         Text(source.label).tag(source)
                     }
@@ -192,16 +206,16 @@ struct RemoteHostEditorSheet: View {
                 }
             }
         } header: {
-            Text("Authentication")
+            Text("인증")
         } footer: {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(authKind.helperText)
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                Text(authKind.koreanHelper)
                 if authKind.requiresPassword {
                     switch credentialSource {
                     case .keychain:
-                        Text("Stored only in this device's Keychain. Never synced or written to disk in plain text.")
+                        Text("이 기기의 Keychain에만 저장합니다. 동기화하거나 평문으로 기록하지 않습니다.")
                     case .vault:
-                        Text("Read from the unlocked vault when you connect. Strict items ask for Face ID each time.")
+                        Text("연결할 때 열린 보관함에서 읽습니다. 엄격 항목은 매번 Face ID를 요청합니다.")
                     }
                 }
             }
@@ -211,7 +225,7 @@ struct RemoteHostEditorSheet: View {
     private var passwordField: some View {
         HStack {
             Group {
-                let prompt = hasStoredPassword ? "Saved — leave blank to keep" : "Password"
+                let prompt = hasStoredPassword ? "저장됨 · 비워 두면 유지" : "암호"
                 if showPassword {
                     TextField(prompt, text: $password)
                         .textInputAutocapitalization(.never)
@@ -225,10 +239,11 @@ struct RemoteHostEditorSheet: View {
                 showPassword.toggle()
             } label: {
                 Image(systemName: showPassword ? "eye.slash" : "eye")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .frame(minWidth: IOSLayout.minTapTarget, minHeight: IOSLayout.minTapTarget)
             }
             .buttonStyle(.borderless)
-            .accessibilityLabel(showPassword ? "Hide password" : "Show password")
+            .accessibilityLabel(showPassword ? "암호 숨기기" : "암호 보기")
         }
     }
 
@@ -236,7 +251,7 @@ struct RemoteHostEditorSheet: View {
     private var vaultKeyField: some View {
         let candidates = model.vaultKeyCandidates
         HStack {
-            TextField("Vault key name", text: $vaultKeyName)
+            TextField("보관함 항목 이름", text: $vaultKeyName)
                 .textInputAutocapitalization(.never)
                 .autocorrectionDisabled()
             if !candidates.isEmpty {
@@ -247,13 +262,13 @@ struct RemoteHostEditorSheet: View {
                 } label: {
                     Image(systemName: "list.bullet")
                 }
-                .accessibilityLabel("Choose vault key")
+                .accessibilityLabel("보관함 항목 선택")
             }
         }
         if !trimmedVaultKey.isEmpty, !candidates.isEmpty, !candidates.contains(trimmedVaultKey) {
-            Label("No vault item with this name yet.", systemImage: "questionmark.circle")
-                .font(.caption)
-                .foregroundStyle(.orange)
+            Label("이 이름의 보관함 항목이 아직 없습니다.", systemImage: "questionmark.circle")
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(DesignTokens.Colors.warning)
         }
     }
 
@@ -263,7 +278,7 @@ struct RemoteHostEditorSheet: View {
                 runProbe()
             } label: {
                 HStack {
-                    Label("Test Connection (Probe)", systemImage: "antenna.radiowaves.left.and.right")
+                    Label("연결 확인", systemImage: "antenna.radiowaves.left.and.right")
                     Spacer()
                     if probeState == .running {
                         ProgressView()
@@ -275,15 +290,15 @@ struct RemoteHostEditorSheet: View {
             switch probeState {
             case let .succeeded(result):
                 RemoteProbeResultView(result: result)
-            case let .failed(message):
-                Label(message, systemImage: "xmark.octagon.fill")
-                    .font(.caption)
-                    .foregroundStyle(.red)
+            case let .failed(failure):
+                Label(failure.message, systemImage: "xmark.octagon.fill")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.danger)
             case .running, nil:
                 EmptyView()
             }
         } footer: {
-            Text("Reads the RFB banner and offered security types. No credentials are sent.")
+            Text("RFB 배너와 제공 인증 방식만 읽습니다. 자격 증명은 보내지 않습니다.")
         }
     }
 
@@ -330,6 +345,8 @@ struct RemoteHostEditorSheet: View {
             trustRequirement: trustRequirement,
             requireTailscalePeer: requireTailscalePeer,
             vaultKeyName: usesVault ? trimmedVaultKey : nil,
+            pairedDeviceID: existingProfile?.pairedDeviceID,
+            screenSharingEnabled: existingProfile?.screenSharingEnabled,
             lastConnectedAt: existingProfile?.lastConnectedAt,
             lastProbeBanner: probeBanner,
             lastProbeSecurityTypes: probeTypes

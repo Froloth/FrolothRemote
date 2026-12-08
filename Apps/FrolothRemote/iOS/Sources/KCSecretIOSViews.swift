@@ -1,4 +1,5 @@
 import KcSecretAppCore
+import KcSecretDesign
 import KcSecretDomain
 import KcSecretProtocol
 import SwiftUI
@@ -14,9 +15,9 @@ private extension StatusKind {
 
     var tint: Color {
         switch self {
-        case .info: .indigo
-        case .success: .green
-        case .error: .red
+        case .info: DesignTokens.Colors.accent
+        case .success: DesignTokens.Colors.success
+        case .error: DesignTokens.Colors.danger
         }
     }
 }
@@ -37,45 +38,77 @@ struct StatusBannerView: View {
     }
 
     var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Label(text, systemImage: kind.systemImage)
-                .font(.footnote)
-                .fixedSize(horizontal: false, vertical: true)
+        HStack(alignment: .top, spacing: DesignTokens.Spacing.rowGap) {
+            Label {
+                Text(text)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+            } icon: {
+                Image(systemName: kind.systemImage)
+                    .foregroundStyle(kind.tint)
+            }
+            .font(DesignTokens.Typography.footnote)
+            .fixedSize(horizontal: false, vertical: true)
 
-            Spacer(minLength: 4)
+            Spacer(minLength: DesignTokens.Spacing.xs)
 
             if let onDismiss {
                 Button(action: onDismiss) {
-                    Image(systemName: "xmark").padding(4)
+                    Image(systemName: "xmark")
+                        .frame(minWidth: IOSLayout.minTapTarget, minHeight: IOSLayout.minTapTarget)
                 }
                 .buttonStyle(.borderless)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .accessibilityLabel("알림 닫기")
             }
         }
-        .padding(12)
-        .background(kind.tint.opacity(0.12), in: RoundedRectangle(cornerRadius: 12))
+        .padding(.leading, DesignTokens.Spacing.md)
+        .padding(.vertical, onDismiss == nil ? DesignTokens.Spacing.md : DesignTokens.Spacing.xs)
+        .padding(.trailing, onDismiss == nil ? DesignTokens.Spacing.md : DesignTokens.Spacing.xs)
+        .background(
+            DesignTokens.Colors.surfaceElevated,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(kind.tint, lineWidth: IOSLayout.cardBorderWidth)
+        )
+        .designMotion(trigger: text)
     }
 }
 
+/// Locked state: biometric unlock gate in front of every tab.
 struct LockScreenView: View {
     let model: KCSecretIOSAppModel
+    @ScaledMetric(relativeTo: .largeTitle) private var brandIconSize: CGFloat = 96
 
     var body: some View {
         let unlocking = model.core.vault.lockState == .unlocking
-        VStack(spacing: 22) {
+        VStack(spacing: DesignTokens.Spacing.lg) {
             Spacer()
 
             Image("BrandIcon")
                 .resizable()
-                .frame(width: 96, height: 96)
-                .clipShape(RoundedRectangle(cornerRadius: 22))
-                .shadow(color: .indigo.opacity(0.25), radius: 14, y: 6)
+                .aspectRatio(1, contentMode: .fit)
+                .frame(width: brandIconSize)
+                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.sheet, style: .continuous))
+                .overlay(
+                    RoundedRectangle(cornerRadius: DesignTokens.Radius.sheet, style: .continuous)
+                        .strokeBorder(DesignTokens.Colors.border, lineWidth: IOSLayout.cardBorderWidth)
+                )
+                .accessibilityHidden(true)
+
+            FrolothStatusPill(
+                model.pendingApprovalPromptFromPush ? "승인 요청 대기" : "잠김",
+                systemImage: model.pendingApprovalPromptFromPush ? "bell.badge.fill" : "lock.fill",
+                tone: model.pendingApprovalPromptFromPush ? .warning : .neutral
+            )
 
             Text(model.pendingApprovalPromptFromPush ? "승인 요청 도착" : "FrolothRemote")
-                .font(.largeTitle.bold())
+                .font(DesignTokens.Typography.display.bold())
+                .foregroundStyle(DesignTokens.Colors.textPrimary)
             Text("Face ID 또는 기기 암호로 보관함 잠금을 해제하세요.")
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .font(DesignTokens.Typography.subheadline)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .multilineTextAlignment(.center)
 
             if let error = model.unlockError {
@@ -86,23 +119,29 @@ struct LockScreenView: View {
                 Task { await model.unlock() }
             } label: {
                 if unlocking {
-                    ProgressView("인증 중")
+                    HStack(spacing: DesignTokens.Spacing.sm) {
+                        ProgressView()
+                        Text("인증 중…")
+                    }
+                    .frame(maxWidth: .infinity, minHeight: IOSLayout.minTapTarget)
                 } else {
-                    Label(model.unlockError == nil ? "잠금 해제" : "다시 시도", systemImage: "faceid")
+                    FrolothActionLabel(model.unlockError == nil ? "잠금 해제" : "다시 시도", systemImage: "faceid")
                 }
             }
-            .buttonStyle(.borderedProminent)
-            .tint(.indigo)
+            .frolothPrimaryAction()
             .controlSize(.large)
             .disabled(unlocking)
+            .frame(maxWidth: IOSLayout.popoverWidth)
 
             Spacer()
 
             Text("v\(model.appVersionDisplay)")
-                .font(.caption2.monospaced())
-                .foregroundStyle(.tertiary)
+                .font(DesignTokens.Typography.caption2Mono)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
         }
-        .padding(24)
+        .padding(DesignTokens.Spacing.xl)
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .frolothCanvas()
         .task { await model.unlock() }
     }
 }
@@ -255,14 +294,14 @@ struct IOSVaultView: View {
                         sheet = .detail(record)
                     } label: {
                         VStack(alignment: .leading, spacing: 4) {
-                            Text(record.title).font(.headline).foregroundStyle(.primary)
+                            Text(record.title).font(DesignTokens.Typography.headline).foregroundStyle(DesignTokens.Colors.textPrimary)
                             if let key = record.envKey, !key.isEmpty, key != record.title {
-                                Text(key).font(.caption.monospaced()).foregroundStyle(.secondary)
+                                Text(key).font(DesignTokens.Typography.captionMono).foregroundStyle(DesignTokens.Colors.textSecondary)
                             }
                             if let domain = record.domain, !domain.isEmpty {
-                                Label(domain, systemImage: "globe").font(.caption).foregroundStyle(.secondary)
+                                Label(domain, systemImage: "globe").font(DesignTokens.Typography.caption).foregroundStyle(DesignTokens.Colors.textSecondary)
                             }
-                            Text(record.maskedPreview).font(.caption.monospaced()).foregroundStyle(.secondary)
+                            Text(record.maskedPreview).font(DesignTokens.Typography.captionMono).foregroundStyle(DesignTokens.Colors.textSecondary)
                         }
                         .frame(maxWidth: .infinity, alignment: .leading)
                         .contentShape(Rectangle())
@@ -298,7 +337,7 @@ struct IOSVaultView: View {
         Button(action: action) {
             if selected { Label(title, systemImage: "checkmark") } else { Text(title) }
         }
-        .font(.caption)
+        .font(DesignTokens.Typography.caption)
         .buttonStyle(.bordered)
     }
 
@@ -412,7 +451,7 @@ struct SecretDetailView: View {
         Section("값") {
             if let revealedValue {
                 Text(revealedValue)
-                    .font(.callout.monospaced())
+                    .font(DesignTokens.Typography.metricMono)
                     .privacySensitive()
                 Button { hideValue() } label: { Label("값 숨기기", systemImage: "eye.slash") }
             } else if currentRecord != nil {
@@ -428,7 +467,7 @@ struct SecretDetailView: View {
                 .disabled(valueTask != nil)
             } else if revealedValue == nil {
                 Text("이 항목의 값을 더 이상 사용할 수 없습니다.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
             }
             if valueTask != nil { ProgressView("값 확인 중") }
             if copied { Label("값을 복사했습니다.", systemImage: "checkmark.circle") }
@@ -457,7 +496,7 @@ struct SecretDetailView: View {
         if currentRecord != nil {
             Section("1회 공유 봉투") {
                 Label("암호화된 값을 보낼 공유 호스트 또는 릴레이 연결이 필요합니다.", systemImage: "envelope")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
             }
 
             Section {
@@ -698,8 +737,8 @@ struct WebCredentialRegistrationSheet: View {
 
                         if let normalized = normalizedDomainPreview {
                             Label(normalized, systemImage: "checkmark.circle.fill")
-                                .font(.caption)
-                                .foregroundStyle(.green)
+                                .font(DesignTokens.Typography.caption)
+                                .foregroundStyle(DesignTokens.Colors.success)
                         }
                     }
 
@@ -808,8 +847,8 @@ struct ApprovalInboxView: View {
 
                 if !model.cloudKitSyncEnabled {
                     Section {
-                        Label("CloudKit 자동 동기화 꺼짐", systemImage: "icloud.slash")
-                        Button("Mac 연결 설정 열기") { model.selectedTab = .pairing }
+                        Label("iCloud 자동 동기화 꺼짐", systemImage: "icloud.slash")
+                        Button("내 Mac에서 동기화 켜기") { model.selectedTab = .macs }
                     }
                 }
 
@@ -941,26 +980,26 @@ private struct IncomingApprovalCard: View {
             if !expired {
                 VStack(alignment: .leading, spacing: 8) {
                     Label(presentation.actionTitle, systemImage: presentation.systemImage)
-                        .font(.headline)
+                        .font(DesignTokens.Typography.headline)
                         .foregroundStyle(request.isPermanentLease ? .red : .primary)
                     if !presentation.targetSummary.isEmpty {
-                        Text(presentation.targetSummary).font(.subheadline)
+                        Text(presentation.targetSummary).font(DesignTokens.Typography.subheadline)
                     }
                     if let reason = request.reason, !reason.isEmpty, reason != request.commandSummary {
                         Text(reason)
-                            .font(.caption)
-                            .foregroundStyle(.secondary)
+                            .font(DesignTokens.Typography.caption)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
                     }
                     LabeledContent("요청 기기", value: presentation.requesterLabel)
-                        .font(.caption)
+                        .font(DesignTokens.Typography.caption)
                     if let caller = request.callerProcess {
-                        LabeledContent("요청 앱", value: caller).font(.caption)
+                        LabeledContent("요청 앱", value: caller).font(DesignTokens.Typography.caption)
                     }
                     if let directory = request.workingDirectory {
-                        LabeledContent("작업 경로", value: directory).font(.caption)
+                        LabeledContent("작업 경로", value: directory).font(DesignTokens.Typography.caption)
                     }
                     if let blockReason {
-                        Label(blockReason, systemImage: "lock").font(.footnote)
+                        Label(blockReason, systemImage: "lock").font(DesignTokens.Typography.footnote)
                     }
                     switch item.submissionState {
                     case .idle: EmptyView()
@@ -1044,11 +1083,11 @@ private struct IncomingApprovalCard: View {
     }
 }
 
-struct PairingSettingsView: View {
+/// Device, iCloud, Apple Watch, and notification settings (opened from `내 Mac` › 설정).
+struct IOSDeviceSettingsView: View {
     @Bindable var model: KCSecretIOSAppModel
-    @State private var showingScanner = false
+    @Environment(\.dismiss) private var dismiss
     @State private var showingHelp = false
-    @State private var showingManual = false
     @State private var confirmingDisconnect = false
 
     var body: some View {
@@ -1060,9 +1099,20 @@ struct PairingSettingsView: View {
                     StatusBannerView(status, onDismiss: model.core.status.dismiss)
                 }
 
-                Section {
-                    DisclosureGroup("수동 연결 · QR 페어링 (선택)", isExpanded: $showingManual) {
-                        manualPairing
+                if let name = model.pairedMacName {
+                    Section("수동 QR 연결") {
+                        LabeledContent("Mac", value: name)
+                        if let host = model.pairedHostDNS, !host.isEmpty {
+                            LabeledContent("주소") {
+                                Text(host).font(DesignTokens.Typography.captionMono)
+                            }
+                        }
+                        if let date = model.pairedAt {
+                            LabeledContent("연결 시각") {
+                                Text(date.formatted(date: .abbreviated, time: .shortened)).monospacedDigit()
+                            }
+                        }
+                        Button("수동 연결 삭제", role: .destructive) { confirmingDisconnect = true }
                     }
                 }
 
@@ -1085,44 +1135,44 @@ struct PairingSettingsView: View {
                 Section {
                     DisclosureGroup("기기 및 알림 정보") {
                         LabeledContent("기기 이름", value: model.deviceName)
-                        LabeledContent("기기 ID", value: String(model.deviceID.uuidString.prefix(8)))
-                        LabeledContent("공개 키 지문", value: model.publicKeyFingerprint)
-                            .font(.caption.monospaced())
+                        LabeledContent("기기 ID") {
+                            Text(String(model.deviceID.uuidString.prefix(8))).font(DesignTokens.Typography.captionMono)
+                        }
+                        LabeledContent("공개 키 지문") {
+                            Text(model.publicKeyFingerprint).font(DesignTokens.Typography.captionMono)
+                        }
+                        Button("공개 키 복사", action: model.copyPublicKey)
                         LabeledContent("푸시 알림 권한", value: model.pushAuthorizationStatus)
                         LabeledContent("APNs 상태", value: model.apnsRegistrationStatus)
                         Button("푸시 알림 다시 등록") {
                             model.configurePushNotifications(promptUser: true)
                         }
-                        LabeledContent("앱 버전", value: "v\(model.appVersionDisplay)")
+                        LabeledContent("앱 버전") {
+                            Text("v\(model.appVersionDisplay)").font(DesignTokens.Typography.captionMono)
+                        }
                     }
                 }
             }
-            .navigationTitle("Mac 연결")
+            .scrollContentBackground(.hidden)
+            .frolothCanvas()
+            .navigationTitle("설정")
+            .navigationBarTitleDisplayMode(.inline)
             .toolbar {
-                ToolbarItem(placement: .topBarTrailing) {
+                ToolbarItem(placement: .cancellationAction) {
                     Button { showingHelp = true } label: {
                         Label("연결 도움말", systemImage: "questionmark.circle")
                     }
                 }
-            }
-            .onChange(of: model.parsedInvite, initial: true) { _, invite in
-                if invite != nil { showingManual = true }
-            }
-            .onChange(of: model.pairingErrorMessage, initial: true) { _, error in
-                if error != nil { showingManual = true }
-            }
-            .sheet(isPresented: $showingScanner) {
-                QRCodeScannerSheet(
-                    onScanned: { model.applyPairingLink($0) },
-                    onPasteFromClipboard: { model.pastePairingLinkFromClipboard() }
-                )
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("닫기") { dismiss() }
+                }
             }
             .sheet(isPresented: $showingHelp) { IOSPairingHelpSheetView() }
-            .alert("수동 연결 정보를 삭제할까요?", isPresented: $confirmingDisconnect) {
+            .alert("수동 연결을 삭제할까요?", isPresented: $confirmingDisconnect) {
                 Button("삭제", role: .destructive, action: model.disconnectPairedMac)
                 Button("취소", role: .cancel) {}
             } message: {
-                Text("이 기기에 저장된 ‘\(model.pairedMacName ?? "Mac")’의 수동 연결 정보를 삭제합니다.")
+                Text("이 기기에 저장된 ‘\(model.pairedMacName ?? "Mac")’의 수동 연결 기록을 삭제합니다. 내 Mac 카드는 그대로 남습니다.")
             }
         }
     }
@@ -1134,7 +1184,9 @@ struct PairingSettingsView: View {
                 isOn: $model.cloudKitSyncEnabled
             )
             LabeledContent("등록 기기", value: registeredDevices)
-            LabeledContent("마지막 동기화 시각", value: lastSyncTime)
+            LabeledContent("최근 동기화") {
+                Text(lastSyncTime).monospacedDigit()
+            }
             if case .failed(let reason) = model.core.sync.phase, model.cloudKitSyncEnabled {
                 StatusBannerView(kind: .error, text: reason)
             }
@@ -1143,7 +1195,7 @@ struct PairingSettingsView: View {
                 Task { await model.sync(.userInitiated) }
             } label: {
                 if model.core.sync.phase == .syncing {
-                    ProgressView("동기화 중")
+                    ProgressView("동기화 중…")
                 } else {
                     Label("지금 동기화", systemImage: "arrow.clockwise")
                 }
@@ -1153,20 +1205,23 @@ struct PairingSettingsView: View {
             Button {
                 Task {
                     let result = await model.refreshApprovals(manual: true)
-                    if result != .failed, model.cloudKitSyncEnabled { model.selectedTab = .approvals }
+                    if result != .failed, model.cloudKitSyncEnabled {
+                        model.selectedTab = .approvals
+                        dismiss()
+                    }
                 }
             } label: {
                 if model.core.inbox.isRefreshing {
-                    ProgressView("대기 요청 확인 중")
+                    ProgressView("대기 요청 확인 중…")
                 } else {
                     Label("대기 요청 확인", systemImage: "checkmark.shield")
                 }
             }
             .disabled(!model.cloudKitSyncEnabled || model.core.inbox.isRefreshing)
         } header: {
-            Text("Apple 계정 · CloudKit")
+            Text("Apple 계정 · iCloud")
         } footer: {
-            Text("Mac과 iPhone에서 같은 Apple 계정으로 iCloud에 로그인하세요.")
+            Text("Mac과 이 기기에서 같은 Apple 계정으로 iCloud에 로그인하세요.")
         }
     }
 
@@ -1177,70 +1232,5 @@ struct PairingSettingsView: View {
 
     private var lastSyncTime: String {
         model.core.sync.lastCompletedAt?.formatted(date: .abbreviated, time: .shortened) ?? "기록 없음"
-    }
-
-    @ViewBuilder
-    private var manualPairing: some View {
-        if let sas = model.pairingSASCode, let invite = model.parsedInvite {
-            VStack(alignment: .leading, spacing: 8) {
-                LabeledContent("대상 Mac", value: invite.hostDisplayName)
-                Text("Mac 화면의 코드와 대조하세요.").font(.footnote)
-                Text(sas).font(.largeTitle.monospacedDigit().bold())
-                LabeledContent("만료 시각", value: invite.expiresAt.formatted(date: .omitted, time: .standard))
-                    .font(.caption)
-                Button {
-                    Task { await model.confirmPairing() }
-                } label: {
-                    if model.isConfirmingPairing {
-                        ProgressView("본인 인증 중")
-                    } else {
-                        Label("코드 일치 · 확인", systemImage: "checkmark.shield")
-                    }
-                }
-                .buttonStyle(.borderedProminent)
-                .disabled(model.isConfirmingPairing)
-                Button("취소", role: .cancel, action: model.clearPairingDraft)
-                    .buttonStyle(.bordered)
-            }
-        }
-
-        if let name = model.pairedMacName {
-            LabeledContent("저장된 수동 연결", value: name)
-            if let host = model.pairedHostDNS, !host.isEmpty {
-                LabeledContent("호스트", value: host)
-            }
-            if let date = model.pairedAt {
-                LabeledContent("저장 시각", value: date.formatted(date: .abbreviated, time: .shortened))
-            }
-            Button("수동 연결 정보 삭제", role: .destructive) { confirmingDisconnect = true }
-        }
-
-        Button { showingScanner = true } label: {
-            Label("QR 코드 스캔", systemImage: "qrcode.viewfinder")
-        }
-        .disabled(model.isConfirmingPairing)
-
-        Button(action: model.pastePairingLinkFromClipboard) {
-            Label("붙여넣기", systemImage: "doc.on.clipboard")
-        }
-        .disabled(model.isConfirmingPairing)
-
-        TextField("Mac 초대 링크", text: $model.pairingLinkInput)
-            .textInputAutocapitalization(.never)
-            .autocorrectionDisabled()
-            .disabled(model.isConfirmingPairing)
-        Button("6자리 코드 확인") { model.applyPairingLink(model.pairingLinkInput) }
-            .disabled(model.pairingLinkInput.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
-                      || model.isConfirmingPairing)
-
-        Button("Mac에 등록할 공개 키 복사", action: model.copyPublicKey)
-
-        if let error = model.pairingErrorMessage {
-            StatusBannerView(kind: .error, text: error)
-        }
-
-        Text("Swiftail로 수동 연결할 때는 Mac에서 Swiftail을 시작한 뒤 초대를 생성하세요.")
-            .font(.footnote)
-            .foregroundStyle(.secondary)
     }
 }

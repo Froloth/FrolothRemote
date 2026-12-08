@@ -1,15 +1,77 @@
 import Foundation
 import KcSecretAppCore
+import KcSecretCrypto
 import KcSecretDomain
+import KcSecretProtocol
 import KcSecretStorage
+import KcSecretDesign
 import Observation
 import RFBKit
+
+/// Why a credential-free probe failed, used to pick the recovery path on a Mac card.
+enum RemoteProbeFailureKind: Equatable {
+    /// The host answered but refused the RFB port: Screen Sharing is most likely off.
+    case screenSharingOff
+    /// No answer within the timeout: the Mac is asleep, offline, or not on the tailnet.
+    case unreachable
+    /// Anything else (protocol mismatch, server rejection).
+    case other
+}
+
+struct RemoteProbeFailure: Equatable {
+    let kind: RemoteProbeFailureKind
+    let message: String
+}
 
 /// Live state of a credential-free `RFBServerProbe` run.
 enum RemoteProbeState: Equatable {
     case running
     case succeeded(RFBProbeResult)
-    case failed(String)
+    case failed(RemoteProbeFailure)
+}
+
+/// Card-level status of one Mac, derived from paired metadata and the latest probe.
+enum MacConnectionStatus: Equatable {
+    case hostUnresolved
+    case tailscaleBlocked
+    case notChecked
+    case probing
+    case reachable(RFBProbeResult?)
+    case screenSharingOff
+    case offline(String)
+
+    var pillTitle: String {
+        switch self {
+        case .hostUnresolved: return "주소 미확인"
+        case .tailscaleBlocked: return "Tailscale 아님 · 차단"
+        case .notChecked: return "확인 전"
+        case .probing: return "연결 확인 중…"
+        case .reachable: return "연결됨"
+        case .screenSharingOff: return "화면 공유 꺼짐"
+        case .offline: return "오프라인"
+        }
+    }
+
+    var pillSymbol: String {
+        switch self {
+        case .hostUnresolved: return "questionmark.diamond"
+        case .tailscaleBlocked: return "network.slash"
+        case .notChecked: return "questionmark.circle"
+        case .probing: return "arrow.triangle.2.circlepath"
+        case .reachable: return "checkmark.circle.fill"
+        case .screenSharingOff: return "exclamationmark.triangle.fill"
+        case .offline: return "wifi.slash"
+        }
+    }
+
+    var tone: FrolothStatusTone {
+        switch self {
+        case .reachable: return .success
+        case .screenSharingOff, .hostUnresolved: return .warning
+        case .offline, .tailscaleBlocked: return .danger
+        case .notChecked, .probing: return .neutral
+        }
+    }
 }
 
 /// How the editor wants the Keychain credential of a profile to change on save.
@@ -30,16 +92,16 @@ enum RemoteCredentialError: LocalizedError, Equatable {
     var errorDescription: String? {
         switch self {
         case let .vaultLocked(name):
-            return "Unlock the vault to use the bound key \"\(name)\"."
+            return "보관함 잠금을 해제해야 연결된 항목 ‘\(name)’을 사용할 수 있습니다."
         case let .vaultKeyNotFound(name):
-            return "No vault item named \"\(name)\" was found."
+            return "보관함에서 ‘\(name)’ 항목을 찾지 못했습니다."
         case .missingPassword:
-            return "No password is stored in the Keychain for this Mac. Edit the host to add one."
+            return "이 Mac의 암호가 저장되어 있지 않습니다. 편집에서 암호를 추가하세요."
         }
     }
 }
 
-/// View model for the Remote Control tab.
+/// View model behind the `내 Mac` hub (paired Macs + manual hosts + remote control).
 ///
 /// Non-secret profiles persist through `RemoteHostRegistry` (with a read-only fallback to the
 /// legacy PadVNC `hosts.json`). Passwords go only to `KeychainRemoteCredentialStore`, or are
@@ -53,6 +115,7 @@ final class RemoteHostListModel {
     var lastErrorMessage: String?
 
     @ObservationIgnored let registry: RemoteHostRegistry
+    @ObservationIgnored private var probeTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored let vault: VaultSession?
 
     init(vault: VaultSession?, registry: RemoteHostRegistry? = nil) {
@@ -88,6 +151,57 @@ final class RemoteHostListModel {
 
     func hasStoredCredential(_ profile: RemoteHostProfile) -> Bool {
         storedCredentialIDs.contains(profile.id)
+    }
+
+    /// `true` when a session can obtain a password without asking the user to edit the host.
+    func hasUsableCredential(_ profile: RemoteHostProfile) -> Bool {
+        guard profile.authKind.requiresPassword else { return true }
+        if let key = profile.vaultKeyName?.trimmingCharacters(in: .whitespacesAndNewlines), !key.isEmpty {
+            return true
+        }
+        return hasStoredCredential(profile)
+    }
+
+    func status(for profile: RemoteHostProfile) -> MacConnectionStatus {
+        if profile.requireTailscalePeer && !profile.isTailscaleHost {
+            return .tailscaleBlocked
+        }
+        switch probeStates[profile.id] {
+        case .running:
+            return .probing
+        case let .succeeded(result):
+            return .reachable(result)
+        case let .failed(failure):
+            return failure.kind == .screenSharingOff ? .screenSharingOff : .offline(failure.message)
+        case nil:
+            if profile.screenSharingEnabled == false { return .screenSharingOff }
+            return .notChecked
+        }
+    }
+
+    // MARK: Paired Mac reconciliation
+
+    /// Projects paired Mac descriptors into saved hosts, keeping passwords, vault bindings, and trust policies.
+    func reconcile(pairedDevices: [DeviceKeyDescriptor]) {
+        do {
+            try PairedMacProfileReconciler.reconcile(discoveredDevices: pairedDevices, registry: registry)
+            reload()
+        } catch {
+            lastErrorMessage = Self.describe(error)
+        }
+    }
+
+    /// Adds or refreshes the host advertised by a confirmed manual invite.
+    @discardableResult
+    func reconcile(invite: PairingInvitePayload) -> RemoteHostProfile? {
+        do {
+            let profile = try PairedMacProfileReconciler.reconcileManualInvite(invite, registry: registry)
+            reload()
+            return profile
+        } catch {
+            lastErrorMessage = Self.describe(error)
+            return nil
+        }
     }
 
     /// Vault items the editor can bind to (only populated while the vault is unlocked).
@@ -140,10 +254,26 @@ final class RemoteHostListModel {
 
     // MARK: Probe
 
+    /// Starts a cancellable probe (`연결 확인`). A second tap restarts it.
+    func startProbe(_ profile: RemoteHostProfile) {
+        probeTasks[profile.id]?.cancel()
+        probeTasks[profile.id] = Task { [weak self] in
+            await self?.probe(profile)
+            self?.probeTasks[profile.id] = nil
+        }
+    }
+
+    func cancelProbe(_ id: UUID) {
+        probeTasks[id]?.cancel()
+        probeTasks[id] = nil
+        probeStates[id] = nil
+    }
+
     /// Runs a credential-free probe for a saved profile and records banner + security types.
     func probe(_ profile: RemoteHostProfile) async {
         probeStates[profile.id] = .running
         let state = await Self.runProbe(host: profile.host, port: profile.port)
+        guard !Task.isCancelled else { return }
         probeStates[profile.id] = state
         if case let .succeeded(result) = state {
             do {
@@ -162,12 +292,40 @@ final class RemoteHostListModel {
     /// Probes an arbitrary endpoint (editor draft). Never sends credentials.
     static func runProbe(host: String, port: UInt16) async -> RemoteProbeState {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return .failed("Enter a host first.") }
+        guard !trimmed.isEmpty else {
+            return .failed(RemoteProbeFailure(kind: .other, message: "주소를 먼저 입력하세요."))
+        }
         do {
             return .succeeded(try await RFBServerProbe.probe(host: trimmed, port: port))
         } catch {
-            return .failed(describe(error))
+            return .failed(classify(error, port: port))
         }
+    }
+
+    /// Maps RFBKit / Network errors onto a Korean message plus a recovery category.
+    static func classify(_ error: any Error, port: UInt16) -> RemoteProbeFailure {
+        let raw = describe(error).lowercased()
+        if let rfb = error as? RFBError {
+            switch rfb {
+            case .connectionTimeout:
+                return RemoteProbeFailure(kind: .unreachable, message: "응답이 없습니다. Mac이 잠자기 상태이거나 같은 Tailscale 네트워크에 없습니다.")
+            case .serverRejected:
+                return RemoteProbeFailure(kind: .other, message: "Mac이 연결을 거부했습니다.")
+            case .unsupportedProtocolVersion, .invalidProtocolVersion:
+                return RemoteProbeFailure(kind: .other, message: "포트 \(port)에서 화면 공유가 아닌 서비스가 응답했습니다.")
+            case .connectionClosed, .unexpectedEOF:
+                return RemoteProbeFailure(kind: .screenSharingOff, message: "Mac이 화면 공유 연결을 닫았습니다.")
+            default:
+                break
+            }
+        }
+        if raw.contains("refused") || raw.contains("econnrefused") {
+            return RemoteProbeFailure(kind: .screenSharingOff, message: "포트 \(port)이 닫혀 있습니다. Mac에서 화면 공유가 꺼져 있습니다.")
+        }
+        if raw.contains("timed out") || raw.contains("timeout") || raw.contains("unreachable") || raw.contains("no route") {
+            return RemoteProbeFailure(kind: .unreachable, message: "응답이 없습니다. Mac이 잠자기 상태이거나 같은 Tailscale 네트워크에 없습니다.")
+        }
+        return RemoteProbeFailure(kind: .other, message: "연결 확인에 실패했습니다. \(describe(error))")
     }
 
     // MARK: Credentials
@@ -189,7 +347,7 @@ final class RemoteHostListModel {
         return password
     }
 
-    private static func describe(_ error: any Error) -> String {
+    static func describe(_ error: any Error) -> String {
         if let error = error as? LocalizedError, let description = error.errorDescription {
             return description
         }

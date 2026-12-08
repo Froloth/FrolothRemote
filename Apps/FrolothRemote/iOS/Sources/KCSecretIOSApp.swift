@@ -14,11 +14,50 @@ import UniformTypeIdentifiers
 import UserNotifications
 import WatchConnectivity
 
-enum IOSAppTab: Int, Hashable {
-    case vault
+enum IOSAppTab: Int, Hashable, CaseIterable, Identifiable {
+    case macs
     case approvals
-    case pairing
-    case remoteControl
+    case vault
+
+    var id: Int { rawValue }
+
+    var title: String {
+        switch self {
+        case .macs: "내 Mac"
+        case .approvals: "승인"
+        case .vault: "보관함"
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .macs: "desktopcomputer"
+        case .approvals: "checkmark.shield"
+        case .vault: "key.fill"
+        }
+    }
+
+    /// `⌘1`, `⌘2`, `⌘3` on a hardware keyboard.
+    var shortcutKey: KeyEquivalent {
+        switch self {
+        case .macs: "1"
+        case .approvals: "2"
+        case .vault: "3"
+        }
+    }
+}
+
+/// One Mac on the `내 Mac` hub: a saved host profile, a paired device descriptor, or both.
+struct PairedMacEntry: Identifiable, Equatable {
+    let id: UUID
+    let profile: RemoteHostProfile?
+    let device: DeviceKeyDescriptor?
+
+    var title: String {
+        profile?.displayTitle ?? device?.deviceName ?? "Mac"
+    }
+
+    var isPaired: Bool { device != nil || profile?.pairedDeviceID != nil }
 }
 
 private enum IOSPresenceError: LocalizedError {
@@ -250,6 +289,7 @@ final class KCSecretIOSAppModel {
         static let pairedMacName = "kc_secret.ios.paired_mac_name"
         static let pairedHostDNS = "kc_secret.ios.paired_host_dns"
         static let pairedAt = "kc_secret.ios.paired_at"
+        static let pairedMacDescriptors = "kc_secret.ios.paired_mac_descriptors"
     }
 
     let core: AppCore
@@ -257,7 +297,15 @@ final class KCSecretIOSAppModel {
     let deviceName: String
     let approvalDeviceClass: AppleDeviceClass
     let watchSupported = WCSession.isSupported()
-    var selectedTab: IOSAppTab = .vault
+    var selectedTab: IOSAppTab = .macs
+    /// Mac highlighted in the iPad sidebar / detail column.
+    var selectedMacID: UUID?
+    /// Presents the `+ Mac 연결` QR · SAS panel (sheet on compact, popover on regular width).
+    var isPresentingMacConnect = false
+    let remoteHosts: RemoteHostListModel
+    /// Paired Macs from the last CloudKit discovery (cached so the hub fills in before sync finishes).
+    private(set) var pairedMacDevices: [DeviceKeyDescriptor] = []
+    @ObservationIgnored private var lastReconciledMacs: [DeviceKeyDescriptor]?
     private(set) var unlockError: String?
     var pairingLinkInput = ""
     private(set) var pairingSASCode: String?
@@ -327,12 +375,17 @@ final class KCSecretIOSAppModel {
             companion: companion
         )
         self.core = core
+        self.remoteHosts = RemoteHostListModel(vault: core.vault)
         companionListener = Task { await core.listenToCompanion() }
 
         if let savedMac = defaults.string(forKey: DefaultsKey.pairedMacName), !savedMac.isEmpty {
             pairedMacName = savedMac
             pairedHostDNS = defaults.string(forKey: DefaultsKey.pairedHostDNS)
             pairedAt = defaults.object(forKey: DefaultsKey.pairedAt) as? Date
+        }
+        if let data = defaults.data(forKey: DefaultsKey.pairedMacDescriptors),
+           let cached = try? JSONDecoder().decode([DeviceKeyDescriptor].self, from: data) {
+            pairedMacDevices = cached
         }
         apnsRegistrationStatus = KCSecretIOSAppDelegate.cachedAPNSStatus ?? apnsRegistrationStatus
         Self.shared = self
@@ -372,7 +425,80 @@ final class KCSecretIOSAppModel {
         return short
     }
 
+    // MARK: 내 Mac
+
+    /// Saved hosts first (sorted by name), then paired Macs that have not published a routable host yet.
+    var macEntries: [PairedMacEntry] {
+        let profiles = remoteHosts.profiles
+        let linkedIDs = Set(profiles.compactMap(\.pairedDeviceID))
+        var entries = profiles.map { profile in
+            PairedMacEntry(
+                id: profile.id,
+                profile: profile,
+                device: profile.pairedDeviceID.flatMap { id in pairedMacDevices.first { $0.deviceID == id } }
+            )
+        }
+        for device in pairedMacDevices where !linkedIDs.contains(device.deviceID) {
+            entries.append(PairedMacEntry(id: device.deviceID, profile: nil, device: device))
+        }
+        return entries
+    }
+
+    /// Reconciles paired Mac descriptors into `RemoteHostRegistry` whenever trusted devices change.
+    func reconcilePairedMacs(_ devices: [DeviceKeyDescriptor]) {
+        let macs = devices.filter(PairedMacProfileReconciler.isPairedMac)
+        // Skip redundant registry writes when several sync paths report the same device set.
+        guard macs != lastReconciledMacs else { return }
+        lastReconciledMacs = macs
+        if macs != pairedMacDevices {
+            pairedMacDevices = macs
+            if let data = try? JSONEncoder().encode(macs) {
+                defaults.set(data, forKey: DefaultsKey.pairedMacDescriptors)
+            }
+        }
+        remoteHosts.reconcile(pairedDevices: macs)
+        if selectedMacID == nil || !macEntries.contains(where: { $0.id == selectedMacID }) {
+            selectedMacID = macEntries.first?.id
+        }
+    }
+
+    /// Picks up devices discovered by any sync (launch, push, foreground, manual).
+    func reconcileFromLastSync() {
+        guard let outcome = core.sync.lastOutcome, !outcome.skippedBecauseDisabled else { return }
+        reconcilePairedMacs(outcome.discoveredDevices)
+    }
+
+    /// `⌘R`: refreshes whatever the current section shows.
+    func refreshCurrentSection() async {
+        guard core.vault.isUnlocked else { return }
+        switch selectedTab {
+        case .macs:
+            for profile in remoteHosts.profiles where !(profile.requireTailscalePeer && !profile.isTailscaleHost) {
+                remoteHosts.startProbe(profile)
+            }
+            _ = await sync(.userInitiated)
+        case .approvals:
+            _ = await refreshApprovals(manual: true)
+        case .vault:
+            core.vault.reload()
+            _ = await sync(.userInitiated)
+        }
+    }
+
+    /// First pending Mac vault unlock request raised by `profile`'s paired Mac, if any.
+    func pendingUnlockRequest(for entry: PairedMacEntry) -> InboxItem? {
+        let deviceID = entry.device?.deviceID ?? entry.profile?.pairedDeviceID
+        let unlocks = core.inbox.items.filter { $0.envelope.request.actionKind == .unlockMacVault }
+        if let deviceID, let match = unlocks.first(where: { $0.envelope.request.requesterDeviceID == deviceID }) {
+            return match
+        }
+        // Single-Mac setups often publish requests without a requester ID.
+        return macEntries.count == 1 ? unlocks.first : nil
+    }
+
     func start() async {
+        remoteHosts.reload()
+        reconcilePairedMacs(pairedMacDevices)
         configurePushNotifications(promptUser: true, reregisterSubscriptions: false)
         let openedFromPush = KCSecretIOSAppDelegate.consumePendingOpenApprovalsFromPush()
         if openedFromPush { openApprovalsFromNotification() }
@@ -389,7 +515,7 @@ final class KCSecretIOSAppModel {
         guard core.vault.lockState == .locked else { return }
         unlockError = nil
         do {
-            try await core.vault.unlock(reason: "kc-secret 보관함 잠금 해제")
+            try await core.vault.unlock(reason: "FrolothRemote 보관함 잠금 해제")
             if core.vault.isUnlocked { pendingApprovalPromptFromPush = false }
         } catch is CancellationError {
             return
@@ -411,6 +537,7 @@ final class KCSecretIOSAppModel {
         do {
             let outcome = try await core.sync.request(trigger)
             guard !outcome.skippedBecauseDisabled else { return .noData }
+            reconcilePairedMacs(outcome.discoveredDevices)
             return outcome.receivedCount > 0 ? .newData : .noData
         } catch {
             return .failed
@@ -480,9 +607,24 @@ final class KCSecretIOSAppModel {
     }
 
     func handleIncomingURL(_ url: URL) {
-        guard url.scheme?.lowercased() == PairingInviteCodec.scheme else { return }
-        selectedTab = .pairing
+        guard let scheme = url.scheme?.lowercased(), PairingInviteCodec.supportedSchemes.contains(scheme) else { return }
+        selectedTab = .macs
+        isPresentingMacConnect = true
         applyPairingLink(url.absoluteString)
+    }
+
+    /// Korean recovery copy for invite parse failures (never exposes the internal URL scheme).
+    static func pairingMessage(for error: PairingInviteParseError) -> String {
+        switch error {
+        case .emptyInput:
+            return "초대 링크가 비어 있습니다. Mac의 QR을 스캔하거나 초대 링크를 붙여넣으세요."
+        case .invalidURL, .unsupportedScheme:
+            return "FrolothRemote 초대 링크가 아닙니다. Mac에서 초대 링크를 다시 복사하세요."
+        case .missingPayload, .corruptedPayload:
+            return "초대 링크가 잘렸거나 손상되었습니다. Mac에서 초대 링크를 다시 복사하세요."
+        case .expired:
+            return "만료됨 · Mac에서 초대를 다시 만드세요."
+        }
     }
 
     func applyPairingLink(_ rawLink: String) {
@@ -496,7 +638,7 @@ final class KCSecretIOSAppModel {
             parsedInvite = invite
             pairingSASCode = PairingInviteCodec.formatSAS(sas)
         } catch let error as PairingInviteParseError {
-            pairingErrorMessage = error.userMessage
+            pairingErrorMessage = Self.pairingMessage(for: error)
         } catch {
             pairingErrorMessage = "초대 링크를 처리하지 못했습니다. \(error.localizedDescription)"
         }
@@ -532,11 +674,14 @@ final class KCSecretIOSAppModel {
             defaults.set(invite.hostDisplayName, forKey: DefaultsKey.pairedMacName)
             defaults.set(invite.hostDNSName, forKey: DefaultsKey.pairedHostDNS)
             defaults.set(now, forKey: DefaultsKey.pairedAt)
+            let profile = remoteHosts.reconcile(invite: invite)
+            if let profile { selectedMacID = profile.id }
             clearPairingDraft()
-            core.status.post(.success, "\(invite.hostDisplayName)의 수동 연결 정보를 저장했습니다.")
+            isPresentingMacConnect = false
+            core.status.post(.success, "\(invite.hostDisplayName) 연결됨")
+            Task { _ = await sync(.userInitiated) }
         } catch let error as PairingInviteParseError {
-            clearPairingDraft()
-            pairingErrorMessage = error.userMessage
+            pairingErrorMessage = Self.pairingMessage(for: error)
         } catch is CancellationError {
             return
         } catch {
@@ -715,12 +860,12 @@ final class KCSecretIOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotif
             // while backgrounded; post a clear follow-up notice instead of silently dropping the tap.
             if let actionID, actionID != .openApp, UIApplication.shared.applicationState != .active {
                 let content = UNMutableNotificationContent()
-                content.title = "kc-secret 앱에서 승인 필요"
+                content.title = "FrolothRemote에서 승인 필요"
                 content.body = "백그라운드에서 Face ID를 실행할 수 없습니다. 눌러서 앱에서 승인을 완료하세요."
                 content.sound = .default
                 content.categoryIdentifier = PushApprovalNotification.categoryID
                 let req = UNNotificationRequest(
-                    identifier: "kc-secret-bg-fallback-\(UUID().uuidString)",
+                    identifier: "froloth-remote-bg-fallback-\(UUID().uuidString)",
                     content: content,
                     trigger: nil
                 )
@@ -737,44 +882,42 @@ struct KCSecretIOSApp: App {
     @State private var model = KCSecretIOSAppModel()
 
     var body: some Scene {
-        @Bindable var model = model
         WindowGroup {
-            Group {
-                if model.core.vault.isUnlocked {
-                    TabView(selection: $model.selectedTab) {
-                        IOSVaultView(model: model)
-                            .tabItem { Label("보관함", systemImage: "key.fill") }
-                            .tag(IOSAppTab.vault)
-
-                        ApprovalInboxView(model: model)
-                            .tabItem { Label("승인", systemImage: "checkmark.shield.fill") }
-                            .badge(model.core.inbox.items.count)
-                            .tag(IOSAppTab.approvals)
-
-                        PairingSettingsView(model: model)
-                            .tabItem { Label("Mac 연결", systemImage: "icloud") }
-                            .tag(IOSAppTab.pairing)
-
-                        RemoteHostListView(vault: model.core.vault)
-                            .tabItem { Label("원격 제어", systemImage: "desktopcomputer") }
-                            .tag(IOSAppTab.remoteControl)
+            IOSRootView(model: model)
+                .task { await model.start() }
+                .onOpenURL { model.handleIncomingURL($0) }
+                .onChange(of: scenePhase) { _, phase in
+                    guard phase == .active else { return }
+                    if model.core.sync.lastCompletedAt.map({ Date().timeIntervalSince($0) >= 3 }) ?? true {
+                        Task { await model.sync(.foreground) }
                     }
-                } else {
-                    LockScreenView(model: model)
+                    if KCSecretIOSAppDelegate.consumePendingOpenApprovalsFromPush() {
+                        model.openApprovalsFromNotification()
+                    } else {
+                        Task { await model.refreshApprovals() }
+                    }
                 }
-            }
-            .task { await model.start() }
-            .onOpenURL { model.handleIncomingURL($0) }
-            .onChange(of: scenePhase) { _, phase in
-                guard phase == .active else { return }
-                if model.core.sync.lastCompletedAt.map({ Date().timeIntervalSince($0) >= 3 }) ?? true {
-                    Task { await model.sync(.foreground) }
+                .onChange(of: model.core.sync.lastCompletedAt) { _, _ in
+                    model.reconcileFromLastSync()
                 }
-                if KCSecretIOSAppDelegate.consumePendingOpenApprovalsFromPush() {
-                    model.openApprovalsFromNotification()
-                } else {
-                    Task { await model.refreshApprovals() }
+        }
+        .commands {
+            CommandMenu("이동") {
+                ForEach(IOSAppTab.allCases) { tab in
+                    Button(tab.title) { model.selectedTab = tab }
+                        .keyboardShortcut(tab.shortcutKey, modifiers: .command)
+                        .disabled(!model.core.vault.isUnlocked)
                 }
+                Divider()
+                Button("새로 고침") { Task { await model.refreshCurrentSection() } }
+                    .keyboardShortcut("r", modifiers: .command)
+                    .disabled(!model.core.vault.isUnlocked)
+                Button("Mac 연결") {
+                    model.selectedTab = .macs
+                    model.isPresentingMacConnect = true
+                }
+                .keyboardShortcut("n", modifiers: .command)
+                .disabled(!model.core.vault.isUnlocked)
             }
         }
     }

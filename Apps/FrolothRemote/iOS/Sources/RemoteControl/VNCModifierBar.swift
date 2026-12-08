@@ -1,3 +1,4 @@
+import KcSecretDesign
 import RFBKit
 import SwiftUI
 
@@ -5,10 +6,11 @@ import SwiftUI
 struct VNCModifierBar: View {
     @Bindable var session: VNCSessionController
     let onDisconnect: () -> Void
+    @ScaledMetric(relativeTo: .subheadline) private var dividerHeight: CGFloat = 22
 
     var body: some View {
         ScrollView(.horizontal, showsIndicators: false) {
-            HStack(spacing: 8) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
                 // Sticky Modifier Keys
                 Group {
                     modifierButton("⌘ Cmd", modifier: .command)
@@ -18,8 +20,8 @@ struct VNCModifierBar: View {
                 }
 
                 Divider()
-                    .frame(height: 22)
-                    .overlay(Color.white.opacity(0.25))
+                    .frame(height: dividerHeight)
+                    .overlay(DesignTokens.Colors.border)
 
                 // Special & Arrow Keys
                 Group {
@@ -33,33 +35,33 @@ struct VNCModifierBar: View {
                 }
 
                 Divider()
-                    .frame(height: 22)
-                    .overlay(Color.white.opacity(0.25))
+                    .frame(height: dividerHeight)
+                    .overlay(DesignTokens.Colors.border)
 
                 // Input Mode, Keyboard, Zoom, Clipboard, Disconnect
                 Button {
                     session.inputMode = session.inputMode == .trackpad ? .directTouch : .trackpad
                 } label: {
                     Label(session.inputMode.label, systemImage: session.inputMode.systemImage)
-                        .font(.subheadline.weight(.medium))
+                        .font(DesignTokens.Typography.subheadline.weight(.medium))
                 }
                 .buttonStyle(VNCBarButtonStyle(isActive: session.inputMode == .directTouch))
 
                 Button {
                     session.isSoftwareKeyboardVisible.toggle()
                 } label: {
-                    Image(systemName: session.isSoftwareKeyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
-                        .font(.subheadline.weight(.medium))
+                    Label("키보드", systemImage: session.isSoftwareKeyboardVisible ? "keyboard.chevron.compact.down" : "keyboard")
+                        .font(DesignTokens.Typography.subheadline.weight(.medium))
                 }
                 .buttonStyle(VNCBarButtonStyle(isActive: session.isSoftwareKeyboardVisible))
-                .accessibilityLabel("Toggle on-screen keyboard")
+                .accessibilityLabel(session.isSoftwareKeyboardVisible ? "화면 키보드 숨기기" : "화면 키보드 보기")
 
                 if session.renderer.transform.zoomScale > 1.02 {
                     Button {
                         session.resetZoom()
                     } label: {
-                        Label("Fit", systemImage: "arrow.down.right.and.arrow.up.left")
-                            .font(.subheadline.weight(.medium))
+                        Label("화면 맞춤", systemImage: "arrow.down.right.and.arrow.up.left")
+                            .font(DesignTokens.Typography.subheadline.weight(.medium))
                     }
                     .buttonStyle(VNCBarButtonStyle(isActive: false))
                 }
@@ -67,46 +69,46 @@ struct VNCModifierBar: View {
                 Button {
                     session.pushLocalClipboardToRemote()
                 } label: {
-                    Label("Clipboard", systemImage: "doc.on.clipboard")
-                        .font(.subheadline.weight(.medium))
+                    Label("클립보드", systemImage: "doc.on.clipboard")
+                        .font(DesignTokens.Typography.subheadline.weight(.medium))
                 }
                 .buttonStyle(VNCBarButtonStyle(isActive: false))
 
                 Button(role: .destructive) {
                     onDisconnect()
                 } label: {
-                    Label("Disconnect", systemImage: "xmark.circle.fill")
-                        .font(.subheadline.weight(.semibold))
+                    Label("연결 종료", systemImage: "xmark.circle.fill")
+                        .font(DesignTokens.Typography.subheadline.weight(.semibold))
                 }
                 .buttonStyle(VNCBarButtonStyle(isActive: false, isDestructive: true))
             }
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
+            .padding(.horizontal, DesignTokens.Spacing.md)
+            .padding(.vertical, DesignTokens.Spacing.sm)
         }
         .background(.ultraThinMaterial)
         .clipShape(Capsule())
         .overlay(
             Capsule()
-                .strokeBorder(Color.white.opacity(0.16), lineWidth: 1)
+                .strokeBorder(DesignTokens.Colors.border, lineWidth: IOSLayout.cardBorderWidth)
         )
-        .shadow(color: .black.opacity(0.35), radius: 12, y: 4)
-        .padding(.horizontal, 16)
-        .padding(.bottom, 10)
+        .padding(.horizontal, DesignTokens.Spacing.lg)
+        .padding(.bottom, DesignTokens.Spacing.rowGap)
     }
 
     private func modifierButton(_ title: String, modifier: StickyModifiers) -> some View {
         Button(title) {
             session.toggleModifier(modifier)
         }
-        .font(.subheadline.weight(.medium))
+        .font(DesignTokens.Typography.subheadline.weight(.medium))
         .buttonStyle(VNCBarButtonStyle(isActive: session.stickyModifiers.contains(modifier)))
+        .accessibilityAddTraits(session.stickyModifiers.contains(modifier) ? .isSelected : [])
     }
 
     private func keyButton(_ title: String, keySym: UInt32) -> some View {
         Button(title) {
             session.tapKey(keySym: keySym)
         }
-        .font(.subheadline.monospaced().weight(.medium))
+        .font(DesignTokens.Typography.subheadline.monospaced().weight(.medium))
         .buttonStyle(VNCBarButtonStyle(isActive: false))
     }
 }
@@ -117,25 +119,26 @@ private struct VNCBarButtonStyle: ButtonStyle {
 
     func makeBody(configuration: Configuration) -> some View {
         configuration.label
-            .padding(.horizontal, 10)
-            .padding(.vertical, 6)
+            .padding(.horizontal, DesignTokens.Spacing.rowGap)
+            .padding(.vertical, DesignTokens.Spacing.sm)
+            .frame(minHeight: IOSLayout.minTapTarget)
             .foregroundStyle(foregroundColor)
             .background(backgroundColor(pressed: configuration.isPressed))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.lg, style: .continuous))
     }
 
     private var foregroundColor: Color {
-        if isDestructive { return .red }
-        return isActive ? .white : .primary
+        if isDestructive { return DesignTokens.Colors.danger }
+        return isActive ? DesignTokens.Colors.accentForeground : DesignTokens.Colors.textPrimary
     }
 
     private func backgroundColor(pressed: Bool) -> Color {
         if isDestructive {
-            return Color.red.opacity(pressed ? 0.28 : 0.14)
+            return DesignTokens.Colors.danger.opacity(pressed ? 0.28 : 0.14)
         }
         if isActive {
-            return Color.accentColor.opacity(pressed ? 0.8 : 1.0)
+            return DesignTokens.Colors.accent.opacity(pressed ? 0.8 : 1.0)
         }
-        return Color.primary.opacity(pressed ? 0.18 : 0.08)
+        return DesignTokens.Colors.textPrimary.opacity(pressed ? 0.18 : 0.08)
     }
 }

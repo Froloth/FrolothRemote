@@ -1,4 +1,5 @@
 import AVFoundation
+import KcSecretDesign
 import SwiftUI
 import UIKit
 
@@ -8,6 +9,7 @@ struct QRCodeScannerSheet: View {
     @Environment(\.dismiss) private var dismiss
     @State private var authorizationStatus: AVAuthorizationStatus = AVCaptureDevice.authorizationStatus(for: .video)
     @State private var cameraAvailable: Bool = AVCaptureDevice.default(for: .video) != nil
+    @ScaledMetric(relativeTo: .largeTitle) private var viewfinderSize: CGFloat = 240
 
     var body: some View {
         NavigationStack {
@@ -30,14 +32,15 @@ struct QRCodeScannerSheet: View {
 
                             VStack(spacing: 16) {
                                 Spacer()
-                                RoundedRectangle(cornerRadius: 20)
-                                    .strokeBorder(.white, lineWidth: 3)
-                                    .frame(width: 240, height: 240)
+                                RoundedRectangle(cornerRadius: DesignTokens.Radius.sheet, style: .continuous)
+                                    .strokeBorder(DesignTokens.Colors.accent, lineWidth: DesignTokens.Border.strongWidth)
+                                    .aspectRatio(1, contentMode: .fit)
+                                    .frame(maxWidth: viewfinderSize)
                                     .background(Color.clear)
                                     .shadow(color: .black.opacity(0.45), radius: 8)
-                                Text("Mac 화면의 kc-secret 페어링 QR 코드를 맞춰주세요")
-                                    .font(.subheadline.weight(.medium))
-                                    .foregroundStyle(.white)
+                                Text("Mac 화면의 FrolothRemote QR 코드를 맞춰주세요")
+                                    .font(DesignTokens.Typography.subheadline.weight(.medium))
+                                    .foregroundStyle(DesignTokens.Colors.accentForeground)
                                     .padding(.horizontal, 16)
                                     .padding(.vertical, 8)
                                     .background(.black.opacity(0.65), in: Capsule())
@@ -47,12 +50,12 @@ struct QRCodeScannerSheet: View {
                                     onPasteFromClipboard()
                                 } label: {
                                     Label("대신 클립보드에서 초대 링크 붙여넣기", systemImage: "doc.on.clipboard")
-                                        .font(.subheadline.weight(.semibold))
+                                        .font(DesignTokens.Typography.subheadline.weight(.semibold))
                                         .padding(.horizontal, 16)
                                         .padding(.vertical, 10)
                                 }
                                 .buttonStyle(.borderedProminent)
-                                .tint(.indigo)
+                                .tint(DesignTokens.Colors.accent)
                                 .padding(.bottom, 28)
                             }
                         }
@@ -60,8 +63,8 @@ struct QRCodeScannerSheet: View {
                         VStack(spacing: 16) {
                             ProgressView()
                             Text("카메라 권한을 확인하고 있습니다...")
-                                .font(.subheadline)
-                                .foregroundStyle(.secondary)
+                                .font(DesignTokens.Typography.subheadline)
+                                .foregroundStyle(DesignTokens.Colors.textSecondary)
                         }
                         .task {
                             let granted = await AVCaptureDevice.requestAccess(for: .video)
@@ -103,13 +106,14 @@ struct QRCodeScannerSheet: View {
         VStack(spacing: 18) {
             Spacer()
             Image(systemName: icon)
-                .font(.system(size: 48))
-                .foregroundStyle(.indigo)
+                .font(DesignTokens.Typography.display)
+                .imageScale(.large)
+                .foregroundStyle(DesignTokens.Colors.accent)
             Text(title)
-                .font(.headline)
+                .font(DesignTokens.Typography.headline)
             Text(message)
-                .font(.subheadline)
-                .foregroundStyle(.secondary)
+                .font(DesignTokens.Typography.subheadline)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
                 .multilineTextAlignment(.center)
                 .padding(.horizontal, 28)
 
@@ -209,7 +213,7 @@ private final class QRScannerViewController: UIViewController {
         let output = AVCaptureMetadataOutput()
         guard session.canAddOutput(output) else { return }
         session.addOutput(output)
-        output.setMetadataObjectsDelegate(metadataDelegateProxy, queue: DispatchQueue(label: "io.kc-secret.qr-scanner"))
+        output.setMetadataObjectsDelegate(metadataDelegateProxy, queue: DispatchQueue(label: "io.froloth-remote.qr-scanner"))
         output.metadataObjectTypes = [.qr]
 
         let preview = AVCaptureVideoPreviewLayer(session: session)

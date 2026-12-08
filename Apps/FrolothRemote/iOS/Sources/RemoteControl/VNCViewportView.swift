@@ -45,7 +45,8 @@ final class VNCInteractiveCanvasView: UIView, UIGestureRecognizerDelegate, UIKey
     init(session: VNCSessionController) {
         self.session = session
         super.init(frame: .zero)
-        backgroundColor = UIColor(red: 0.06, green: 0.06, blue: 0.08, alpha: 1.0)
+        // The SwiftUI session view paints the token canvas behind the Metal layer.
+        backgroundColor = .clear
         isMultipleTouchEnabled = true
 
         mtkView.translatesAutoresizingMaskIntoConstraints = false
