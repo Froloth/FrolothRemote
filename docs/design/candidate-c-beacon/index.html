@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>후보 C · 테일넷 비콘 · 모던 유틸리티</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #111e20; --surface: #182a2d; --elevated: #21383c;
+    --border: #2b4b4d; --text: #eaf5f2; --muted: #93b3b0;
+    --accent: #6ee7b7; --btn: #1f8a70;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Rounded", sans-serif; background: var(--bg); color: var(--text); }
+  h1 { margin: 0 0 6px; font-size: 22px; }
+  .lead { margin: 0 0 20px; color: var(--muted); font-size: 13.5px; }
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 20px; padding: 18px; margin-bottom: 16px; }
+  .panel h2 { margin: 0 0 14px; font-size: 15px; color: var(--muted); font-weight: 600; }
+  .icons-row { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-end; }
+  .item { display: flex; flex-direction: column; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+  .sq { width: 120px; height: 120px; border-radius: 27px; overflow: hidden; box-shadow: 0 8px 22px rgba(0,0,0,0.45); }
+  .sq60 { width: 60px; height: 60px; border-radius: 13.5px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.4); }
+  .circ { width: 120px; height: 120px; border-radius: 999px; overflow: hidden; box-shadow: 0 8px 22px rgba(0,0,0,0.45); }
+  .mac { width: 120px; height: 120px; object-fit: contain; }
+  img { width: 100%; height: 100%; display: block; object-fit: cover; }
+  .split { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+  .lock-card { background: var(--elevated); border: 1px solid var(--border); border-radius: 18px; padding: 20px; text-align: center; }
+  .lock-card .brand { width: 80px; height: 80px; border-radius: 18px; overflow: hidden; margin: 0 auto 12px; }
+  .lock-card h3 { margin: 0 0 4px; font-size: 18px; }
+  .lock-card p { margin: 0 0 14px; font-size: 12.5px; color: var(--muted); }
+  .btn { display: inline-block; background: var(--btn); color: #fff; padding: 9px 16px; border-radius: 11px; font-size: 13px; font-weight: 600; }
+  .host-card { background: var(--elevated); border: 1px solid var(--border); border-radius: 18px; padding: 16px; }
+  .badge { display: inline-block; font-size: 11px; padding: 3px 9px; border-radius: 999px; background: #193b35; color: var(--accent); font-weight: 700; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; color: var(--muted); word-break: break-all; margin: 8px 0 12px; }
+</style>
+</head>
+<body>
+  <h1>후보 C · 테일넷 비콘 · 모던 유틸리티</h1>
+  <p class="lead">딥 파인-슬레이트 배경 위 Tailscale 동심원 메시 링 + 3개 기기 노드(Mac·iPad·Watch) + 우측 상단 원격 신호 아크</p>
+
+  <div class="panel">
+    <h2>플랫폼 · 외관별 아이콘 5종 + 60pt 홈 화면 스케일</h2>
+    <div class="icons-row">
+      <div class="item"><div class="sq"><img src="../assets/candidate-c-light.png" alt="Light" /></div><span>iOS 라이트</span></div>
+      <div class="item"><div class="sq"><img src="../assets/candidate-c-dark.png" alt="Dark" /></div><span>iOS 다크</span></div>
+      <div class="item"><div class="sq"><img src="../assets/candidate-c-tinted.png" alt="Tinted" /></div><span>iOS 틴트</span></div>
+      <div class="item"><div class="circ"><img src="../assets/candidate-c-watch.png" alt="Watch" /></div><span>watchOS</span></div>
+      <div class="item"><img class="mac" src="../assets/candidate-c-mac.png" alt="macOS" /><span>macOS 앱</span></div>
+      <div class="item"><div class="sq60"><img src="../assets/candidate-c-light.png" alt="60pt" /></div><span>60pt 실제 비율</span></div>
+    </div>
+  </div>
+
+  <div class="split">
+    <div class="lock-card">
+      <div class="brand"><img src="../assets/candidate-c-dark.png" alt="BrandIcon" /></div>
+      <h3>FrolothRemote</h3>
+      <p>Face ID 또는 기기 암호로 보관함 잠금을 해제하세요.</p>
+      <span class="btn">잠금 해제</span>
+    </div>
+    <div class="host-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <strong>oozoofrog-macmini</strong>
+        <span class="badge">Tailscale P2P · Ready</span>
+      </div>
+      <div class="mono">Mac ↔ iPhone/iPad ↔ Watch · Any-One-Device-Wins</div>
+      <div class="mono">100.112.88.120:5900 · Strict ARD · CloudKit + Swiftail</div>
+      <span class="btn">실시간 원격 제어</span>
+    </div>
+  </div>
+</body>
+</html>

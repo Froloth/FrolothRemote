@@ -1,0 +1,286 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>FrolothRemote — A · B · C 아이콘 및 브랜드 1:1 비교</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f1418;
+    --card: #161d23;
+    --card-border: #27343e;
+    --text: #ebf2f0;
+    --muted: #93a6ae;
+    --accent: #3dd68c;
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    padding: 24px;
+    font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Pretendard", sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    line-height: 1.45;
+  }
+  .header {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 16px;
+    margin-bottom: 20px;
+  }
+  .header h1 { margin: 0 0 4px; font-size: 22px; letter-spacing: -0.02em; }
+  .header p { margin: 0; color: var(--muted); font-size: 13px; }
+  .seg {
+    display: inline-flex;
+    background: #141b20;
+    border: 1px solid var(--card-border);
+    border-radius: 10px;
+    padding: 3px;
+    gap: 4px;
+  }
+  .seg button {
+    border: 0;
+    background: transparent;
+    color: var(--muted);
+    padding: 7px 12px;
+    border-radius: 7px;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .seg button.active {
+    background: #223039;
+    color: #fff;
+  }
+  .grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(260px, 1fr));
+    gap: 18px;
+  }
+  @media (max-width: 980px) {
+    .grid { grid-template-columns: 1fr; }
+  }
+  .col {
+    background: var(--card);
+    border: 1px solid var(--card-border);
+    border-radius: 18px;
+    padding: 18px;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+  }
+  .col-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 8px; }
+  .tag {
+    font-size: 11px;
+    font-weight: 700;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: #1d2c28;
+    color: #7ee2b8;
+    white-space: nowrap;
+  }
+  .col h2 { margin: 0; font-size: 17px; }
+  .col .sub { margin: 4px 0 0; color: var(--muted); font-size: 12.5px; }
+  .hero-wrap {
+    display: flex;
+    justify-content: center;
+    align-items: center;
+    padding: 18px;
+    background: #10161a;
+    border: 1px solid #202b33;
+    border-radius: 14px;
+  }
+  .icon-squircle {
+    width: 196px;
+    height: 196px;
+    border-radius: 44px;
+    overflow: hidden;
+    box-shadow: 0 12px 28px rgba(0,0,0,0.45);
+  }
+  .icon-circle {
+    width: 196px;
+    height: 196px;
+    border-radius: 999px;
+    overflow: hidden;
+    box-shadow: 0 12px 28px rgba(0,0,0,0.45);
+  }
+  .icon-mac {
+    width: 196px;
+    height: 196px;
+    object-fit: contain;
+  }
+  .hero-wrap img { width: 100%; height: 100%; display: block; object-fit: cover; }
+  .dock-strip {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-radius: 16px;
+    background: rgba(255,255,255,0.06);
+    border: 1px solid rgba(255,255,255,0.08);
+  }
+  .dock-left { display: flex; align-items: center; gap: 10px; }
+  .dock-60 { width: 52px; height: 52px; border-radius: 12px; overflow: hidden; flex-shrink: 0; }
+  .dock-60.circle { border-radius: 999px; }
+  .dock-60.mac { border-radius: 0; }
+  .dock-60 img { width: 100%; height: 100%; display: block; object-fit: cover; }
+  .dock-meta { font-size: 12px; color: var(--muted); }
+  .dock-meta strong { display: block; color: var(--text); font-size: 13px; }
+  .ui-specimen {
+    border-radius: 12px;
+    padding: 12px;
+    border: 1px solid;
+  }
+  .ui-row { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 8px; }
+  .ui-title { font-size: 13px; font-weight: 700; }
+  .ui-mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 11px; opacity: 0.8; }
+  .ui-btn {
+    display: inline-block;
+    padding: 6px 10px;
+    border-radius: 8px;
+    font-size: 12px;
+    font-weight: 600;
+    border: 0;
+  }
+  .swatches { display: flex; gap: 6px; margin-top: 4px; }
+  .sw { width: 22px; height: 22px; border-radius: 6px; border: 1px solid rgba(255,255,255,0.16); }
+</style>
+</head>
+<body>
+  <div class="header">
+    <div>
+      <h1>FrolothRemote 아이콘 &amp; 브랜드 1:1 비교</h1>
+      <p>GitHub Froloth 마스코트 + 보안 금고(A) · 원격 디스플레이(B) · Tailscale 비콘(C)</p>
+    </div>
+    <div class="seg" role="tablist" aria-label="아이콘 형태 전환">
+      <button class="active" data-mode="light">iOS 라이트</button>
+      <button data-mode="dark">iOS 다크</button>
+      <button data-mode="tinted">iOS 틴트</button>
+      <button data-mode="watch">Watch</button>
+      <button data-mode="mac">macOS</button>
+    </div>
+  </div>
+
+  <div class="grid">
+    <section class="col" data-candidate="a">
+      <div class="col-head">
+        <div>
+          <h2>후보 A · 하드웨어 금고</h2>
+          <p class="sub">보안 실드 + 하단 열쇠 방패 배지</p>
+        </div>
+        <span class="tag">보안 금고</span>
+      </div>
+      <div class="hero-wrap">
+        <div class="icon-squircle" id="hero-a"><img src="../assets/candidate-a-light.png" alt="후보 A 아이콘" /></div>
+      </div>
+      <div class="dock-strip">
+        <div class="dock-left">
+          <div class="dock-60" id="dock-a"><img src="../assets/candidate-a-light.png" alt="" /></div>
+          <div class="dock-meta"><strong>FrolothRemote</strong>60pt 홈 화면 식별성 확인</div>
+        </div>
+        <div class="swatches">
+          <span class="sw" style="background:#162027" title="Surface"></span>
+          <span class="sw" style="background:#1C9262" title="Accent"></span>
+          <span class="sw" style="background:#3DD68C" title="Signal"></span>
+        </div>
+      </div>
+      <div class="ui-specimen" style="background:#162027; border-color:#2c443c; color:#eaf2ee;">
+        <div class="ui-row">
+          <span class="ui-title">oozoofrog-macmini</span>
+          <span class="ui-mono" style="color:#3dd68c;">Strict ARD</span>
+        </div>
+        <div class="ui-mono" style="margin-bottom:10px;">100.112.88.120:5900 · Zero-Plaintext</div>
+        <span class="ui-btn" style="background:#1c9262; color:#fff;">Touch ID로 연결 승인</span>
+      </div>
+    </section>
+
+    <section class="col" data-candidate="b">
+      <div class="col-head">
+        <div>
+          <h2>후보 B · 원격 콘솔</h2>
+          <p class="sub">Mac 화면 베젤 + 원격 포인터 커서</p>
+        </div>
+        <span class="tag" style="background:#182d30; color:#5eead4;">원격 제어</span>
+      </div>
+      <div class="hero-wrap">
+        <div class="icon-squircle" id="hero-b"><img src="../assets/candidate-b-light.png" alt="후보 B 아이콘" /></div>
+      </div>
+      <div class="dock-strip">
+        <div class="dock-left">
+          <div class="dock-60" id="dock-b"><img src="../assets/candidate-b-light.png" alt="" /></div>
+          <div class="dock-meta"><strong>FrolothRemote</strong>60pt 홈 화면 식별성 확인</div>
+        </div>
+        <div class="swatches">
+          <span class="sw" style="background:#162028" title="Surface"></span>
+          <span class="sw" style="background:#38B6AC" title="Accent"></span>
+          <span class="sw" style="background:#FFFFFF" title="Cursor"></span>
+        </div>
+      </div>
+      <div class="ui-specimen" style="background:#162028; border-color:#26464a; color:#edf4f6;">
+        <div class="ui-row">
+          <span class="ui-title">oozoofrog-macmini</span>
+          <span class="ui-mono" style="color:#48dacc;">RFB 003.889</span>
+        </div>
+        <div class="ui-mono" style="margin-bottom:10px;">100.112.88.120:5900 · [30,33,36,35]</div>
+        <span class="ui-btn" style="background:#1d8b82; color:#fff;">연결 테스트 (Probe)</span>
+      </div>
+    </section>
+
+    <section class="col" data-candidate="c">
+      <div class="col-head">
+        <div>
+          <h2>후보 C · 테일넷 비콘</h2>
+          <p class="sub">Tailscale 메시 노드 + 원격 신호 아크</p>
+        </div>
+        <span class="tag" style="background:#1c312d; color:#6ee7b7;">메시 신뢰</span>
+      </div>
+      <div class="hero-wrap">
+        <div class="icon-squircle" id="hero-c"><img src="../assets/candidate-c-light.png" alt="후보 C 아이콘" /></div>
+      </div>
+      <div class="dock-strip">
+        <div class="dock-left">
+          <div class="dock-60" id="dock-c"><img src="../assets/candidate-c-light.png" alt="" /></div>
+          <div class="dock-meta"><strong>FrolothRemote</strong>60pt 홈 화면 식별성 확인</div>
+        </div>
+        <div class="swatches">
+          <span class="sw" style="background:#182A2D" title="Surface"></span>
+          <span class="sw" style="background:#1F8A70" title="Accent"></span>
+          <span class="sw" style="background:#6EE7B7" title="Beacon"></span>
+        </div>
+      </div>
+      <div class="ui-specimen" style="background:#182a2d; border-color:#294946; color:#eaf5f2;">
+        <div class="ui-row">
+          <span class="ui-title">oozoofrog-macmini</span>
+          <span class="ui-mono" style="color:#6ee7b7;">Tailscale · P2P</span>
+        </div>
+        <div class="ui-mono" style="margin-bottom:10px;">Mac · iPad · Watch · Any-One-Device</div>
+        <span class="ui-btn" style="background:#1f8a70; color:#fff;">실시간 원격 제어</span>
+      </div>
+    </section>
+  </div>
+
+<script>
+  const buttons = document.querySelectorAll('.seg button');
+  buttons.forEach(btn => {
+    btn.addEventListener('click', () => {
+      buttons.forEach(b => b.classList.remove('active'));
+      btn.classList.add('active');
+      const mode = btn.dataset.mode;
+      ['a', 'b', 'c'].forEach(k => {
+        const hero = document.getElementById('hero-' + k);
+        const dock = document.getElementById('dock-' + k);
+        const src = `../assets/candidate-${k}-${mode}.png`;
+        hero.querySelector('img').src = src;
+        dock.querySelector('img').src = src;
+
+        hero.className = mode === 'watch' ? 'icon-circle' : (mode === 'mac' ? 'icon-mac' : 'icon-squircle');
+        dock.className = 'dock-60' + (mode === 'watch' ? ' circle' : (mode === 'mac' ? ' mac' : ''));
+      });
+    });
+  });
+</script>
+</body>
+</html>

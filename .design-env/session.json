@@ -1,0 +1,260 @@
+{
+  "version": 1,
+  "round": 1,
+  "project": {
+    "name": "FrolothRemote",
+    "slug": "froloth-remote",
+    "oneLiner": "GitHub Froloth 마스코트에 에이전트 보안 금고(A) · Mac 원격 화면 제어(B) · Tailscale 메시 신뢰(C)를 결합한 앱 아이콘 3종 및 Apple 네이티브 브랜드 환경 1:1 비교",
+    "audience": "에이전트 CLI·MCP와 Mac 원격 화면 제어를 함께 쓰는 시니어 엔지니어 (macOS · iOS/iPadOS · watchOS)",
+    "platforms": ["apple"],
+    "references": [
+      "후보 A: 아노다이즈드 티타늄-슬레이트 하드웨어 보안 키와 물리 금고 방패",
+      "후보 B: 항공 관제 콘솔·Mac 원격 디스플레이 베젤과 정밀 포인터 커서",
+      "후보 C: Apple 네이티브 모던 유틸리티와 Tailscale 동심원 메시 비콘"
+    ],
+    "constraints": [
+      "흔한 보라·인디고 SaaS 그라데이션(#6366F1/#8B5CF6) 및 과한 네온 발광 절대 배제",
+      "아이콘 내부에 작은 텍스트(FROLOTH, REMOTE 등 글자) 넣지 않기",
+      "공식 GitHub Froloth 마스코트(나무늘보+개구리) 실루엣과 표정을 훼손하지 않고 60pt 홈 화면에서도 즉시 식별되게 유지",
+      "Dynamic Type, Dark/Tinted 홈 화면 모드, Reduce Motion을 100% 존중"
+    ]
+  },
+  "realContent": {
+    "appTitle": "FrolothRemote",
+    "primaryAction": "연결 테스트 (Probe)",
+    "secondaryAction": "실시간 원격 제어",
+    "navItems": ["보관함", "승인", "Mac 연결", "원격 제어"],
+    "metrics": [
+      { "label": "보안 모델", "value": "Zero-Plaintext", "delta": "Apple ARD Type 30" },
+      { "label": "라이브 프로브", "value": "RFB 003.889", "delta": "Tailscale · 26–444ms" },
+      { "label": "승인 체계", "value": "Any-One-Device", "delta": "P-256 · CloudKit + Swiftail" }
+    ],
+    "workspaceTitle": "신뢰된 Mac 호스트 및 에이전트 권한",
+    "workspaceItems": [
+      {
+        "title": "oozoofrog-macmini · Apple Account (ARD)",
+        "subtitle": "100.112.88.120:5900 · Strict (ARD only) · Tailscale 전용",
+        "status": "Strict ARD 충족",
+        "meta": "RFB 003.889"
+      },
+      {
+        "title": "OPENAI_API_KEY · Capability Lease (5분)",
+        "subtitle": "env/FD 무평문 브로커 실행 · LOCAL_PEERTOKEN + SecCode 상호 인증",
+        "status": "Touch ID 승인됨",
+        "meta": "[REDACTED]"
+      },
+      {
+        "title": "xcode-mcp-allow-folder · Host Gate 요청",
+        "subtitle": "/Volumes/eyedisk/develop/froloth/FrolothRemote · zeroized sudo -S",
+        "status": "대기 중 (.strict)",
+        "meta": "E2EE HPKE"
+      }
+    ],
+    "longStringSample": "oozoofrog-macmini.taild65e84.ts.net:5900 · dev.oozoofrog.FrolothRemoteIOS · io.froloth.remote.vnc-credentials",
+    "emptyState": {
+      "title": "저장된 Mac 호스트가 없습니다",
+      "body": "Mac의 Tailscale IP(100.64.0.0/10) 또는 MagicDNS(.ts.net) 주소를 추가해 Apple ARD 원격 제어를 시작하세요.",
+      "action": "Mac 호스트 추가"
+    },
+    "errorState": {
+      "title": "Tailscale 피어 정책에 의해 연결이 차단되었습니다",
+      "body": "호스트가 Tailscale 대역(100.64.0.0/10 · fd7a:115c:a1e0::/48 · *.ts.net)에 속하지 않습니다. 비-Tailscale 연결을 허용하려면 호스트 설정을 확인하세요.",
+      "retryLabel": "신뢰 정책 확인"
+    }
+  },
+  "candidates": [
+    {
+      "id": "hardware-vault-shield",
+      "name": "하드웨어 금고 · 보안 실드",
+      "tagline": "무광 티타늄 슬레이트 금고판 + 하단 에메랄드 열쇠 방패 배지 (에이전트 보안·Zero-Plaintext 강조)",
+      "rationale": "Froloth 마스코트를 정밀한 하드웨어 금고 방패 안에 안치하고, 우측 하단 열쇠 방패 배지로 '에이전트 보안 금고 & Zero-Plaintext 승인' 정체성을 60pt 홈 화면에서도 한눈에 전달합니다.",
+      "referenceMetaphor": "아노다이즈드 티타늄 하드웨어 보안 키 + 물리 금고 방패 계측기",
+      "palette": {
+        "light": {
+          "canvas": "#EEF2F0",
+          "surface": "#F8FAF9",
+          "surfaceElevated": "#FFFFFF",
+          "textPrimary": "#141D21",
+          "textSecondary": "#4A5A60",
+          "border": "#CBD6D1",
+          "borderStrong": "#7FA092",
+          "accent": "#1C9262",
+          "accentForeground": "#FFFFFF",
+          "danger": "#C93B32",
+          "success": "#1C9262",
+          "warning": "#B57114"
+        },
+        "dark": {
+          "canvas": "#0E1419",
+          "surface": "#162027",
+          "surfaceElevated": "#1F2C35",
+          "textPrimary": "#EAF2EE",
+          "textSecondary": "#95ABA5",
+          "border": "#26363F",
+          "borderStrong": "#3DD68C",
+          "accent": "#3DD68C",
+          "accentForeground": "#0A1410",
+          "danger": "#F06A61",
+          "success": "#3DD68C",
+          "warning": "#E8A643"
+        }
+      },
+      "typography": {
+        "displayFont": "'SF Pro Display', 'Pretendard Variable', -apple-system, sans-serif",
+        "bodyFont": "'SF Pro Text', 'Pretendard Variable', -apple-system, sans-serif",
+        "monoFont": "'SF Mono', ui-monospace, Menlo, monospace",
+        "appleFontDesign": "default",
+        "baseSizePx": 15,
+        "scaleRatio": 1.2
+      },
+      "defaultDials": {
+        "density": 58,
+        "warmth": 36,
+        "borderClarity": 82,
+        "roundness": 28,
+        "motion": 24
+      },
+      "appleNotes": "1px 에메랄드-슬레이트 헤어라인, 탭바·승인 카드의 명확한 상태 배지, 인디고/보라색 제거"
+    },
+    {
+      "id": "tailnet-console-display",
+      "name": "원격 콘솔 · 디스플레이 프레임",
+      "tagline": "카본 스튜디오 원격 Mac 화면 베젤 + 우측 하단 정밀 포인터 커서 (원격 화면 제어·RFBKit 강조)",
+      "rationale": "Froloth 마스코트를 macOS 원격 디스플레이 창 안에 배치하고 굵은 화이트 포인터 커서를 우측 하단에 겹쳐 'Mac 원격 화면 제어(RFB/Metal)' 기능을 0.5초 만에 직관적으로 보여줍니다.",
+      "referenceMetaphor": "항공 관제 원격 디스플레이 콘솔 + macOS 스튜디오 워크스테이션",
+      "palette": {
+        "light": {
+          "canvas": "#ECEFF1",
+          "surface": "#F7F9FA",
+          "surfaceElevated": "#FFFFFF",
+          "textPrimary": "#11181E",
+          "textSecondary": "#495863",
+          "border": "#C8D3D9",
+          "borderStrong": "#2C8E87",
+          "accent": "#1D8B82",
+          "accentForeground": "#FFFFFF",
+          "danger": "#C83E3B",
+          "success": "#1C8C5E",
+          "warning": "#C26D1F"
+        },
+        "dark": {
+          "canvas": "#0F151A",
+          "surface": "#162028",
+          "surfaceElevated": "#1E2B35",
+          "textPrimary": "#EDF4F6",
+          "textSecondary": "#93A6B2",
+          "border": "#263642",
+          "borderStrong": "#48DACC",
+          "accent": "#38B6AC",
+          "accentForeground": "#0A1416",
+          "danger": "#F87171",
+          "success": "#3DD68C",
+          "warning": "#F5B749"
+        }
+      },
+      "typography": {
+        "displayFont": "'SF Pro Display', 'Pretendard Variable', -apple-system, sans-serif",
+        "bodyFont": "'SF Pro Text', 'Pretendard Variable', -apple-system, sans-serif",
+        "monoFont": "'SF Mono', ui-monospace, Menlo, monospace",
+        "appleFontDesign": "monospaced",
+        "baseSizePx": 14,
+        "scaleRatio": 1.18
+      },
+      "defaultDials": {
+        "density": 70,
+        "warmth": 28,
+        "borderClarity": 86,
+        "roundness": 20,
+        "motion": 18
+      },
+      "appleNotes": "IP·포트·지연시간·보안 타입 [30,33,36,35] 모노스페이스 정렬, 고밀도 콘솔 레이아웃"
+    },
+    {
+      "id": "tailscale-beacon-utility",
+      "name": "테일넷 비콘 · 모던 유틸리티",
+      "tagline": "딥 파인-슬레이트 배경 위 동심원 Tailscale 메시 링 + 3개 기기 노드 + 원격 신호 아크 (다중 기기 연결 강조)",
+      "rationale": "Froloth 마스코트를 중심 허브로 두고 Mac·iPad·Watch를 잇는 동심원 메시 노드와 우측 상단 원격 신호 아크를 배치해 친근하면서도 정돈된 Apple 네이티브 유틸리티 인상을 만듭니다.",
+      "referenceMetaphor": "정돈된 Apple 네이티브 네트워크 유틸리티 + Tailscale 피어 메시 레이더",
+      "palette": {
+        "light": {
+          "canvas": "#EFF4F3",
+          "surface": "#F9FCFB",
+          "surfaceElevated": "#FFFFFF",
+          "textPrimary": "#122122",
+          "textSecondary": "#486062",
+          "border": "#C8DBD8",
+          "borderStrong": "#3A947E",
+          "accent": "#1F8A70",
+          "accentForeground": "#FFFFFF",
+          "danger": "#C53A36",
+          "success": "#1F8A70",
+          "warning": "#B77218"
+        },
+        "dark": {
+          "canvas": "#111E20",
+          "surface": "#182A2D",
+          "surfaceElevated": "#21383C",
+          "textPrimary": "#EAF5F2",
+          "textSecondary": "#93B3B0",
+          "border": "#274145",
+          "borderStrong": "#6EE7B7",
+          "accent": "#5EEAD4",
+          "accentForeground": "#0A1A1A",
+          "danger": "#F87171",
+          "success": "#6EE7B7",
+          "warning": "#FBBF24"
+        }
+      },
+      "typography": {
+        "displayFont": "'SF Pro Rounded', 'Pretendard Variable', -apple-system, sans-serif",
+        "bodyFont": "'SF Pro Text', 'Pretendard Variable', -apple-system, sans-serif",
+        "monoFont": "'SF Mono', ui-monospace, Menlo, monospace",
+        "appleFontDesign": "rounded",
+        "baseSizePx": 15,
+        "scaleRatio": 1.22
+      },
+      "defaultDials": {
+        "density": 46,
+        "warmth": 44,
+        "borderClarity": 64,
+        "roundness": 52,
+        "motion": 44
+      },
+      "appleNotes": "부드러운 스쿼클 곡률과 여백, 다중 기기(Mac·iPad·Watch) 상태 칩 중심 구성"
+    }
+  ],
+  "drafts": [
+    {
+      "id": "compare-all",
+      "label": "A·B·C 아이콘 & 브랜드 1:1 비교",
+      "path": "docs/design/compare-all",
+      "entryPoint": "index.html"
+    },
+    {
+      "id": "draft-candidate-a",
+      "label": "후보 A · 하드웨어 금고(보안 실드)",
+      "path": "docs/design/candidate-a-vault",
+      "candidateId": "hardware-vault-shield",
+      "entryPoint": "index.html"
+    },
+    {
+      "id": "draft-candidate-b",
+      "label": "후보 B · 원격 콘솔(디스플레이+커서)",
+      "path": "docs/design/candidate-b-console",
+      "candidateId": "tailnet-console-display",
+      "entryPoint": "index.html"
+    },
+    {
+      "id": "draft-candidate-c",
+      "label": "후보 C · 테일넷 비콘(신호파+노드)",
+      "path": "docs/design/candidate-c-beacon",
+      "candidateId": "tailscale-beacon-utility",
+      "entryPoint": "index.html"
+    },
+    {
+      "id": "board-icons-abc",
+      "label": "아이콘 A·B·C 비교 시트(PNG)",
+      "path": "docs/design/compare-icons-abc.png"
+    }
+  ]
+}

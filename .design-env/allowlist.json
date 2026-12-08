@@ -1,0 +1,25 @@
+{
+  "version": 1,
+  "entries": [
+    {
+      "ruleId": "web-raw-hex",
+      "path": "docs/design/compare-all/index.html",
+      "reason": "Archived Round 1 offline candidate comparison board in an Apple-only repository (no generated web tokens.css)."
+    },
+    {
+      "ruleId": "web-raw-hex",
+      "path": "docs/design/candidate-a-vault/index.html",
+      "reason": "Archived Round 1 offline Candidate A prototype in an Apple-only repository (no generated web tokens.css)."
+    },
+    {
+      "ruleId": "web-raw-hex",
+      "path": "docs/design/candidate-b-console/index.html",
+      "reason": "Archived Round 1 offline Candidate B prototype in an Apple-only repository (no generated web tokens.css)."
+    },
+    {
+      "ruleId": "web-raw-hex",
+      "path": "docs/design/candidate-c-beacon/index.html",
+      "reason": "Archived Round 1 offline Candidate C prototype in an Apple-only repository (no generated web tokens.css)."
+    }
+  ]
+}

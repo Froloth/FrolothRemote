@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="ko">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>후보 B · 원격 콘솔 · 디스플레이 프레임</title>
+<style>
+  :root {
+    color-scheme: dark;
+    --bg: #0f151a; --surface: #162028; --elevated: #1e2b35;
+    --border: #26424a; --text: #edf4f6; --muted: #93a6b2;
+    --accent: #48dacc; --btn: #1d8b82;
+  }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 24px; font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", sans-serif; background: var(--bg); color: var(--text); }
+  h1 { margin: 0 0 6px; font-size: 22px; }
+  .lead { margin: 0 0 20px; color: var(--muted); font-size: 13.5px; }
+  .panel { background: var(--surface); border: 1px solid var(--border); border-radius: 14px; padding: 18px; margin-bottom: 16px; }
+  .panel h2 { margin: 0 0 14px; font-size: 15px; color: var(--muted); font-weight: 600; }
+  .icons-row { display: flex; flex-wrap: wrap; gap: 20px; align-items: flex-end; }
+  .item { display: flex; flex-direction: column; align-items: center; gap: 8px; font-size: 12px; color: var(--muted); }
+  .sq { width: 120px; height: 120px; border-radius: 27px; overflow: hidden; box-shadow: 0 8px 22px rgba(0,0,0,0.45); }
+  .sq60 { width: 60px; height: 60px; border-radius: 13.5px; overflow: hidden; box-shadow: 0 4px 12px rgba(0,0,0,0.4); }
+  .circ { width: 120px; height: 120px; border-radius: 999px; overflow: hidden; box-shadow: 0 8px 22px rgba(0,0,0,0.45); }
+  .mac { width: 120px; height: 120px; object-fit: contain; }
+  img { width: 100%; height: 100%; display: block; object-fit: cover; }
+  .split { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 16px; }
+  .lock-card { background: var(--elevated); border: 1px solid var(--border); border-radius: 12px; padding: 20px; text-align: center; }
+  .lock-card .brand { width: 80px; height: 80px; border-radius: 18px; overflow: hidden; margin: 0 auto 12px; }
+  .lock-card h3 { margin: 0 0 4px; font-size: 18px; }
+  .lock-card p { margin: 0 0 14px; font-size: 12.5px; color: var(--muted); }
+  .btn { display: inline-block; background: var(--btn); color: #fff; padding: 8px 14px; border-radius: 8px; font-size: 13px; font-weight: 600; }
+  .host-card { background: var(--elevated); border: 1px solid var(--border); border-radius: 12px; padding: 16px; }
+  .badge { display: inline-block; font-size: 11px; padding: 2px 8px; border-radius: 6px; background: #14363a; color: var(--accent); font-weight: 700; font-family: ui-monospace, "SF Mono", Menlo, monospace; }
+  .mono { font-family: ui-monospace, "SF Mono", Menlo, monospace; font-size: 12px; color: var(--muted); word-break: break-all; margin: 8px 0 12px; }
+</style>
+</head>
+<body>
+  <h1>후보 B · 원격 콘솔 · 디스플레이 프레임</h1>
+  <p class="lead">카본 스튜디오 Mac 원격 화면 베젤 + 우측 하단 정밀 포인터 커서 · RFBKit/Metal 원격 화면 제어 정체성</p>
+
+  <div class="panel">
+    <h2>플랫폼 · 외관별 아이콘 5종 + 60pt 홈 화면 스케일</h2>
+    <div class="icons-row">
+      <div class="item"><div class="sq"><img src="../assets/candidate-b-light.png" alt="Light" /></div><span>iOS 라이트</span></div>
+      <div class="item"><div class="sq"><img src="../assets/candidate-b-dark.png" alt="Dark" /></div><span>iOS 다크</span></div>
+      <div class="item"><div class="sq"><img src="../assets/candidate-b-tinted.png" alt="Tinted" /></div><span>iOS 틴트</span></div>
+      <div class="item"><div class="circ"><img src="../assets/candidate-b-watch.png" alt="Watch" /></div><span>watchOS</span></div>
+      <div class="item"><img class="mac" src="../assets/candidate-b-mac.png" alt="macOS" /><span>macOS 앱</span></div>
+      <div class="item"><div class="sq60"><img src="../assets/candidate-b-light.png" alt="60pt" /></div><span>60pt 실제 비율</span></div>
+    </div>
+  </div>
+
+  <div class="split">
+    <div class="lock-card">
+      <div class="brand"><img src="../assets/candidate-b-dark.png" alt="BrandIcon" /></div>
+      <h3>FrolothRemote</h3>
+      <p>Face ID 또는 기기 암호로 보관함 잠금을 해제하세요.</p>
+      <span class="btn">잠금 해제</span>
+    </div>
+    <div class="host-card">
+      <div style="display:flex;justify-content:space-between;align-items:center;margin-bottom:6px;">
+        <strong>oozoofrog-macmini</strong>
+        <span class="badge">RFB 003.889 · Type 30</span>
+      </div>
+      <div class="mono">100.112.88.120:5900 · Strict ARD · 444 ms</div>
+      <div class="mono">ZRLE + CopyRect + Metal BGRA32 · Trackpad / Direct Touch</div>
+      <span class="btn">연결 테스트 (Probe)</span>
+    </div>
+  </div>
+</body>
+</html>

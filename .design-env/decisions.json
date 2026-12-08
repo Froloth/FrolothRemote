@@ -1,0 +1,149 @@
+{
+  "version": 1,
+  "lockedAt": "2026-12-08T08:15:53Z",
+  "project": {
+    "name": "FrolothRemote",
+    "slug": "froloth-remote",
+    "oneLiner": "GitHub Froloth 마스코트와 하드웨어 금고 보안 실드를 결합한 FrolothRemote Apple 네이티브 브랜드 및 앱 아이콘 체계",
+    "audience": "에이전트 CLI·MCP와 Mac 원격 화면 제어를 함께 쓰는 시니어 엔지니어 (macOS · iOS/iPadOS · watchOS)",
+    "platforms": [
+      "apple"
+    ],
+    "references": [
+      "아노다이즈드 티타늄-슬레이트 하드웨어 보안 키와 물리 금고 방패 계측기",
+      "공식 GitHub Froloth 마스코트(나무늘보+개구리) 실루엣"
+    ],
+    "constraints": [
+      "흔한 보라·인디고 SaaS 그라데이션(#6366F1/#8B5CF6) 및 과한 네온 발광 절대 배제",
+      "아이콘 내부에 작은 텍스트(FROLOTH, REMOTE 등 글자) 넣지 않기",
+      "공식 GitHub Froloth 마스코트(나무늘보+개구리) 실루엣과 표정을 훼손하지 않고 60pt 홈 화면에서도 즉시 식별되게 유지",
+      "Dynamic Type, Dark/Tinted 홈 화면 모드, Reduce Motion을 100% 존중"
+    ]
+  },
+  "selectedCandidate": {
+    "id": "hardware-vault-shield",
+    "name": "하드웨어 금고 · 보안 실드",
+    "tagline": "무광 티타늄 슬레이트 금고판 + 하단 에메랄드 열쇠 방패 배지 (에이전트 보안·Zero-Plaintext 강조)",
+    "rationale": "Froloth 마스코트를 정밀한 하드웨어 금고 방패 안에 안치하고, 우측 하단 열쇠 방패 배지로 '에이전트 보안 금고 & Zero-Plaintext 승인' 정체성을 60pt 홈 화면에서도 한눈에 전달합니다.",
+    "referenceMetaphor": "아노다이즈드 티타늄 하드웨어 보안 키 + 물리 금고 방패 계측기",
+    "palette": {
+      "light": {
+        "canvas": "#EEF2F0",
+        "surface": "#F8FAF9",
+        "surfaceElevated": "#FFFFFF",
+        "textPrimary": "#141D21",
+        "textSecondary": "#4A5A60",
+        "border": "#CBD6D1",
+        "borderStrong": "#7FA092",
+        "accent": "#1C9262",
+        "accentForeground": "#FFFFFF",
+        "danger": "#C93B32",
+        "success": "#1C9262",
+        "warning": "#B57114"
+      },
+      "dark": {
+        "canvas": "#0E1419",
+        "surface": "#162027",
+        "surfaceElevated": "#1F2C35",
+        "textPrimary": "#EAF2EE",
+        "textSecondary": "#95ABA5",
+        "border": "#26363F",
+        "borderStrong": "#3DD68C",
+        "accent": "#3DD68C",
+        "accentForeground": "#0A1410",
+        "danger": "#F06A61",
+        "success": "#3DD68C",
+        "warning": "#E8A643"
+      }
+    },
+    "typography": {
+      "displayFont": "'SF Pro Display', 'Pretendard Variable', -apple-system, sans-serif",
+      "bodyFont": "'SF Pro Text', 'Pretendard Variable', -apple-system, sans-serif",
+      "monoFont": "'SF Mono', ui-monospace, Menlo, monospace",
+      "appleFontDesign": "default",
+      "baseSizePx": 15,
+      "scaleRatio": 1.2
+    },
+    "defaultDials": {
+      "density": 58,
+      "warmth": 36,
+      "borderClarity": 82,
+      "roundness": 28,
+      "motion": 24
+    },
+    "appleNotes": "1px 에메랄드-슬레이트 헤어라인, 탭바·승인 카드의 명확한 상태 배지, 인디고/보라색 제거"
+  },
+  "dials": {
+    "density": 58,
+    "warmth": 36,
+    "borderClarity": 82,
+    "roundness": 28,
+    "motion": 24
+  },
+  "rejectedPatterns": [
+    "흔한 보라·인디고 SaaS 그라데이션(#6366F1/#8B5CF6) 및 과한 네온 발광",
+    "앱 아이콘 내부의 작은 텍스트(FROLOTH, REMOTE 등 글자)",
+    "후보 B(원격 콘솔 창+포인터 커서) 및 후보 C(동심원 비콘+신호 아크) 방향 — Round 1 검토에서 후보 A(하드웨어 금고·보안 실드)로 확정"
+  ],
+  "notes": "RemoteDebug 검토 승인 (reviewId: rv_eee845d4b340, decisionId: FF2438A7-2282-4E72-BBA5-C32441AB5A7F, decidedBy: iPad app, 2026-12-08T08:15:53Z). Candidate A(hardware-vault-shield)를 iOS(Light/Dark/Tinted/BrandIcon), watchOS, macOS(AppIcon.png/icns) 전 플랫폼 프로덕션 아이콘 및 Apple 디자인 토큰 기준으로 잠금.",
+  "realContent": {
+    "appTitle": "FrolothRemote",
+    "primaryAction": "연결 테스트 (Probe)",
+    "secondaryAction": "실시간 원격 제어",
+    "navItems": [
+      "보관함",
+      "승인",
+      "Mac 연결",
+      "원격 제어"
+    ],
+    "metrics": [
+      {
+        "label": "보안 모델",
+        "value": "Zero-Plaintext",
+        "delta": "Apple ARD Type 30"
+      },
+      {
+        "label": "라이브 프로브",
+        "value": "RFB 003.889",
+        "delta": "Tailscale · 26–444ms"
+      },
+      {
+        "label": "승인 체계",
+        "value": "Any-One-Device",
+        "delta": "P-256 · CloudKit + Swiftail"
+      }
+    ],
+    "workspaceTitle": "신뢰된 Mac 호스트 및 에이전트 권한",
+    "workspaceItems": [
+      {
+        "title": "oozoofrog-macmini · Apple Account (ARD)",
+        "subtitle": "100.112.88.120:5900 · Strict (ARD only) · Tailscale 전용",
+        "status": "Strict ARD 충족",
+        "meta": "RFB 003.889"
+      },
+      {
+        "title": "OPENAI_API_KEY · Capability Lease (5분)",
+        "subtitle": "env/FD 무평문 브로커 실행 · LOCAL_PEERTOKEN + SecCode 상호 인증",
+        "status": "Touch ID 승인됨",
+        "meta": "[REDACTED]"
+      },
+      {
+        "title": "xcode-mcp-allow-folder · Host Gate 요청",
+        "subtitle": "/Volumes/eyedisk/develop/froloth/FrolothRemote · zeroized sudo -S",
+        "status": "대기 중 (.strict)",
+        "meta": "E2EE HPKE"
+      }
+    ],
+    "longStringSample": "oozoofrog-macmini.taild65e84.ts.net:5900 · dev.oozoofrog.FrolothRemoteIOS · io.froloth.remote.vnc-credentials",
+    "emptyState": {
+      "title": "저장된 Mac 호스트가 없습니다",
+      "body": "Mac의 Tailscale IP(100.64.0.0/10) 또는 MagicDNS(.ts.net) 주소를 추가해 Apple ARD 원격 제어를 시작하세요.",
+      "action": "Mac 호스트 추가"
+    },
+    "errorState": {
+      "title": "Tailscale 피어 정책에 의해 연결이 차단되었습니다",
+      "body": "호스트가 Tailscale 대역(100.64.0.0/10 · fd7a:115c:a1e0::/48 · *.ts.net)에 속하지 않습니다. 비-Tailscale 연결을 허용하려면 호스트 설정을 확인하세요.",
+      "retryLabel": "신뢰 정책 확인"
+    }
+  }
+}
