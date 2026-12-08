@@ -231,6 +231,25 @@ public enum GateSubcommand: Equatable, Sendable {
     )
 }
 
+public enum RemoteSubcommand: Equatable, Sendable {
+    /// `host` is bare (no port, no brackets). `port == nil` means "default 5900" at execution time.
+    case probe(host: String, port: UInt16?, timeoutSeconds: Int?, jsonOutput: Bool)
+    case hostsList(jsonOutput: Bool)
+    case hostsAdd(
+        name: String,
+        host: String,
+        port: UInt16?,
+        authKind: RemoteAuthKind,
+        username: String?,
+        trust: RemoteTrustRequirement,
+        allowNonTailscale: Bool,
+        vaultKeyName: String?,
+        jsonOutput: Bool
+    )
+    case hostsRemove(selector: String, jsonOutput: Bool)
+    case status(jsonOutput: Bool)
+}
+
 public enum CLICommand: Equatable, Sendable {
     case importClipboard(
         keyName: String,
@@ -310,6 +329,7 @@ public enum CLICommand: Equatable, Sendable {
     case gate(GateSubcommand)
     case drop(DropSubcommand)
     case bridge(BridgeSubcommand)
+    case remote(RemoteSubcommand)
     case webLogin(WebLoginCommand)
     case webRequest(WebRequestCommand)
     case status(keyName: String)
@@ -348,6 +368,10 @@ public enum CLIParseError: Error, Equatable, CustomStringConvertible {
     case invalidKeyValuePair(option: String, value: String)
     case conflictingOptions(String, String)
     case invalidGateAction(String)
+    case invalidRemoteAuth(String)
+    case invalidRemoteTrust(String)
+    case invalidRemoteEndpoint(String)
+    case remoteTrustMismatch(auth: String, required: String)
 
     public var exitCode: Int32 { 2 }
 
@@ -401,13 +425,22 @@ public enum CLIParseError: Error, Equatable, CustomStringConvertible {
             return "Options '\(lhs)' and '\(rhs)' cannot be used together."
         case let .invalidGateAction(raw):
             return "Invalid --action value '\(raw)'. Expected one of: xcode-mcp-approve, xcode-mcp-allow-folder."
+        case let .invalidRemoteAuth(raw):
+            return "Invalid --auth value '\(raw)'. Expected one of: ard, vnc, none."
+        case let .invalidRemoteTrust(raw):
+            return "Invalid --trust value '\(raw)'. Expected one of: strict_ard, allow_legacy_vnc, allow_unauthenticated."
+        case let .invalidRemoteEndpoint(raw):
+            return "Invalid remote endpoint '\(raw)'. Expected <host>, <host>:<port>, or [<ipv6>]:<port>."
+        case let .remoteTrustMismatch(auth, required):
+            return "--auth \(auth) requires an explicit '--trust \(required)'; the default strict_ard trust refuses it (fail closed)."
         }
     }
 }
 
 public enum CLIParser {
     public static let usageText = """
-    kc-secret - macOS Keychain secret handoff CLI (local & remote out-of-band)
+    kc-secret / froloth-remote - macOS Keychain secret handoff CLI (local & remote out-of-band)
+    (`froloth-remote` is the FrolothRemote binary; `kc-secret` stays fully compatible and exposes the same commands.)
 
     USAGE:
       kc-secret auth init [--label <LABEL>] [--force]
@@ -429,6 +462,11 @@ public enum CLIParser {
       kc-secret drop create <KEY_NAME> [--mode link|peer] [--recipient-key <B64>] [--hint <TEXT>] [--ttl <SEC>] [--reason <TEXT>] [--json]
       kc-secret bridge (list | enroll --key <VAULT_KEY> --service <SVC> --account <ACCT> [--class genp|inet] | remove --key <VAULT_KEY> | sync-drift) [--json]
       kc-secret mcp
+      kc-secret remote probe <HOST>[:PORT] [--port <PORT>] [--timeout <SEC>] [--json]
+      kc-secret remote hosts list [--json]
+      kc-secret remote hosts add --name <NAME> --host <HOST> [--port <PORT>] [--auth ard|vnc|none] [--username <USER>] [--trust strict_ard|allow_legacy_vnc|allow_unauthenticated] [--allow-non-tailscale] [--vault-key <KEY>] [--json]
+      kc-secret remote hosts remove <NAME|HOST|ID> [--json]
+      kc-secret remote status [--json]
       kc-secret web-login --domain <HOST> --key <KEY> --login-url <URL> --session <SESSION_KEY> [--user-field <F>] [--pass-field <F>] [--username <U>] [--extra <K=V>]... [--ttl <SEC>] [--remote] [--standalone-local] [--reason <TEXT>] [--dry-run] [--json]
       kc-secret web-request --session <SESSION_KEY> --domain <HOST> --url <URL> [--method <METHOD>] [--form <K=V>]... [--form-file <K=PATH>]... [--header <K:V>]... [--remote] [--standalone-local] [--reason <TEXT>] [--dry-run] [--json]
       kc-secret status <KEY_NAME> [--json]
@@ -446,6 +484,7 @@ public enum CLIParser {
       set               Store a secret from interactive no-echo TTY or --gui native dialog (non-TTY piped stdin is blocked).
       import-clipboard  Read secret from macOS clipboard, store in Keychain/Vault, and clear clipboard.
       run               Inject secrets via env/FD/stdin into a child process with real-time [REDACTED] output filtering.
+      remote            FrolothRemote RFB hosts: credential-free probe, zero-plaintext host registry, status. Passwords are never accepted as arguments.
       web-login         Perform domain-bound HTTPS login in memory and store encrypted session cookies in the Vault.
       web-request       Send an authenticated HTTPS request to a bound domain using an encrypted Vault session.
       status            Show masked preview, byte length, policy, and modification timestamp for a key.
@@ -500,6 +539,8 @@ public enum CLIParser {
             return try parseDrop(rest)
         case "bridge":
             return try parseBridge(rest)
+        case "remote":
+            return try parseRemote(rest)
         case "web-login":
             return try parseWebLogin(rest)
         case "web-request":
@@ -1286,6 +1327,224 @@ public enum CLIParser {
             }
         }
         return .migrate(deleteLegacy: deleteLegacy, jsonOutput: jsonOutput)
+    }
+
+    // MARK: remote (FrolothRemote)
+
+    /// Splits `<host>`, `<host>:<port>`, `[<ipv6>]`, `[<ipv6>]:<port>` or a bare IPv6 literal.
+    public static func parseRemoteEndpoint(_ raw: String) throws -> (host: String, port: UInt16?) {
+        let text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else { throw CLIParseError.invalidRemoteEndpoint(raw) }
+        func port(_ value: Substring) throws -> UInt16 {
+            guard let parsed = UInt16(value), parsed != 0 else { throw CLIParseError.invalidPort(String(value)) }
+            return parsed
+        }
+        if text.hasPrefix("[") {
+            guard let close = text.firstIndex(of: "]") else { throw CLIParseError.invalidRemoteEndpoint(raw) }
+            let host = String(text[text.index(after: text.startIndex)..<close])
+            guard !host.isEmpty else { throw CLIParseError.invalidRemoteEndpoint(raw) }
+            let tail = text[text.index(after: close)...]
+            if tail.isEmpty { return (host, nil) }
+            guard tail.hasPrefix(":") else { throw CLIParseError.invalidRemoteEndpoint(raw) }
+            return (host, try port(tail.dropFirst()))
+        }
+        let colons = text.filter { $0 == ":" }.count
+        if colons == 0 { return (text, nil) }
+        if colons == 1, let idx = text.firstIndex(of: ":") {
+            let host = String(text[..<idx])
+            guard !host.isEmpty else { throw CLIParseError.invalidRemoteEndpoint(raw) }
+            return (host, try port(text[text.index(after: idx)...]))
+        }
+        return (text, nil) // bare IPv6 literal
+    }
+
+    private static func isRemotePasswordFlag(_ arg: String) -> Bool {
+        let name = arg.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? arg
+        return ["--password", "--passwd", "--pass", "--secret"].contains(name)
+    }
+
+    private static func parseRemote(_ args: [String]) throws -> CLICommand {
+        guard let sub = args.first else { throw CLIParseError.missingSubcommand }
+        if sub == "--help" || sub == "-h" { return .help }
+        let rest = Array(args.dropFirst())
+        switch sub {
+        case "probe": return try parseRemoteProbe(rest)
+        case "hosts": return try parseRemoteHosts(rest)
+        case "status":
+            var json = false
+            for arg in rest {
+                switch arg {
+                case "--help", "-h": return .help
+                case "--json": json = true
+                default: throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
+                }
+            }
+            return .remote(.status(jsonOutput: json))
+        default:
+            throw CLIParseError.unknownSubcommand("remote \(sub)")
+        }
+    }
+
+    private static func parseRemoteProbe(_ args: [String]) throws -> CLICommand {
+        var endpoint: String?
+        var explicitPort: UInt16?
+        var timeout: Int?
+        var json = false
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
+            if isRemotePasswordFlag(arg) { throw CLIParseError.secretPassedAsArgument }
+            switch arg {
+            case "--help", "-h": return .help
+            case "--json": json = true; idx += 1
+            case "--port":
+                guard idx + 1 < args.count else { throw CLIParseError.missingOptionValue(arg) }
+                guard let p = UInt16(args[idx + 1]), p != 0 else { throw CLIParseError.invalidPort(args[idx + 1]) }
+                explicitPort = p; idx += 2
+            case "--timeout":
+                guard idx + 1 < args.count else { throw CLIParseError.missingOptionValue(arg) }
+                timeout = try parsePositiveTimeout(args[idx + 1]); idx += 2
+            default:
+                if arg.hasPrefix("--port=") {
+                    let raw = String(arg.dropFirst("--port=".count))
+                    guard let p = UInt16(raw), p != 0 else { throw CLIParseError.invalidPort(raw) }
+                    explicitPort = p
+                } else if arg.hasPrefix("--timeout=") {
+                    timeout = try parsePositiveTimeout(String(arg.dropFirst("--timeout=".count)))
+                } else if arg.hasPrefix("-") {
+                    throw CLIParseError.unknownOption(arg)
+                } else if endpoint == nil {
+                    endpoint = arg
+                } else {
+                    throw CLIParseError.unexpectedArgument(arg)
+                }
+                idx += 1
+            }
+        }
+        guard let endpoint else { throw CLIParseError.missingRequiredOption("<HOST>", subcommand: "remote probe") }
+        let parsed = try parseRemoteEndpoint(endpoint)
+        if let embedded = parsed.port, let explicitPort, embedded != explicitPort {
+            throw CLIParseError.conflictingOptions("<HOST>:\(embedded)", "--port \(explicitPort)")
+        }
+        return .remote(.probe(host: parsed.host, port: explicitPort ?? parsed.port, timeoutSeconds: timeout, jsonOutput: json))
+    }
+
+    private static func parseRemoteHosts(_ args: [String]) throws -> CLICommand {
+        guard let sub = args.first else { throw CLIParseError.missingSubcommand }
+        if sub == "--help" || sub == "-h" { return .help }
+        let rest = Array(args.dropFirst())
+        switch sub {
+        case "list":
+            var json = false
+            for arg in rest {
+                switch arg {
+                case "--help", "-h": return .help
+                case "--json": json = true
+                default: throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
+                }
+            }
+            return .remote(.hostsList(jsonOutput: json))
+        case "remove":
+            var selector: String?
+            var json = false
+            for arg in rest {
+                switch arg {
+                case "--help", "-h": return .help
+                case "--json": json = true
+                default:
+                    if arg.hasPrefix("-") { throw CLIParseError.unknownOption(arg) }
+                    guard selector == nil else { throw CLIParseError.unexpectedArgument(arg) }
+                    selector = arg
+                }
+            }
+            guard let selector else { throw CLIParseError.missingRequiredOption("<SELECTOR>", subcommand: "remote hosts remove") }
+            return .remote(.hostsRemove(selector: selector, jsonOutput: json))
+        case "add":
+            return try parseRemoteHostsAdd(rest)
+        default:
+            throw CLIParseError.unknownSubcommand("remote hosts \(sub)")
+        }
+    }
+
+    private static func parseRemoteHostsAdd(_ args: [String]) throws -> CLICommand {
+        var name: String?
+        var host: String?
+        var port: UInt16?
+        var authKind: RemoteAuthKind = .appleAccountARD
+        var username: String?
+        var trust: RemoteTrustRequirement?
+        var allowNonTailscale = false
+        var vaultKey: String?
+        var json = false
+
+        func value(_ index: Int, _ option: String) throws -> String {
+            guard index + 1 < args.count else { throw CLIParseError.missingOptionValue(option) }
+            return args[index + 1]
+        }
+
+        var idx = 0
+        while idx < args.count {
+            let arg = args[idx]
+            if isRemotePasswordFlag(arg) { throw CLIParseError.secretPassedAsArgument }
+            switch arg {
+            case "--help", "-h": return .help
+            case "--json": json = true; idx += 1
+            case "--allow-non-tailscale": allowNonTailscale = true; idx += 1
+            case "--name": name = try value(idx, arg); idx += 2
+            case "--host": host = try value(idx, arg); idx += 2
+            case "--username": username = try value(idx, arg); idx += 2
+            case "--vault-key": vaultKey = try value(idx, arg); idx += 2
+            case "--port":
+                let raw = try value(idx, arg)
+                guard let p = UInt16(raw), p != 0 else { throw CLIParseError.invalidPort(raw) }
+                port = p; idx += 2
+            case "--auth":
+                let raw = try value(idx, arg)
+                guard let kind = RemoteAuthKind(rawValue: raw.lowercased()) else { throw CLIParseError.invalidRemoteAuth(raw) }
+                authKind = kind; idx += 2
+            case "--trust":
+                let raw = try value(idx, arg)
+                guard let parsed = RemoteTrustRequirement(rawValue: raw.lowercased()) else { throw CLIParseError.invalidRemoteTrust(raw) }
+                trust = parsed; idx += 2
+            default:
+                throw arg.hasPrefix("-") ? CLIParseError.unknownOption(arg) : CLIParseError.unexpectedArgument(arg)
+            }
+        }
+
+        guard let name, !name.trimmingCharacters(in: .whitespaces).isEmpty else {
+            throw CLIParseError.missingRequiredOption("--name", subcommand: "remote hosts add")
+        }
+        guard let host else { throw CLIParseError.missingRequiredOption("--host", subcommand: "remote hosts add") }
+        let endpoint = try parseRemoteEndpoint(host)
+        if let embedded = endpoint.port, let port, embedded != port {
+            throw CLIParseError.conflictingOptions("--host \(host)", "--port \(port)")
+        }
+        if let vaultKey { try validateKey(vaultKey) }
+
+        // Fail closed: weaker auth kinds require an explicit, matching trust requirement.
+        let required: RemoteTrustRequirement? = switch authKind {
+        case .appleAccountARD: nil
+        case .vncPassword: .allowLegacyVNC
+        case .none: .allowUnauthenticated
+        }
+        if let required {
+            // `allow_unauthenticated` is a superset of `allow_legacy_vnc`.
+            let satisfied = trust == required || (authKind == .vncPassword && trust == .allowUnauthenticated)
+            if !satisfied {
+                throw CLIParseError.remoteTrustMismatch(auth: authKind.rawValue, required: required.rawValue)
+            }
+        }
+        return .remote(.hostsAdd(
+            name: name,
+            host: endpoint.host,
+            port: port ?? endpoint.port,
+            authKind: authKind,
+            username: username,
+            trust: trust ?? .strictAppleARD,
+            allowNonTailscale: allowNonTailscale,
+            vaultKeyName: vaultKey,
+            jsonOutput: json
+        ))
     }
 
     private static func parseAgentGuide(_ args: [String]) throws -> CLICommand {

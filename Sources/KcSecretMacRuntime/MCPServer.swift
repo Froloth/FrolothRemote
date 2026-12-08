@@ -1,6 +1,82 @@
 import Foundation
 import KcSecretDomain
 import KcSecretProtocol
+import KcSecretStorage
+import RFBKit
+
+/// Credential-free RFB probe seam shared by the CLI (`remote probe`) and MCP (`probe_remote_host`).
+/// Tests inject a deterministic closure; production uses `RFBServerProbe.probe`.
+public typealias RemoteHostProbe = @Sendable (_ host: String, _ port: UInt16, _ timeoutSeconds: TimeInterval) async throws -> RFBProbeResult
+
+/// Zero-plaintext JSON shaping and helpers for remote-host probe output. Contains no secret fields.
+public enum RemoteProbeSupport {
+    public static let defaultTimeoutSeconds: TimeInterval = 5
+    public static let maxTimeoutSeconds: TimeInterval = 60
+
+    public static let liveProbe: RemoteHostProbe = { host, port, timeout in
+        try await RFBServerProbe.probe(host: host, port: port, timeoutSeconds: timeout)
+    }
+
+    /// Strict ARD gate: ARD offered, and neither weak VNC nor unauthenticated access offered.
+    public static func satisfiesStrictARD(_ result: RFBProbeResult) -> Bool {
+        result.supportsAppleARD && !result.allowsWeakVNC && !result.allowsUnauthenticated
+    }
+
+    public static func dictionary(_ result: RFBProbeResult) -> [String: Any] {
+        [
+            "host": result.host,
+            "port": Int(result.port),
+            "protocol_banner": result.protocolBanner,
+            "offered_security_types": result.offeredSecurityTypes.map { Int($0) },
+            "supports_apple_ard": result.supportsAppleARD,
+            "allows_weak_vnc": result.allowsWeakVNC,
+            "allows_unauthenticated": result.allowsUnauthenticated,
+            "is_tailscale_host": result.isTailscaleHost,
+            "latency_ms": result.latencyMilliseconds,
+            "satisfies_strict_ard": satisfiesStrictARD(result),
+        ]
+    }
+
+    /// Best-effort: stores the probe banner and security types on a matching saved profile.
+    /// Returns the profile id when one matched and was updated.
+    @discardableResult
+    public static func recordIfSaved(
+        _ result: RFBProbeResult,
+        registry: RemoteHostRegistry,
+        selector: String
+    ) -> UUID? {
+        guard let profile = (try? registry.profile(matchingHostOrName: selector)) ?? nil else { return nil }
+        guard (try? registry.recordProbe(
+            id: profile.id,
+            banner: result.protocolBanner,
+            securityTypes: result.offeredSecurityTypes
+        )) != nil else { return nil }
+        return profile.id
+    }
+
+    private final class ResultBox<Value: Sendable>: @unchecked Sendable {
+        var result: Result<Value, any Error>?
+    }
+
+    /// Runs an async operation to completion from a synchronous (non-main-actor) call site.
+    public static func runBlocking<Value: Sendable>(
+        _ operation: @escaping @Sendable () async throws -> Value
+    ) throws -> Value {
+        let box = ResultBox<Value>()
+        let semaphore = DispatchSemaphore(value: 0)
+        Task.detached {
+            do {
+                box.result = .success(try await operation())
+            } catch {
+                box.result = .failure(error)
+            }
+            semaphore.signal()
+        }
+        semaphore.wait()
+        guard let result = box.result else { throw CancellationError() }
+        return try result.get()
+    }
+}
 
 /// Zero-plaintext JSON-RPC 2.0 Model Context Protocol (MCP) server exposing `kc-secret` broker capabilities.
 /// Plaintext secret values are never returned in any tool result; callers receive metadata, opaque `lease_id`s,
@@ -9,9 +85,17 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
     public static let protocolVersion = "2024-11-05"
 
     private let ipcClient: DaemonIPCClient
+    private let remoteRegistry: RemoteHostRegistry
+    private let remoteProbe: RemoteHostProbe
 
-    public init(ipcClient: DaemonIPCClient = UnixSocketIPCClient()) {
+    public init(
+        ipcClient: DaemonIPCClient = UnixSocketIPCClient(),
+        remoteRegistry: RemoteHostRegistry = RemoteHostRegistry(),
+        remoteProbe: @escaping RemoteHostProbe = RemoteProbeSupport.liveProbe
+    ) {
         self.ipcClient = ipcClient
+        self.remoteRegistry = remoteRegistry
+        self.remoteProbe = remoteProbe
     }
 
     public func runStdioLoop(
@@ -198,6 +282,62 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
 
     private func dispatchTool(name: String, arguments: [String: Any]) throws -> [String: Any] {
         switch name {
+        case "list_remote_hosts":
+            // Local registry only: no daemon round-trip, no passwords (summaries carry `hasStoredCredential` only).
+            let summaries: [RemoteHostSummary]
+            do {
+                summaries = try remoteRegistry.summaries()
+            } catch {
+                throw MCPToolFailure(code: "remote_registry_error", message: "\(error)", nextAction: nil)
+            }
+            let encoder = JSONEncoder()
+            encoder.dateEncodingStrategy = .iso8601
+            let data = try encoder.encode(summaries)
+            let hosts = try JSONSerialization.jsonObject(with: data) as? [[String: Any]] ?? []
+            return ["hosts": hosts, "count": hosts.count]
+
+        case "probe_remote_host":
+            let host = try requiredString(arguments, key: "host").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !host.isEmpty else {
+                throw MCPToolFailure(code: "invalid_usage", message: "host must not be empty.", nextAction: nil)
+            }
+            var port: UInt16 = RemoteHostProfile.defaultPort
+            if let raw = arguments["port"], !(raw is NSNull) {
+                guard let number = (raw as? NSNumber)?.intValue, (1...65535).contains(number) else {
+                    throw MCPToolFailure(code: "invalid_usage", message: "port must be an integer in 1...65535.", nextAction: nil)
+                }
+                port = UInt16(number)
+            }
+            var timeout = RemoteProbeSupport.defaultTimeoutSeconds
+            if let raw = arguments["timeout_seconds"], !(raw is NSNull) {
+                guard let value = (raw as? NSNumber)?.doubleValue, value > 0, value <= RemoteProbeSupport.maxTimeoutSeconds else {
+                    throw MCPToolFailure(
+                        code: "invalid_usage",
+                        message: "timeout_seconds must be in (0, \(Int(RemoteProbeSupport.maxTimeoutSeconds))].",
+                        nextAction: nil
+                    )
+                }
+                timeout = value
+            }
+            let probe = remoteProbe
+            let probePort = port
+            let probeTimeout = timeout
+            let result: RFBProbeResult
+            do {
+                result = try RemoteProbeSupport.runBlocking { try await probe(host, probePort, probeTimeout) }
+            } catch {
+                throw MCPToolFailure(
+                    code: "probe_failed",
+                    message: "RFB probe of \(host):\(port) failed: \(error)",
+                    nextAction: "Check that Screen Sharing is enabled and the host is reachable (e.g. over Tailscale)."
+                )
+            }
+            var payload = RemoteProbeSupport.dictionary(result)
+            if let id = RemoteProbeSupport.recordIfSaved(result, registry: remoteRegistry, selector: host) {
+                payload["recorded_profile_id"] = id.uuidString
+            }
+            return payload
+
         case "list_secrets":
             let response = try sendOrThrow(IPCRequestEnvelope(method: .listKeys))
             let items: [[String: Any]] = (response.keys ?? []).map { item in
@@ -582,6 +722,24 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
 
     public static var toolDefinitions: [[String: Any]] {
         [
+        [
+            "name": "list_remote_hosts",
+            "description": "List saved FrolothRemote host profiles (name, host, port, auth kind, trust requirement, Tailscale flag, stored-credential flag, last probe). Zero-plaintext: never returns passwords.",
+            "inputSchema": ["type": "object", "properties": [:]],
+        ],
+        [
+            "name": "probe_remote_host",
+            "description": "Credential-free RFB handshake probe of a remote host: protocol banner, offered security types, Apple ARD / weak VNC / unauthenticated flags, Tailscale flag, latency, and satisfies_strict_ard. Sends no credentials.",
+            "inputSchema": [
+                "type": "object",
+                "properties": [
+                    "host": ["type": "string"],
+                    "port": ["type": "integer", "description": "TCP port (default 5900)."],
+                    "timeout_seconds": ["type": "number", "description": "Probe timeout in seconds (default 5, max 60)."],
+                ],
+                "required": ["host"],
+            ],
+        ],
         [
             "name": "list_secrets",
             "description": "List stored secret metadata (names, domains, usernames, masked previews). Never returns plaintext.",
