@@ -1,4 +1,36 @@
-# kc-secret
+# FrolothRemote (formerly kc-secret)
+
+FrolothRemote keeps the full `kc-secret` zero-plaintext secret broker and adds **remote control of Macs** (RFB 3.8 with Apple Remote Desktop auth over Tailscale) on the same trust fabric. Two CLI binaries ship from one codebase and one command set:
+
+| Binary | Role |
+|---|---|
+| `froloth-remote` | FrolothRemote CLI (new name). |
+| `kc-secret` | Original name. Fully compatible: every subcommand, flag, env var, exit code (`0`..`8`) and Keychain service keeps working. |
+
+Architecture, layers, and wave status: [docs/froloth-remote-architecture.md](docs/froloth-remote-architecture.md).
+
+### Migrating from `kc-secret`
+
+Nothing has to change. When you want the new name, pick one:
+
+```sh
+swift build -c release --product froloth-remote --product kc-secret   # dual binaries (both stay installable)
+ln -sf ~/.local/bin/froloth-remote ~/.local/bin/kc-secret             # or: make kc-secret an alias of froloth-remote
+```
+
+Secrets stored under `io.kc-secret.cli` or `dev.oozoofrog.kc-secret` (plus any `FROLOTH_REMOTE_SERVICE` / `KC_SECRET_SERVICE` override) are read and migrated transparently by both binaries; no Keychain namespace is renamed.
+
+### Remote commands (`froloth-remote remote …`, also `kc-secret remote …`)
+
+```sh
+froloth-remote remote probe 100.112.88.120 --json     # credential-free RFB probe: banner, security types, ARD/VNC flags, latency, satisfies_strict_ard
+froloth-remote remote hosts list --json               # zero-plaintext host summaries
+froloth-remote remote hosts add --name "Mac mini" --host 100.112.88.120 --username me   # strict_ard by default
+froloth-remote remote hosts remove "Mac mini"         # deletes the profile and its Keychain credential
+froloth-remote remote status --json                   # host count, default trust, legacy Keychain service chain, binaries
+```
+
+Passwords are never accepted on argv (`--password` exits 2). Weaker auth is opt-in per host (`--auth vnc --trust allow_legacy_vnc`), and non-Tailscale hosts need `--allow-non-tailscale`.
 
 `kc-secret` v3 is an **Any-One-Device-Wins, Zero-Plaintext Secret Broker & Multi-Device Vault** across macOS, iPhone/iPad, Apple Watch, WebAuthn Passkeys, AI coding agents (CLI & MCP), and human recipients.
 
@@ -18,7 +50,7 @@
    - CLI ↔ Daemon IPC uses `0700`/`0600` Unix Domain Sockets with `lstat` symlink protection and bidirectional **`LOCAL_PEERTOKEN` (`audit_token_t`) + `SecCodeCopyGuestWithAttributes` + process lineage** mutual authentication.
    - **`kc-secret run`** executes subprocesses inside the broker daemon and returns only `[REDACTED]` stdout/stderr. Plaintext secrets never cross `ipc.sock`.
    - **Capability Leases** (`issue`, `delegate`, `revoke`, `exec`, `http`) issue opaque `lease_id` handles with monotonic `ContinuousClock` TTLs, atomic parent-budget debiting on delegation, and cascading subtree revocation.
-   - **`kc-secret mcp`** runs a JSON-RPC 2.0 stdio MCP server exposing 9 zero-plaintext tools (`list_secrets`, `secret_status`, `request_secret_from_owner`, `request_lease`, `delegate_lease`, `revoke_lease`, `http_request_with_lease`, `exec_with_lease`, `create_sealed_drop`).
+   - **`kc-secret mcp`** runs a JSON-RPC 2.0 stdio MCP server exposing 13 zero-plaintext tools (`list_secrets`, `secret_status`, `request_secret_from_owner`, `request_lease`, `delegate_lease`, `revoke_lease`, `http_request_with_lease`, `exec_with_lease`, `create_sealed_drop`, `list_pending_host_gates`, `request_host_gate_approval`, plus the remote tools `list_remote_hosts` and `probe_remote_host`, which need no daemon).
    - **Fail-Closed CLI**: Refuses unbrokered execution when `KCSecretMac` is unreachable (`exit 8`) unless explicitly opted in with `--standalone-local` + mandatory `LocalAuthentication`.
 
 4. **`login.keychain-db` Bridge & E2EE Sealed Drops**:
@@ -56,7 +88,7 @@ For signed hardware deployment with personal iCloud Keychain & CloudKit entitlem
 
 ## Agent Discovery
 
-Run `kc-secret agent-guide --json` or load [skills/kc-secret/SKILL.md](skills/kc-secret/SKILL.md).
+Run `froloth-remote agent-guide --json` (or `kc-secret agent-guide --json`) or load [skills/kc-secret/SKILL.md](skills/kc-secret/SKILL.md).
 
 ## License
 

@@ -407,6 +407,7 @@ struct PhaseBV3BrokerAndMCPTests {
             "request_lease", "delegate_lease", "revoke_lease",
             "http_request_with_lease", "exec_with_lease", "create_sealed_drop",
             "list_pending_host_gates", "request_host_gate_approval",
+            "list_remote_hosts", "probe_remote_host",
         ]))
 
         func callTool(_ id: Int, name: String, args: [String: Any]) throws -> (text: String, isError: Bool) {

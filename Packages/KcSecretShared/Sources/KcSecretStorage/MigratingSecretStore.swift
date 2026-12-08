@@ -38,6 +38,22 @@ public final class MigratingSecretStore: SecretStore {
         self.now = now
     }
 
+    /// Builds a migrating store whose legacy side searches every known kc-secret Keychain
+    /// service (resolved override, `io.kc-secret.cli`, `dev.oozoofrog.kc-secret`) in order.
+    public static func withDefaultLegacyFallback(
+        primary: EncryptedVaultStore,
+        environment: [String: String] = ProcessInfo.processInfo.environment,
+        now: @escaping () -> Date = { Date() }
+    ) -> MigratingSecretStore {
+        MigratingSecretStore(
+            primary: primary,
+            legacy: MultiServiceKeychainStore(
+                services: KcSecretServiceDefaults.resolvedLegacyServices(environment: environment)
+            ),
+            now: now
+        )
+    }
+
     public func set(name: String, secret: String, policy: SecretPolicy) throws {
         try primary.set(name: name, secret: secret, policy: policy)
     }

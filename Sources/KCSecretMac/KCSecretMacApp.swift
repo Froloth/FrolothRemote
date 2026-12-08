@@ -103,7 +103,7 @@ final class KCSecretMacAppModel: ObservableObject {
             allowLocalOSSFallback: true
         )
         let vault = EncryptedVaultStore(keyringStore: keyring)
-        let migratingStore = MigratingSecretStore(primary: vault, legacy: KeychainSecretStore())
+        let migratingStore = MigratingSecretStore.withDefaultLegacyFallback(primary: vault)
         let auditLog = AuditLogStore()
         let localAuth = SystemLocalAuthenticator()
         let swiftail = SwiftailTransportProvider()
