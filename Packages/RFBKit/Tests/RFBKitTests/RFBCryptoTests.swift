@@ -154,4 +154,62 @@ struct RFBCryptoTests {
         #expect(result.wirePayload.prefix(128) == expectedCiphertext)
         #expect(result.wirePayload.suffix(128) == expectedClientPub)
     }
+
+    @Test("BigUInt modular exponentiation handles zero, one, even moduli, and base > modulus")
+    func bigUIntModExpEdgeCases() {
+        #expect(BigUInt(42).modExp(exponent: .zero, modulus: BigUInt(97)) == .one)
+        #expect(BigUInt.zero.modExp(exponent: BigUInt(5), modulus: BigUInt(97)) == .zero)
+        #expect(BigUInt(42).modExp(exponent: BigUInt(5), modulus: .one) == .zero)
+        // Even modulus fallback: 3^7 mod 100 == 2187 mod 100 == 87
+        #expect(BigUInt(3).modExp(exponent: BigUInt(7), modulus: BigUInt(100)) == BigUInt(87))
+        // Base > odd modulus: 1000^13 mod 497 == 6^13 mod 497 == 202
+        #expect(BigUInt(1000).modExp(exponent: BigUInt(13), modulus: BigUInt(497)) == BigUInt(202))
+    }
+
+    @Test("Apple DH Type 30 matches independent 4096-bit (512-byte) macOS Screen Sharing vector")
+    func appleDHType30_4096BitVector() throws {
+        var primeBytes = [UInt8](repeating: 0xFF, count: 512)
+        primeBytes[0] = 0xE3
+        primeBytes[511] = 0xFD
+        let prime = Data(primeBytes)
+
+        var serverPubBytes = [UInt8](repeating: 0xAB, count: 512)
+        serverPubBytes[0] = 0x7F
+        let serverPub = Data(serverPubBytes)
+
+        var privBytes = [UInt8](repeating: 0x5A, count: 32)
+        privBytes[0] = 0x81
+        let priv = Data(privBytes)
+
+        let result = try RFBCrypto.appleDHResponse(
+            generator: 5,
+            keyLength: 512,
+            prime: prime,
+            serverPublicKey: serverPub,
+            username: "oozoofrog",
+            password: "s3cr3t-pass!",
+            privateKeyData: priv
+        )
+
+        #expect(result.clientPublicKey.count == 512)
+        #expect(result.sharedSecret.count == 512)
+        #expect(result.wirePayload.count == 128 + 512)
+        #expect(result.clientPublicKey.prefix(16) == dataFromHex("9af1d7fea230e91afcdd03990427b1d5"))
+        #expect(result.clientPublicKey.suffix(16) == dataFromHex("3ffd0b08a59a5c1add411e358239945d"))
+        #expect(result.aesKey == dataFromHex("cc35ab683c9e81e7acebf4fae1a782c3"))
+
+        // Also exercise the live random 256-bit private key path against a 512-byte prime.
+        let liveRandom = try RFBCrypto.appleDHResponse(
+            generator: 5,
+            keyLength: 512,
+            prime: prime,
+            serverPublicKey: serverPub,
+            username: "oozoofrog",
+            password: "s3cr3t-pass!",
+            privateKeyData: nil
+        )
+        #expect(liveRandom.clientPublicKey.count == 512)
+        #expect(liveRandom.wirePayload.count == 128 + 512)
+        #expect(liveRandom.aesKey.count == 16)
+    }
 }

@@ -308,10 +308,19 @@ public struct BigUInt: Sendable, Equatable, Comparable, Hashable {
         lhs.quotientAndRemainder(dividingBy: rhs).remainder
     }
 
-    /// Computes `(self ^ exponent) mod modulus` using binary square-and-multiply.
+    /// Computes `(self ^ exponent) mod modulus`.
+    ///
+    /// Uses 64-bit Montgomery multiplication (CIOS) for odd moduli (including all cryptographic DH primes)
+    /// so 4096-bit modular exponentiation finishes in milliseconds even in unoptimized Debug builds.
     public func modExp(exponent: BigUInt, modulus: BigUInt) -> BigUInt {
         precondition(!modulus.isZero, "Modulus must be non-zero")
         if modulus == .one { return .zero }
+        if exponent.isZero { return .one }
+        if self.isZero { return .zero }
+
+        if let lowestLimb = modulus.limbs.first, (lowestLimb & 1) == 1 {
+            return modExpMontgomery(exponent: exponent, modulus: modulus)
+        }
 
         var result = BigUInt.one
         var base = self % modulus
@@ -327,5 +336,197 @@ public struct BigUInt: Sendable, Equatable, Comparable, Hashable {
             }
         }
         return result
+    }
+
+    // MARK: - 64-bit Montgomery Modular Exponentiation (CIOS)
+
+    private func toWords64(count n: Int) -> [UInt64] {
+        var words = [UInt64](repeating: 0, count: n)
+        let limbCount = limbs.count
+        for i in 0..<n {
+            let lowIdx = i * 2
+            let highIdx = lowIdx + 1
+            let lo = lowIdx < limbCount ? UInt64(limbs[lowIdx]) : 0
+            let hi = highIdx < limbCount ? UInt64(limbs[highIdx]) : 0
+            words[i] = lo | (hi << 32)
+        }
+        return words
+    }
+
+    private static func fromWords64(_ words: [UInt64]) -> BigUInt {
+        var limbs = [UInt32]()
+        limbs.reserveCapacity(words.count * 2)
+        for w in words {
+            limbs.append(UInt32(truncatingIfNeeded: w))
+            limbs.append(UInt32(truncatingIfNeeded: w >> 32))
+        }
+        return BigUInt(limbs: limbs)
+    }
+
+    private func modExpMontgomery(exponent: BigUInt, modulus: BigUInt) -> BigUInt {
+        let n = (modulus.limbs.count + 1) / 2
+        let m = modulus.toWords64(count: n)
+
+        // Compute nPrime = -m[0]^{-1} mod 2^64 via Newton-Raphson (6 iterations for 64 bits).
+        let m0 = m[0]
+        var inv: UInt64 = 1
+        for _ in 0..<6 {
+            inv = inv &* (2 &- m0 &* inv)
+        }
+        let nPrime: UInt64 = 0 &- inv
+
+        let rModM = BigUInt.one.shiftedLeft(bits: n * 64) % modulus
+        let r2ModM = (rModM * rModM) % modulus
+        let baseReduced = self % modulus
+
+        let r2Words = r2ModM.toWords64(count: n)
+        let baseWords = baseReduced.toWords64(count: n)
+        var acc = rModM.toWords64(count: n)
+        var baseMont = [UInt64](repeating: 0, count: n)
+        var next = [UInt64](repeating: 0, count: n)
+        var scratch = [UInt64](repeating: 0, count: n + 2)
+
+        Self.montgomeryMultiply(
+            a: baseWords,
+            b: r2Words,
+            m: m,
+            nPrime: nPrime,
+            scratch: &scratch,
+            out: &baseMont
+        )
+
+        let bits = exponent.bitWidth
+        for bitIndex in 0..<bits {
+            let limbIndex = bitIndex / 32
+            let bitOffset = bitIndex % 32
+            if ((exponent.limbs[limbIndex] >> bitOffset) & 1) != 0 {
+                Self.montgomeryMultiply(
+                    a: acc,
+                    b: baseMont,
+                    m: m,
+                    nPrime: nPrime,
+                    scratch: &scratch,
+                    out: &next
+                )
+                swap(&acc, &next)
+            }
+            if bitIndex + 1 < bits {
+                Self.montgomeryMultiply(
+                    a: baseMont,
+                    b: baseMont,
+                    m: m,
+                    nPrime: nPrime,
+                    scratch: &scratch,
+                    out: &next
+                )
+                swap(&baseMont, &next)
+            }
+        }
+
+        // Convert out of Montgomery form: result = acc * 1 * R^{-1} mod m.
+        var oneWords = [UInt64](repeating: 0, count: n)
+        oneWords[0] = 1
+        Self.montgomeryMultiply(
+            a: acc,
+            b: oneWords,
+            m: m,
+            nPrime: nPrime,
+            scratch: &scratch,
+            out: &next
+        )
+        return Self.fromWords64(next)
+    }
+
+    /// Computes `out = a * b * R^{-1} mod m` using Coarsely Integrated Operand Scanning (CIOS).
+    /// `a`, `b`, `m`, and `out` all have `n` little-endian 64-bit limbs; `scratch` has `n + 2` limbs.
+    private static func montgomeryMultiply(
+        a: [UInt64],
+        b: [UInt64],
+        m: [UInt64],
+        nPrime: UInt64,
+        scratch: inout [UInt64],
+        out: inout [UInt64]
+    ) {
+        let n = m.count
+        a.withUnsafeBufferPointer { aBuf in
+            b.withUnsafeBufferPointer { bBuf in
+                m.withUnsafeBufferPointer { mBuf in
+                    scratch.withUnsafeMutableBufferPointer { tBuf in
+                        out.withUnsafeMutableBufferPointer { outBuf in
+                            guard let aPtr = aBuf.baseAddress,
+                                  let bPtr = bBuf.baseAddress,
+                                  let mPtr = mBuf.baseAddress,
+                                  let tPtr = tBuf.baseAddress,
+                                  let outPtr = outBuf.baseAddress else { return }
+
+                            for idx in 0..<(n + 2) {
+                                tPtr[idx] = 0
+                            }
+
+                            for i in 0..<n {
+                                let ai = aPtr[i]
+                                var carry: UInt64 = 0
+                                for j in 0..<n {
+                                    let (hi, lo) = ai.multipliedFullWidth(by: bPtr[j])
+                                    let (s1, c1) = tPtr[j].addingReportingOverflow(lo)
+                                    let (s2, c2) = s1.addingReportingOverflow(carry)
+                                    tPtr[j] = s2
+                                    carry = hi &+ (c1 ? 1 : 0) &+ (c2 ? 1 : 0)
+                                }
+                                let (sTop, cTop) = tPtr[n].addingReportingOverflow(carry)
+                                tPtr[n] = sTop
+                                tPtr[n + 1] = cTop ? 1 : 0
+
+                                let u = tPtr[0] &* nPrime
+                                let (hi0, lo0) = u.multipliedFullWidth(by: mPtr[0])
+                                let (_, c0) = tPtr[0].addingReportingOverflow(lo0)
+                                carry = hi0 &+ (c0 ? 1 : 0)
+                                for j in 1..<n {
+                                    let (hi, lo) = u.multipliedFullWidth(by: mPtr[j])
+                                    let (s1, c1) = tPtr[j].addingReportingOverflow(lo)
+                                    let (s2, c2) = s1.addingReportingOverflow(carry)
+                                    tPtr[j - 1] = s2
+                                    carry = hi &+ (c1 ? 1 : 0) &+ (c2 ? 1 : 0)
+                                }
+                                let (sn, cn) = tPtr[n].addingReportingOverflow(carry)
+                                tPtr[n - 1] = sn
+                                tPtr[n] = tPtr[n + 1] &+ (cn ? 1 : 0)
+                                tPtr[n + 1] = 0
+                            }
+
+                            var needsSubtract = tPtr[n] != 0
+                            if !needsSubtract {
+                                var idx = n - 1
+                                while idx >= 0 {
+                                    if tPtr[idx] != mPtr[idx] {
+                                        needsSubtract = tPtr[idx] > mPtr[idx]
+                                        break
+                                    }
+                                    if idx == 0 {
+                                        needsSubtract = true
+                                        break
+                                    }
+                                    idx -= 1
+                                }
+                            }
+
+                            if needsSubtract {
+                                var borrow: UInt64 = 0
+                                for i in 0..<n {
+                                    let (d1, b1) = tPtr[i].subtractingReportingOverflow(mPtr[i])
+                                    let (d2, b2) = d1.subtractingReportingOverflow(borrow)
+                                    outPtr[i] = d2
+                                    borrow = (b1 ? 1 : 0) &+ (b2 ? 1 : 0)
+                                }
+                            } else {
+                                for i in 0..<n {
+                                    outPtr[i] = tPtr[i]
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

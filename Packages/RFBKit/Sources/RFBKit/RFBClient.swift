@@ -36,8 +36,10 @@ public actor RFBClient {
     private let transport: any RFBTransport
     private let stream: RFBBufferedStream
     private let configuration: RFBClientConfiguration
+    private let handshakeTimeoutSeconds: TimeInterval
 
     private var state: RFBConnectionState = .disconnected
+    private var handshakeTimedOut = false
     private var serverInfo: RFBServerInfo?
     private var activePixelFormat: RFBPixelFormat = .bgra32
     private var fbWidth: Int = 0
@@ -46,24 +48,34 @@ public actor RFBClient {
     private var receiveTask: Task<Void, Never>?
     private var eventContinuations: [UUID: AsyncStream<RFBEvent>.Continuation] = [:]
 
-    public init(transport: any RFBTransport, configuration: RFBClientConfiguration) {
+    public init(
+        transport: any RFBTransport,
+        configuration: RFBClientConfiguration,
+        handshakeTimeoutSeconds: TimeInterval = 20
+    ) {
         self.transport = transport
         self.stream = RFBBufferedStream(transport: transport)
         self.configuration = configuration
+        self.handshakeTimeoutSeconds = handshakeTimeoutSeconds
     }
 
     public init(
         host: String,
         port: UInt16 = 5900,
         configuration: RFBClientConfiguration,
-        connectTimeoutSeconds: TimeInterval = 15
+        connectTimeoutSeconds: TimeInterval = 15,
+        handshakeTimeoutSeconds: TimeInterval = 20
     ) {
         let transport = NWConnectionTransport(
             host: host,
             port: port,
             connectTimeoutSeconds: connectTimeoutSeconds
         )
-        self.init(transport: transport, configuration: configuration)
+        self.init(
+            transport: transport,
+            configuration: configuration,
+            handshakeTimeoutSeconds: handshakeTimeoutSeconds
+        )
     }
 
     /// Subscribes to client lifecycle, framebuffer update, resize, bell, and clipboard events.
@@ -86,7 +98,17 @@ public actor RFBClient {
     /// and starts the background server message receive loop.
     @discardableResult
     public func connect() async throws -> RFBServerInfo {
+        handshakeTimedOut = false
         updateState(.connecting)
+
+        let timeoutSeconds = handshakeTimeoutSeconds
+        let handshakeWatchdog = Task { [weak self] in
+            guard timeoutSeconds > 0 else { return }
+            try? await Task.sleep(for: .seconds(timeoutSeconds))
+            guard !Task.isCancelled else { return }
+            await self?.triggerHandshakeTimeout()
+        }
+        defer { handshakeWatchdog.cancel() }
 
         do {
             try await stream.connect()
@@ -152,15 +174,27 @@ public actor RFBClient {
             emit(.framebufferResized(width: width, height: height))
 
             // 7. Request initial full framebuffer and start server read loop
+            handshakeWatchdog.cancel()
             try await requestFramebufferUpdate(incremental: false)
             startReceiveLoop()
 
             return info
         } catch {
             await stream.close()
-            let message = (error as? LocalizedError)?.errorDescription ?? error.localizedDescription
+            let finalError: any Error = handshakeTimedOut ? RFBError.connectionTimeout : error
+            let message = (finalError as? LocalizedError)?.errorDescription ?? finalError.localizedDescription
             updateState(.failed(message))
-            throw error
+            throw finalError
+        }
+    }
+
+    private func triggerHandshakeTimeout() async {
+        switch state {
+        case .connecting, .authenticating:
+            handshakeTimedOut = true
+            await stream.close()
+        case .connected, .disconnected, .failed:
+            break
         }
     }
 
@@ -238,15 +272,19 @@ public actor RFBClient {
             }
             let prime = try await stream.readExactly(keyLength)
             let serverPublicKey = try await stream.readExactly(keyLength)
-            let dhResult = try RFBCrypto.appleDHResponse(
-                generator: generator,
-                keyLength: keyLength,
-                prime: prime,
-                serverPublicKey: serverPublicKey,
-                username: username,
-                password: password,
-                privateKeyData: configuration.fixedDHPrivateKey
-            )
+            let fixedPrivateKey = configuration.fixedDHPrivateKey
+            let dhResult = try await Task.detached(priority: .userInitiated) {
+                try Task.checkCancellation()
+                return try RFBCrypto.appleDHResponse(
+                    generator: generator,
+                    keyLength: keyLength,
+                    prime: prime,
+                    serverPublicKey: serverPublicKey,
+                    username: username,
+                    password: password,
+                    privateKeyData: fixedPrivateKey
+                )
+            }.value
             try await stream.write(dhResult.wirePayload)
 
         default:

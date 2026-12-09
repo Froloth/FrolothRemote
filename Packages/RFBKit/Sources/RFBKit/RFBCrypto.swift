@@ -117,7 +117,13 @@ public enum RFBCrypto: Sendable {
         if let fixed = privateKeyData {
             privateKey = BigUInt(bigEndianData: fixed)
         } else {
-            let randomBytes = try secureRandomBytes(count: keyLength)
+            // RFC 3526 §8 / NIST SP 800-56A: a 256-bit private exponent matches 4096-bit MODP security
+            // while avoiding 16x redundant exponentiation work on macOS Screen Sharing's 512-byte DH primes.
+            let exponentByteLength = min(keyLength, 32)
+            var randomBytes = try secureRandomBytes(count: exponentByteLength)
+            if exponentByteLength >= 16 {
+                randomBytes[0] |= 0x80
+            }
             let pMinusTwo = p - BigUInt(2)
             privateKey = (BigUInt(bigEndianData: randomBytes) % pMinusTwo) + BigUInt.one
         }
