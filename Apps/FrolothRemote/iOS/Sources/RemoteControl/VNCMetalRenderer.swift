@@ -17,12 +17,17 @@ final class VNCMetalRenderer: NSObject, MTKViewDelegate {
     private let commandQueue: MTLCommandQueue?
     private let pipelineState: MTLRenderPipelineState?
     private var texture: MTLTexture?
+    private var isDrawing = false
+
+    private(set) var drawCount: Int = 0
+    var hasPipeline: Bool { pipelineState != nil }
+    var hasTexture: Bool { texture != nil }
 
     weak var mtkView: MTKView?
     var transform = VNCViewportTransform() {
         didSet {
-            if oldValue != transform {
-                mtkView?.setNeedsDisplay()
+            if oldValue != transform && !isDrawing {
+                requestRender()
             }
         }
     }
@@ -48,11 +53,37 @@ final class VNCMetalRenderer: NSObject, MTKViewDelegate {
         super.init()
     }
 
+    private static let fallbackShaderSource = """
+    #include <metal_stdlib>
+    using namespace metal;
+    struct ViewportUniforms { float2 scale; float2 offset; };
+    struct VertexOut { float4 position [[position]]; float2 texCoord; };
+    vertex VertexOut vncQuadVertex(uint vertexID [[vertex_id]], constant ViewportUniforms &uniforms [[buffer(0)]]) {
+        constexpr float2 positions[4] = { float2(-1.0, 1.0), float2(-1.0, -1.0), float2(1.0, 1.0), float2(1.0, -1.0) };
+        constexpr float2 texCoords[4] = { float2(0.0, 0.0), float2(0.0, 1.0), float2(1.0, 0.0), float2(1.0, 1.0) };
+        VertexOut out;
+        out.position = float4(positions[vertexID] * uniforms.scale + uniforms.offset, 0.0, 1.0);
+        out.texCoord = texCoords[vertexID];
+        return out;
+    }
+    fragment half4 vncQuadFragment(VertexOut in [[stage_in]], texture2d<half> framebufferTexture [[texture(0)]]) {
+        constexpr sampler linearSampler(mag_filter::linear, min_filter::linear, address::clamp_to_edge);
+        return framebufferTexture.sample(linearSampler, in.texCoord);
+    }
+    """
+
     private static func makeShaderLibrary(device: MTLDevice) -> MTLLibrary? {
-        if let mainLibrary = device.makeDefaultLibrary() {
+        if let mainLibrary = device.makeDefaultLibrary(),
+           mainLibrary.makeFunction(name: "vncQuadVertex") != nil,
+           mainLibrary.makeFunction(name: "vncQuadFragment") != nil {
             return mainLibrary
         }
-        return try? device.makeDefaultLibrary(bundle: Bundle(for: VNCMetalRenderer.self))
+        if let bundleLibrary = try? device.makeDefaultLibrary(bundle: Bundle(for: VNCMetalRenderer.self)),
+           bundleLibrary.makeFunction(name: "vncQuadVertex") != nil,
+           bundleLibrary.makeFunction(name: "vncQuadFragment") != nil {
+            return bundleLibrary
+        }
+        return try? device.makeLibrary(source: fallbackShaderSource, options: nil)
     }
 
     func attach(to view: MTKView) {
@@ -60,10 +91,23 @@ final class VNCMetalRenderer: NSObject, MTKViewDelegate {
         view.device = device
         view.colorPixelFormat = .bgra8Unorm
         view.clearColor = MTLClearColor(red: 0.06, green: 0.06, blue: 0.08, alpha: 1.0)
+        view.autoResizeDrawable = true
         view.isPaused = true
         view.enableSetNeedsDisplay = true
         view.framebufferOnly = true
         view.delegate = self
+        requestRender()
+    }
+
+    /// Triggers an immediate Metal redraw on UIKit where `setNeedsDisplay()` alone on a paused
+    /// `MTKView` can be coalesced or skipped until the next layout pass.
+    func requestRender() {
+        guard let view = mtkView, !isDrawing else { return }
+        view.setNeedsDisplay()
+        view.layer.setNeedsDisplay()
+        if view.window != nil, view.bounds.width > 0, view.bounds.height > 0 {
+            view.draw()
+        }
     }
 
     /// Reallocates the backing Metal texture when the remote framebuffer resizes and uploads full contents.
@@ -71,7 +115,7 @@ final class VNCMetalRenderer: NSObject, MTKViewDelegate {
         guard width > 0, height > 0 else {
             texture = nil
             transform.framebufferSize = .zero
-            mtkView?.setNeedsDisplay()
+            requestRender()
             return
         }
 
@@ -131,13 +175,14 @@ final class VNCMetalRenderer: NSObject, MTKViewDelegate {
             }
         }
 
-        mtkView?.setNeedsDisplay()
+        requestRender()
     }
 
     func clearTexture() {
         texture = nil
+        drawCount = 0
         transform.framebufferSize = .zero
-        mtkView?.setNeedsDisplay()
+        requestRender()
     }
 
     // MARK: - MTKViewDelegate
@@ -145,10 +190,13 @@ final class VNCMetalRenderer: NSObject, MTKViewDelegate {
     func mtkView(_ view: MTKView, drawableSizeWillChange size: CGSize) {
         transform.viewSize = view.bounds.size
         transform.clamp()
-        view.setNeedsDisplay()
+        requestRender()
     }
 
     func draw(in view: MTKView) {
+        isDrawing = true
+        defer { isDrawing = false }
+
         if transform.viewSize != view.bounds.size {
             transform.viewSize = view.bounds.size
             transform.clamp()
@@ -170,6 +218,7 @@ final class VNCMetalRenderer: NSObject, MTKViewDelegate {
             encoder.setVertexBytes(&uniforms, length: MemoryLayout<ViewportUniforms>.stride, index: 0)
             encoder.setFragmentTexture(texture, index: 0)
             encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+            drawCount &+= 1
         }
 
         encoder.endEncoding()

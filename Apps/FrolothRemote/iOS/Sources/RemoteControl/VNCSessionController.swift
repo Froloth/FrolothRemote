@@ -84,6 +84,10 @@ final class VNCSessionController {
     private(set) var connectionState: RFBConnectionState = .disconnected
     private(set) var remoteSize: CGSize = .zero
     private(set) var lastClipboardNotice: String?
+    private(set) var framesReceived: Int = 0
+    private(set) var rectsReceived: Int = 0
+    private(set) var renderedDraws: Int = 0
+    private(set) var hasNonBlackPixels: Bool = false
 
     var inputMode: VNCInputMode = .trackpad
     var stickyModifiers: StickyModifiers = []
@@ -117,7 +121,14 @@ final class VNCSessionController {
         case .disconnected: return "연결 끊김"
         case .connecting: return "\(profile.endpointSummary)에 연결 중…"
         case .authenticating: return "인증 중 · \(profile.authKind.koreanTitle)…"
-        case .connected(let info): return "연결됨 · \(info.width)×\(info.height)"
+        case .connected(let info):
+            #if DEBUG
+            let pso = renderer.hasPipeline ? "OK" : "NO_PSO"
+            let px = hasNonBlackPixels ? "PX" : "BLK"
+            return "연결됨 · \(info.width)×\(info.height) · F\(framesReceived)/D\(renderedDraws) \(px) \(pso)"
+            #else
+            return "연결됨 · \(info.width)×\(info.height)"
+            #endif
         case .failed(let message): return message
         }
     }
@@ -180,6 +191,10 @@ final class VNCSessionController {
 
         let existing = client
         client = nil
+        framesReceived = 0
+        rectsReceived = 0
+        renderedDraws = 0
+        hasNonBlackPixels = false
         renderer.clearTexture()
         connectionState = .disconnected
 
@@ -190,6 +205,13 @@ final class VNCSessionController {
 
     func resetZoom() {
         renderer.transform.reset()
+    }
+
+    func requestFullRefresh() {
+        guard let client else { return }
+        Task {
+            try? await client.requestFramebufferUpdate(incremental: false)
+        }
     }
 
     // MARK: - Pointer & Touch Actions
@@ -367,15 +389,28 @@ final class VNCSessionController {
             connectionState = newState
             if case .connected = newState {
                 onConnected(profile.id)
+                // If no framebuffer update lands shortly after connect, re-request a full frame once.
+                Task { [weak self] in
+                    try? await Task.sleep(for: .milliseconds(1500))
+                    guard let self, self.isConnected, self.framesReceived == 0 else { return }
+                    self.requestFullRefresh()
+                }
             }
 
         case .framebufferResized(let width, let height):
             remoteSize = CGSize(width: width, height: height)
             cursorPosition = CGPoint(x: CGFloat(width) * 0.5, y: CGFloat(height) * 0.5)
             renderer.handleResize(width: width, height: height, framebuffer: client.framebuffer)
+            renderedDraws = renderer.drawCount
 
         case .framebufferUpdated(let rects):
+            framesReceived &+= 1
+            rectsReceived &+= rects.count
+            if !hasNonBlackPixels {
+                hasNonBlackPixels = client.framebuffer.hasNonBlackSample()
+            }
             renderer.uploadDirtyRects(rects, from: client.framebuffer)
+            renderedDraws = renderer.drawCount
 
         case .clipboardUpdated(let text):
             UIPasteboard.general.string = text

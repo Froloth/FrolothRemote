@@ -69,6 +69,26 @@ public final class RFBFramebuffer: Sendable {
         }
     }
 
+    /// Samples a 5x5 grid across the framebuffer and returns `true` if any sampled pixel is non-black.
+    public func hasNonBlackSample() -> Bool {
+        lock.withLock { storage in
+            guard storage.width > 0, storage.height > 0 else { return false }
+            let steps = 5
+            for gy in 0..<steps {
+                let y = min(storage.height - 1, (gy * storage.height) / steps + storage.height / (steps * 2))
+                for gx in 0..<steps {
+                    let x = min(storage.width - 1, (gx * storage.width) / steps + storage.width / (steps * 2))
+                    let idx = (y * storage.width + x) * 4
+                    if idx + 2 < storage.pixels.count,
+                       (storage.pixels[idx] | storage.pixels[idx + 1] | storage.pixels[idx + 2]) != 0 {
+                        return true
+                    }
+                }
+            }
+            return false
+        }
+    }
+
     // MARK: - Raw Encoding (0)
 
     public func applyRaw(rect: RFBRect, data: Data, pixelFormat: RFBPixelFormat) throws {

@@ -113,6 +113,19 @@ struct VNCSessionView: View {
 
             Spacer()
 
+            if session.isConnected {
+                Button {
+                    session.requestFullRefresh()
+                } label: {
+                    Label("화면 새로고침", systemImage: "arrow.clockwise.circle.fill")
+                        .labelStyle(.iconOnly)
+                        .font(DesignTokens.Typography.title)
+                        .frame(minWidth: IOSLayout.minTapTarget, minHeight: IOSLayout.minTapTarget)
+                        .background(.ultraThinMaterial)
+                        .clipShape(Circle())
+                }
+            }
+
             Button {
                 withAnimation(DesignTokens.Motion.standard(reduceMotion: reduceMotion)) {
                     isToolbarHidden.toggle()

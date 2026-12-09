@@ -23,7 +23,7 @@ struct VNCViewportView: UIViewRepresentable {
 @MainActor
 final class VNCInteractiveCanvasView: UIView, UIGestureRecognizerDelegate, UIKeyInput {
     private let session: VNCSessionController
-    private let mtkView = MTKView()
+    private let mtkView = MTKView(frame: .zero, device: MTLCreateSystemDefaultDevice())
     private let cursorLayer = CAShapeLayer()
 
     private var lastPanPoint: CGPoint = .zero
