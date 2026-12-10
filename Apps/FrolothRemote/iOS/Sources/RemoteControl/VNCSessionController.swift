@@ -172,7 +172,7 @@ final class VNCSessionController {
             authMethod: profile.makeRFBAuthMethod(password: password),
             sharedSession: true,
             preferredPixelFormat: .bgra32,
-            encodings: [.zrle, .zlib, .copyRect, .raw, .desktopSize],
+            encodings: [.zlib, .copyRect, .raw, .desktopSize],
             trustPolicy: profile.trustRequirement.rfbTrustPolicy
         )
 
@@ -220,6 +220,19 @@ final class VNCSessionController {
         guard let client else { return }
         Task { [weak self] in
             try? await client.requestFramebufferUpdate(incremental: false)
+            try? await Task.sleep(for: .milliseconds(300))
+            if let self {
+                self.rfbDebugLine = await client.debugSnapshot()
+            }
+        }
+    }
+
+    func switchEncodingsAndRefresh(_ encodings: [RFBEncoding]) {
+        guard let client else { return }
+        Task { [weak self] in
+            try? await client.setEncodings(encodings)
+            try? await client.requestFramebufferUpdate(incremental: false)
+            try? await Task.sleep(for: .milliseconds(300))
             if let self {
                 self.rfbDebugLine = await client.debugSnapshot()
             }
@@ -403,23 +416,20 @@ final class VNCSessionController {
                 let pf = info.serverPixelFormat
                 serverPixelFormatSummary = "pf:\(pf.bitsPerPixel)b/\(pf.depth)d/\(pf.isBigEndian ? "BE" : "LE")/r\(pf.redShift)g\(pf.greenShift)b\(pf.blueShift)"
                 onConnected(profile.id)
-                // Poll diagnostics and auto-fallback encodings if screensharingd does not send a first frame.
+                // Poll diagnostics while screen is still black and try Raw fallback if compressed frames are black or missing.
                 Task { [weak self] in
-                    for tick in 1...15 {
+                    for tick in 1...30 {
                         try? await Task.sleep(for: .seconds(1))
                         guard let self, self.isConnected, let activeClient = self.client else { return }
                         self.rfbDebugLine = await activeClient.debugSnapshot()
-                        if self.framesReceived > 0 { return }
-                        if tick == 2 {
-                            // Fall back to minimal Raw + CopyRect in case server stalled on ZRLE/DesktopSize.
+                        if self.hasNonBlackPixels { return }
+                        if tick == 3 {
                             try? await activeClient.setEncodings([.raw, .copyRect])
                             try? await activeClient.requestFramebufferUpdate(incremental: false)
-                        } else if tick == 5 {
-                            // Nudge display capture with a neutral pointer event and both incremental/full requests.
+                        } else if tick == 7 {
                             let cx = Int(self.remoteSize.width * 0.5)
                             let cy = Int(self.remoteSize.height * 0.5)
                             try? await activeClient.sendPointerEvent(buttons: [], x: cx, y: cy)
-                            try? await activeClient.requestFramebufferUpdate(incremental: true)
                             try? await activeClient.requestFramebufferUpdate(incremental: false)
                         }
                     }

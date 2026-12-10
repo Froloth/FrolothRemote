@@ -40,16 +40,34 @@ struct VNCSessionView: View {
             VStack(spacing: DesignTokens.Spacing.sm) {
                 topStatusBar
                 if let debugLine = session.debugTelemetrySummary {
-                    Text(debugLine)
+                    HStack(spacing: DesignTokens.Spacing.sm) {
+                        Text(debugLine)
+                            .font(DesignTokens.Typography.caption2Mono)
+                            .foregroundStyle(DesignTokens.Colors.textSecondary)
+                            .multilineTextAlignment(.leading)
+                        Spacer(minLength: DesignTokens.Spacing.xs)
+                        Button("Zlib") {
+                            session.switchEncodingsAndRefresh([.zlib, .copyRect, .raw])
+                        }
                         .font(DesignTokens.Typography.caption2Mono)
-                        .foregroundStyle(DesignTokens.Colors.textSecondary)
-                        .multilineTextAlignment(.leading)
-                        .padding(.horizontal, DesignTokens.Spacing.md)
-                        .padding(.vertical, DesignTokens.Spacing.xs)
-                        .background(.ultraThinMaterial)
-                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
-                        .padding(.horizontal, DesignTokens.Spacing.lg)
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .buttonStyle(.bordered)
+                        Button("Raw") {
+                            session.switchEncodingsAndRefresh([.raw, .copyRect])
+                        }
+                        .font(DesignTokens.Typography.caption2Mono)
+                        .buttonStyle(.bordered)
+                        Button("ZRLE") {
+                            session.switchEncodingsAndRefresh([.zrle, .copyRect, .raw])
+                        }
+                        .font(DesignTokens.Typography.caption2Mono)
+                        .buttonStyle(.bordered)
+                    }
+                    .padding(.horizontal, DesignTokens.Spacing.md)
+                    .padding(.vertical, DesignTokens.Spacing.xs)
+                    .background(.ultraThinMaterial)
+                    .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
+                    .padding(.horizontal, DesignTokens.Spacing.lg)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
                 Spacer()
                 if !isToolbarHidden {
