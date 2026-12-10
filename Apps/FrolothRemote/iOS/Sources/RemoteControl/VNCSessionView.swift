@@ -37,8 +37,20 @@ struct VNCSessionView: View {
 
             statusOverlay
 
-            VStack {
+            VStack(spacing: DesignTokens.Spacing.sm) {
                 topStatusBar
+                if let debugLine = session.debugTelemetrySummary {
+                    Text(debugLine)
+                        .font(DesignTokens.Typography.caption2Mono)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .multilineTextAlignment(.leading)
+                        .padding(.horizontal, DesignTokens.Spacing.md)
+                        .padding(.vertical, DesignTokens.Spacing.xs)
+                        .background(.ultraThinMaterial)
+                        .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
+                        .padding(.horizontal, DesignTokens.Spacing.lg)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                }
                 Spacer()
                 if !isToolbarHidden {
                     VNCModifierBar(session: session) {
@@ -87,6 +99,7 @@ struct VNCSessionView: View {
                     .accessibilityHidden(true)
                 Text(session.profile.displayTitle)
                     .font(DesignTokens.Typography.subheadline.weight(.semibold))
+                    .lineLimit(1)
                 Text("·")
                     .foregroundStyle(DesignTokens.Colors.textSecondary)
                 Text(session.statusLabel)

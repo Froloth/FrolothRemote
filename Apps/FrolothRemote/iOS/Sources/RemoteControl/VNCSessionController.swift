@@ -88,6 +88,8 @@ final class VNCSessionController {
     private(set) var rectsReceived: Int = 0
     private(set) var renderedDraws: Int = 0
     private(set) var hasNonBlackPixels: Bool = false
+    private(set) var rfbDebugLine: String = ""
+    private(set) var serverPixelFormatSummary: String = ""
 
     var inputMode: VNCInputMode = .trackpad
     var stickyModifiers: StickyModifiers = []
@@ -116,19 +118,24 @@ final class VNCSessionController {
         return false
     }
 
+    var debugTelemetrySummary: String? {
+        #if DEBUG
+        guard isConnected else { return nil }
+        let pso = renderer.hasPipeline ? "PSO:OK" : "PSO:NIL"
+        let px = hasNonBlackPixels ? "PX" : "BLK"
+        return "F\(framesReceived)/R\(rectsReceived)/D\(renderedDraws) \(px) \(pso) \(serverPixelFormatSummary) | \(rfbDebugLine)"
+        #else
+        return nil
+        #endif
+    }
+
     var statusLabel: String {
         switch connectionState {
         case .disconnected: return "연결 끊김"
         case .connecting: return "\(profile.endpointSummary)에 연결 중…"
         case .authenticating: return "인증 중 · \(profile.authKind.koreanTitle)…"
         case .connected(let info):
-            #if DEBUG
-            let pso = renderer.hasPipeline ? "OK" : "NO_PSO"
-            let px = hasNonBlackPixels ? "PX" : "BLK"
-            return "연결됨 · \(info.width)×\(info.height) · F\(framesReceived)/D\(renderedDraws) \(px) \(pso)"
-            #else
             return "연결됨 · \(info.width)×\(info.height)"
-            #endif
         case .failed(let message): return message
         }
     }
@@ -195,6 +202,8 @@ final class VNCSessionController {
         rectsReceived = 0
         renderedDraws = 0
         hasNonBlackPixels = false
+        rfbDebugLine = ""
+        serverPixelFormatSummary = ""
         renderer.clearTexture()
         connectionState = .disconnected
 
@@ -387,13 +396,20 @@ final class VNCSessionController {
         switch event {
         case .stateChanged(let newState):
             connectionState = newState
-            if case .connected = newState {
+            if case .connected(let info) = newState {
+                let pf = info.serverPixelFormat
+                serverPixelFormatSummary = "pf:\(pf.bitsPerPixel)b/\(pf.depth)d/\(pf.isBigEndian ? "BE" : "LE")/r\(pf.redShift)g\(pf.greenShift)b\(pf.blueShift)"
                 onConnected(profile.id)
                 // If no framebuffer update lands shortly after connect, re-request a full frame once.
                 Task { [weak self] in
-                    try? await Task.sleep(for: .milliseconds(1500))
-                    guard let self, self.isConnected, self.framesReceived == 0 else { return }
-                    self.requestFullRefresh()
+                    for delayMs in [400, 1500, 3500] {
+                        try? await Task.sleep(for: .milliseconds(delayMs))
+                        guard let self, self.isConnected, let activeClient = self.client else { return }
+                        self.rfbDebugLine = await activeClient.debugSnapshot()
+                        if delayMs == 1500 && self.framesReceived == 0 {
+                            self.requestFullRefresh()
+                        }
+                    }
                 }
             }
 
@@ -411,6 +427,10 @@ final class VNCSessionController {
             }
             renderer.uploadDirtyRects(rects, from: client.framebuffer)
             renderedDraws = renderer.drawCount
+            Task { [weak self] in
+                guard let self else { return }
+                self.rfbDebugLine = await client.debugSnapshot()
+            }
 
         case .clipboardUpdated(let text):
             UIPasteboard.general.string = text

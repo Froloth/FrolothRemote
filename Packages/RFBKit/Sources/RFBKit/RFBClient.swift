@@ -47,6 +47,9 @@ public actor RFBClient {
     private var zrleDecompressor: RFBZlibDecompressor?
     private var receiveTask: Task<Void, Never>?
     private var eventContinuations: [UUID: AsyncStream<RFBEvent>.Continuation] = [:]
+    private var debugStage: String = "idle"
+    private var debugUpdatesCount: Int = 0
+    private var debugLastRectSummary: String = "none"
 
     public init(
         transport: any RFBTransport,
@@ -92,6 +95,12 @@ public actor RFBClient {
 
     public func currentState() -> RFBConnectionState {
         state
+    }
+
+    /// Compact non-secret diagnostic snapshot of the receive loop and wire progress.
+    public func debugSnapshot() async -> String {
+        let rxB = await stream.totalBytesRead
+        return "st=\(debugStage) upd=\(debugUpdatesCount) last=\(debugLastRectSummary) rxB=\(rxB)"
     }
 
     /// Connects, performs RFB 3.8 handshake & authentication, initializes pixel format & encodings,
@@ -304,7 +313,9 @@ public actor RFBClient {
     private func runReceiveLoop() async {
         do {
             while !Task.isCancelled {
+                debugStage = "wait-msg"
                 let messageTypeRaw = try await stream.readUInt8()
+                debugStage = "msg(\(messageTypeRaw))"
                 guard let messageType = RFBWireCodec.ServerMessageType(rawValue: messageTypeRaw) else {
                     throw RFBError.invalidMessageType(messageTypeRaw)
                 }
@@ -349,19 +360,23 @@ public actor RFBClient {
     }
 
     private func handleFramebufferUpdate() async throws {
+        debugStage = "fbu-hdr"
         _ = try await stream.readUInt8() // padding
         let rectCount = Int(try await stream.readUInt16())
+        debugUpdatesCount &+= 1
 
         var dirtyRects: [RFBRect] = []
         dirtyRects.reserveCapacity(rectCount)
         var didResize = false
 
-        for _ in 0..<rectCount {
+        for rectIndex in 0..<rectCount {
+            debugStage = "rect-hdr(\(rectIndex + 1)/\(rectCount))"
             let x = Int(try await stream.readUInt16())
             let y = Int(try await stream.readUInt16())
             let width = Int(try await stream.readUInt16())
             let height = Int(try await stream.readUInt16())
             let encodingRaw = try await stream.readInt32()
+            debugLastRectSummary = "e\(encodingRaw):\(x),\(y)+\(width)x\(height)"
 
             guard let encoding = RFBEncoding(rawValue: encodingRaw) else {
                 throw RFBError.unsupportedEncoding(encodingRaw)
@@ -372,13 +387,16 @@ public actor RFBClient {
             switch encoding {
             case .raw:
                 let byteCount = width * height * activePixelFormat.bytesPerPixel
+                debugStage = "raw-read(\(byteCount))"
                 let rawData = try await stream.readExactly(byteCount)
+                debugStage = "raw-apply"
                 try framebuffer.applyRaw(rect: rect, data: rawData, pixelFormat: activePixelFormat)
                 if !rect.isEmpty {
                     dirtyRects.append(rect)
                 }
 
             case .copyRect:
+                debugStage = "copyrect"
                 let srcX = Int(try await stream.readUInt16())
                 let srcY = Int(try await stream.readUInt16())
                 try framebuffer.applyCopyRect(destRect: rect, srcX: srcX, srcY: srcY)
@@ -387,18 +405,23 @@ public actor RFBClient {
                 }
 
             case .zrle:
+                debugStage = "zrle-len"
                 let length = Int(try await stream.readUInt32())
+                debugStage = "zrle-read(\(length))"
                 let compressed = try await stream.readExactly(length)
                 guard let decompressor = zrleDecompressor else {
                     throw RFBError.decompressionFailed("ZRLE decompressor unavailable")
                 }
+                debugStage = "zrle-unzip(\(length))"
                 let uncompressed = try decompressor.decompress(compressed)
+                debugStage = "zrle-apply(\(uncompressed.count))"
                 try framebuffer.applyZRLE(rect: rect, uncompressedData: uncompressed, pixelFormat: activePixelFormat)
                 if !rect.isEmpty {
                     dirtyRects.append(rect)
                 }
 
             case .desktopSize:
+                debugStage = "resize(\(width)x\(height))"
                 fbWidth = width
                 fbHeight = height
                 framebuffer.resize(width: width, height: height)
@@ -408,12 +431,15 @@ public actor RFBClient {
             }
         }
 
+        debugStage = "fbu-emit(\(dirtyRects.count))"
         if !dirtyRects.isEmpty {
             emit(.framebufferUpdated(rects: dirtyRects))
         }
 
         // Request the next update immediately (non-incremental after resize, incremental otherwise).
+        debugStage = "fbu-req"
         try await requestFramebufferUpdate(incremental: !didResize)
+        debugStage = "fbu-done"
     }
 
     // MARK: - Event Helpers

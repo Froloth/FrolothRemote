@@ -21,6 +21,7 @@ public actor RFBBufferedStream {
     private var buffer: [UInt8] = []
     private var readOffset: Int = 0
     private var isClosed = false
+    public private(set) var totalBytesRead: Int = 0
 
     public init(transport: any RFBTransport) {
         self.transport = transport
@@ -52,6 +53,7 @@ public actor RFBBufferedStream {
             if chunk.isEmpty {
                 throw RFBError.unexpectedEOF
             }
+            totalBytesRead &+= chunk.count
             buffer.append(contentsOf: chunk)
         }
 
