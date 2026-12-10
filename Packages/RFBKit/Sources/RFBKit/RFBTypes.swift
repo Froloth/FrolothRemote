@@ -280,10 +280,11 @@ public struct RFBPixelFormat: Sendable, Equatable {
     }
 }
 
-/// RFB encoding identifiers (RFC 6143 §7.7 + DesktopSize).
+/// RFB encoding identifiers (RFC 6143 §7.7 + Zlib + DesktopSize).
 public enum RFBEncoding: Int32, Sendable, Equatable, Hashable {
     case raw = 0
     case copyRect = 1
+    case zlib = 6
     case zrle = 16
     case desktopSize = -223
 }

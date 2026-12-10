@@ -22,6 +22,7 @@ public actor RFBBufferedStream {
     private var readOffset: Int = 0
     private var isClosed = false
     public private(set) var totalBytesRead: Int = 0
+    public private(set) var totalBytesWritten: Int = 0
 
     public init(transport: any RFBTransport) {
         self.transport = transport
@@ -38,6 +39,7 @@ public actor RFBBufferedStream {
 
     public func write(_ data: Data) async throws {
         try await transport.write(data)
+        totalBytesWritten &+= data.count
     }
 
     public func readExactly(_ count: Int) async throws -> Data {

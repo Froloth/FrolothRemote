@@ -340,7 +340,7 @@ struct RFBProtocolTests {
             width: 12,
             height: 8
         )
-        let allWrites = await transport.waitForClientBytes(atLeast: 70)
+        let allWrites = await transport.waitForClientBytes(atLeast: 68)
         #expect(allWrites.range(of: expectedResizeReq) != nil)
 
         await client.disconnect()

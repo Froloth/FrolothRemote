@@ -16,7 +16,7 @@ public struct RFBClientConfiguration: Sendable, Equatable {
         authMethod: RFBAuthMethod,
         sharedSession: Bool = true,
         preferredPixelFormat: RFBPixelFormat = .bgra32,
-        encodings: [RFBEncoding] = [.zrle, .copyRect, .raw, .desktopSize],
+        encodings: [RFBEncoding] = [.zrle, .zlib, .copyRect, .raw, .desktopSize],
         fixedDHPrivateKey: Data? = nil,
         trustPolicy: RFBTrustPolicy? = nil
     ) {
@@ -45,6 +45,7 @@ public actor RFBClient {
     private var fbWidth: Int = 0
     private var fbHeight: Int = 0
     private var zrleDecompressor: RFBZlibDecompressor?
+    private var zlibDecompressor: RFBZlibDecompressor?
     private var receiveTask: Task<Void, Never>?
     private var eventContinuations: [UUID: AsyncStream<RFBEvent>.Continuation] = [:]
     private var debugStage: String = "idle"
@@ -100,7 +101,8 @@ public actor RFBClient {
     /// Compact non-secret diagnostic snapshot of the receive loop and wire progress.
     public func debugSnapshot() async -> String {
         let rxB = await stream.totalBytesRead
-        return "st=\(debugStage) upd=\(debugUpdatesCount) last=\(debugLastRectSummary) rxB=\(rxB)"
+        let txB = await stream.totalBytesWritten
+        return "st=\(debugStage) upd=\(debugUpdatesCount) last=\(debugLastRectSummary) tx=\(txB) rx=\(rxB)"
     }
 
     /// Connects, performs RFB 3.8 handshake & authentication, initializes pixel format & encodings,
@@ -173,10 +175,13 @@ public actor RFBClient {
             self.fbHeight = height
             self.activePixelFormat = configuration.preferredPixelFormat
             self.zrleDecompressor = try RFBZlibDecompressor()
+            self.zlibDecompressor = try RFBZlibDecompressor()
             framebuffer.resize(width: width, height: height)
 
-            // 6. Negotiate pixel format (32-bit BGRA) & supported encodings
-            try await stream.write(RFBWireCodec.encodeSetPixelFormat(activePixelFormat))
+            // 6. Negotiate pixel format (skip redundant SetPixelFormat when server already matches) & encodings
+            if serverPixelFormat != activePixelFormat {
+                try await stream.write(RFBWireCodec.encodeSetPixelFormat(activePixelFormat))
+            }
             try await stream.write(RFBWireCodec.encodeSetEncodings(configuration.encodings))
 
             updateState(.connected(info))
@@ -213,6 +218,7 @@ public actor RFBClient {
         receiveTask = nil
         await stream.close()
         zrleDecompressor = nil
+        zlibDecompressor = nil
         if case .disconnected = state {
             return
         }
@@ -236,6 +242,11 @@ public actor RFBClient {
     public func sendClientCutText(_ text: String) async throws {
         guard case .connected = state else { return }
         try await stream.write(RFBWireCodec.encodeClientCutText(text))
+    }
+
+    public func setEncodings(_ encodings: [RFBEncoding]) async throws {
+        guard case .connected = state else { return }
+        try await stream.write(RFBWireCodec.encodeSetEncodings(encodings))
     }
 
     public func requestFramebufferUpdate(incremental: Bool) async throws {
@@ -400,6 +411,22 @@ public actor RFBClient {
                 let srcX = Int(try await stream.readUInt16())
                 let srcY = Int(try await stream.readUInt16())
                 try framebuffer.applyCopyRect(destRect: rect, srcX: srcX, srcY: srcY)
+                if !rect.isEmpty {
+                    dirtyRects.append(rect)
+                }
+
+            case .zlib:
+                debugStage = "zlib-len"
+                let length = Int(try await stream.readUInt32())
+                debugStage = "zlib-read(\(length))"
+                let compressed = try await stream.readExactly(length)
+                guard let decompressor = zlibDecompressor else {
+                    throw RFBError.decompressionFailed("Zlib decompressor unavailable")
+                }
+                debugStage = "zlib-unzip(\(length))"
+                let uncompressed = try decompressor.decompress(compressed)
+                debugStage = "zlib-apply(\(uncompressed.count))"
+                try framebuffer.applyRaw(rect: rect, data: uncompressed, pixelFormat: activePixelFormat)
                 if !rect.isEmpty {
                     dirtyRects.append(rect)
                 }
