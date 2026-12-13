@@ -6,35 +6,28 @@ import SwiftUI
 /// advanced options and reuse the shared guide from `KcSecretProtocol`.
 enum MacConnectionGuide {
     static let title = "Mac ↔ iPhone 연결 가이드"
-    static let subtitle = "같은 Apple 계정의 CloudKit 자동 동기화가 기본 연결 방법입니다."
+    static let subtitle = "같은 Apple 계정 · CloudKit 자동 동기화"
 
     static let steps: [PairingHelpStep] = [
         PairingHelpStep(
             number: 1,
-            title: "같은 Apple 계정으로 자동 동기화 켜기",
-            detail: "Mac과 iPhone(또는 Apple Watch)이 같은 Apple 계정의 iCloud에 로그인되어 있는지 확인하세요. 기기 및 원격 제어 > 보안 및 동기화 정책에서 'CloudKit 자동 동기화'를 켭니다.",
-            tip: "자동 동기화가 꺼져 있으면 Mac은 CloudKit으로 아무것도 보내거나 받지 않습니다.",
+            title: "자동 동기화 켜기",
+            detail: "Mac과 iPhone에서 같은 Apple 계정으로 iCloud에 로그인하고 자동 동기화를 켭니다.",
+            tip: nil,
             systemImage: "icloud"
         ),
         PairingHelpStep(
             number: 2,
-            title: "iPhone 앱에서 동기화 1회 실행",
-            detail: "iPhone의 RemoteSudo 앱을 열고 동기화를 한 번 실행하세요. 각 기기는 자신의 기기 키를 CloudKit에 한 번 게시하고, 다른 기기의 키를 자동으로 발견합니다.",
-            tip: "Mac에서는 '지금 동기화'를 눌러 바로 확인할 수 있습니다.",
+            title: "기기 동기화",
+            detail: "iPhone RemoteSudo에서 동기화를 실행하면 양쪽 기기 키가 자동으로 등록됩니다.",
+            tip: nil,
             systemImage: "iphone.and.arrow.forward"
         ),
         PairingHelpStep(
             number: 3,
-            title: "등록 기기 수와 마지막 성공 시각 확인",
-            detail: "기기 및 원격 제어 상단에서 '자동 동기화 켜짐 · 등록 기기 N대 · 마지막 CloudKit 성공 시각'을 확인하세요. 시각이 '미확인'이면 아직 CloudKit 응답을 받은 적이 없다는 뜻입니다.",
-            tip: "등록 기기가 0대이면 iPhone 앱에서 동기화를 다시 실행해 주세요.",
-            systemImage: "checkmark.icloud"
-        ),
-        PairingHelpStep(
-            number: 4,
-            title: "iPhone Face ID로 잠금 해제·승인",
-            detail: "등록 기기가 보이면 잠금 화면의 'iPhone Face ID로 잠금 해제'와 대기 중인 승인 요청을 iPhone에서 처리할 수 있습니다.",
-            tip: "Mac 화면이 잠겨 있을 때는 Mac 인증이 필요한 작업이 거절됩니다.",
+            title: "연결 확인 및 원격 승인",
+            detail: "등록 기기와 마지막 CloudKit 성공 시각이 표시되면 iPhone Face ID 잠금 해제와 원격 승인을 사용할 수 있습니다.",
+            tip: "Mac 화면이 잠겨 있으면 Mac 인증이 필요한 작업은 거절됩니다.",
             systemImage: "faceid"
         ),
     ]
@@ -42,14 +35,14 @@ enum MacConnectionGuide {
     static let faqs: [PairingFAQItem] = [
         PairingFAQItem(
             id: "no-device",
-            question: "등록 기기가 0대로 보여요.",
-            answer: "두 기기가 같은 Apple 계정인지, Mac의 자동 동기화가 켜져 있는지 확인한 뒤 iPhone 앱에서 동기화를 실행하세요. Mac에서 '지금 동기화'를 눌러도 됩니다.",
+            question: "등록 기기가 0대로 표시될 때",
+            answer: "양쪽 Apple 계정과 자동 동기화 상태를 확인한 뒤 iPhone과 Mac에서 지금 동기화를 실행하세요.",
             systemImage: "iphone.slash"
         ),
         PairingFAQItem(
             id: "unconfirmed",
-            question: "마지막 CloudKit 성공이 '미확인'이에요.",
-            answer: "이 Mac에서 CloudKit 동기화가 한 번도 성공하지 않았다는 뜻입니다. iCloud 로그인 상태와 네트워크를 확인하고, 오류 메시지가 보이면 그대로 확인해 주세요.",
+            question: "마지막 CloudKit 성공이 '미확인'일 때",
+            answer: "iCloud 로그인 상태와 네트워크를 확인한 뒤 지금 동기화로 다시 시도하세요.",
             systemImage: "questionmark.icloud"
         ),
     ]
@@ -109,7 +102,7 @@ private struct MacPairingHelpBody: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HelpStepList(title: "CloudKit 자동 연결 4단계", steps: MacConnectionGuide.steps)
+            HelpStepList(title: "CloudKit 자동 연결", steps: MacConnectionGuide.steps)
             Divider()
             HelpFAQList(title: "자주 묻는 문제 해결 (FAQ)", faqs: MacConnectionGuide.faqs)
             Divider()

@@ -112,25 +112,37 @@ struct MacConnectPanel: View {
 
     private var iCloudCard: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
-            RemoteSudoSectionHeader(title: "iCloud 자동 연결")
-            Text("같은 Apple 계정으로 로그인한 Mac은 동기화 후 내 Mac에 자동으로 추가됩니다.")
-                .font(DesignTokens.Typography.footnote)
-                .foregroundStyle(DesignTokens.Colors.textSecondary)
-            Button {
-                Task { await model.sync(.userInitiated) }
-            } label: {
-                if model.core.sync.phase == .syncing {
-                    HStack(spacing: DesignTokens.Spacing.sm) {
-                        ProgressView()
-                        Text("동기화 중…")
-                    }
-                    .frame(maxWidth: .infinity, minHeight: IOSLayout.minTapTarget)
-                } else {
-                    RemoteSudoActionLabel("지금 동기화", systemImage: "arrow.clockwise.icloud")
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                RemoteSudoSectionHeader(title: "iCloud 자동 연결")
+                if !model.cloudKitSyncEnabled {
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+                    RemoteSudoStatusPill("꺼짐", systemImage: "icloud.slash", tone: .warning)
                 }
             }
-            .remoteSudoSecondaryAction()
-            .disabled(!model.cloudKitSyncEnabled || model.core.sync.phase == .syncing)
+            if !model.cloudKitSyncEnabled {
+                Button {
+                    model.cloudKitSyncEnabled = true
+                } label: {
+                    RemoteSudoActionLabel("자동 동기화 켜기", systemImage: "icloud")
+                }
+                .remoteSudoPrimaryAction()
+            } else {
+                Button {
+                    Task { await model.sync(.userInitiated) }
+                } label: {
+                    if model.core.sync.phase == .syncing {
+                        HStack(spacing: DesignTokens.Spacing.sm) {
+                            ProgressView()
+                            Text("동기화 중…")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: IOSLayout.minTapTarget)
+                    } else {
+                        RemoteSudoActionLabel("지금 동기화", systemImage: "arrow.clockwise.icloud")
+                    }
+                }
+                .remoteSudoSecondaryAction()
+                .disabled(model.core.sync.phase == .syncing)
+            }
         }
         .remoteSudoCard()
     }

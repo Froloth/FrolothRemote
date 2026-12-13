@@ -224,14 +224,6 @@ struct MenuBarPopoverView: View {
                 .foregroundStyle(DesignTokens.Colors.textSecondary)
             Text("보관함이 잠겨 있습니다")
                 .font(DesignTokens.Typography.headline)
-            Text(
-                canUnlockRemotely
-                    ? "Mac 암호 입력 없이 iPhone Face ID만으로 바로 잠금을 해제할 수 있습니다."
-                    : "Touch ID, Apple Watch 또는 Mac 암호로 잠금을 해제하세요."
-            )
-                .font(.caption)
-                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                .multilineTextAlignment(.center)
             if canUnlockRemotely {
                 if model.isWaitingForRemoteUnlock {
                     HStack(spacing: 8) {
@@ -251,12 +243,12 @@ struct MenuBarPopoverView: View {
                     .disabled(model.isUnlocking)
                 }
 
-                Button("Mac에서 직접 잠금 해제") { model.unlock() }
+                Button("Touch ID · Mac 암호로 해제") { model.unlock() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
                     .disabled(model.isUnlocking)
             } else {
-                Button("보관함 잠금 해제") { model.unlock() }
+                Button("Touch ID · Mac 암호로 해제") { model.unlock() }
                     .buttonStyle(.borderedProminent)
                     .disabled(model.isUnlocking)
             }

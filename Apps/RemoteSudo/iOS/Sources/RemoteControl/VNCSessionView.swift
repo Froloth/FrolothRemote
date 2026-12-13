@@ -51,7 +51,7 @@ struct VNCSessionView: View {
                     overlayPanel {
                         Text(session.framesReceived == 0 ? "Mac 화면을 기다리고 있습니다" : "Mac 화면이 계속 검게 보이나요?")
                             .font(DesignTokens.Typography.headline)
-                        Text("로그인은 성공했습니다. Mac을 깨운 뒤 화면을 새로고침하세요. 계속 검다면 Mac의 시스템 설정 › 일반 › 공유에서 사용 중인 화면 공유 또는 원격 관리를 껐다가 다시 켜고 재연결하세요.")
+                        Text("Mac을 깨운 뒤 새로고침하세요. 계속 검으면 Mac의 화면 공유 또는 원격 관리를 다시 켠 뒤 재연결하세요.")
                             .font(DesignTokens.Typography.subheadline)
                             .multilineTextAlignment(.center)
                             .frame(maxWidth: IOSLayout.popoverWidth)
@@ -432,7 +432,7 @@ private struct MacResolutionSheet: View {
                 result = .failed("Mac과 이 기기의 페어링을 확인하고 기기 목록을 동기화하세요.")
             } catch {
                 guard !Task.isCancelled else { return }
-                result = .failed("Mac의 RemoteSudo › 기기 및 원격 제어에서 해상도 변경을 허용하고 기기 인증을 완료하세요. 변경을 확인하지 않으면 30초 후 복원됩니다.")
+                result = .failed("Mac의 기기 및 원격 제어에서 해상도 변경을 허용한 뒤 다시 확인하세요.")
             }
         }
     }

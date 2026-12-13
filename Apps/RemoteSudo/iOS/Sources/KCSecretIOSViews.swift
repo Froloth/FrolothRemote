@@ -108,10 +108,6 @@ struct LockScreenView: View {
             Text(model.pendingApprovalPromptFromPush ? "승인 요청 도착" : "RemoteSudo")
                 .font(DesignTokens.Typography.display.bold())
                 .foregroundStyle(DesignTokens.Colors.textPrimary)
-            Text("Face ID 또는 기기 암호로 보관함 잠금을 해제하세요.")
-                .font(DesignTokens.Typography.subheadline)
-                .foregroundStyle(DesignTokens.Colors.textSecondary)
-                .multilineTextAlignment(.center)
 
             if let error = model.unlockError {
                 StatusBannerView(kind: .error, text: error)
@@ -127,7 +123,7 @@ struct LockScreenView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: IOSLayout.minTapTarget)
                 } else {
-                    RemoteSudoActionLabel(model.unlockError == nil ? "잠금 해제" : "다시 시도", systemImage: "faceid")
+                    RemoteSudoActionLabel(model.unlockError == nil ? "Face ID · 암호로 잠금 해제" : "다시 시도", systemImage: "faceid")
                 }
             }
             .remoteSudoPrimaryAction()
@@ -850,7 +846,7 @@ struct ApprovalInboxView: View {
                 if !model.cloudKitSyncEnabled {
                     Section {
                         Label("iCloud 자동 동기화 꺼짐", systemImage: "icloud.slash")
-                        Button("내 Mac에서 동기화 켜기") { model.selectedTab = .macs }
+                        Button("자동 동기화 켜기") { model.cloudKitSyncEnabled = true }
                     }
                 }
 

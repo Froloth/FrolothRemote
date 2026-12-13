@@ -168,7 +168,7 @@ struct DevicesAndSettingsTab: View {
                     if endpoint.screenSharingEnabled == false {
                         screenSharingRecovery
                     } else if endpoint.tailscaleIPs.isEmpty && endpoint.magicDNSName == nil {
-                        Label("Tailscale에 로그인하면 iPhone에서 이 Mac으로 바로 화면 제어할 수 있습니다.", systemImage: "network")
+                        Label("Tailscale 연결 대기 중", systemImage: "network")
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
                     }
@@ -197,23 +197,32 @@ struct DevicesAndSettingsTab: View {
                 .foregroundStyle(DesignTokens.Colors.warning)
                 .accessibilityHidden(true)
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
-                Text("화면 공유가 꺼져 있어 원격 제어를 받을 수 없습니다.")
+                Text("화면 공유가 꺼져 있습니다.")
                     .font(DesignTokens.Typography.callout.weight(.semibold))
                     .foregroundStyle(DesignTokens.Colors.textPrimary)
-                Text("시스템 설정 › 일반 › 공유 › 화면 공유를 켠 뒤 '다시 확인'을 누르세요.")
+                Text("시스템 설정 › 일반 › 공유 › 화면 공유")
                     .font(DesignTokens.Typography.caption)
                     .foregroundStyle(DesignTokens.Colors.textSecondary)
                     .fixedSize(horizontal: false, vertical: true)
             }
             Spacer(minLength: DesignTokens.Spacing.sm)
-            Button {
-                model.openScreenSharingSettings()
-            } label: {
-                Label("시스템 설정 열기", systemImage: "gearshape")
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                Button {
+                    model.openScreenSharingSettings()
+                } label: {
+                    Label("시스템 설정 열기", systemImage: "gearshape")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.small)
+                .tint(DesignTokens.Colors.accent)
+
+                Button("다시 확인") {
+                    Task { await model.refreshLocalRemoteEndpoint() }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(model.isRefreshingLocalRemoteEndpoint)
             }
-            .buttonStyle(.borderedProminent)
-            .controlSize(.small)
-            .tint(DesignTokens.Colors.accent)
         }
         .padding(DesignTokens.Spacing.md)
         .background(
@@ -264,18 +273,18 @@ struct DevicesAndSettingsTab: View {
 
     private var heroDetail: String {
         if !status.autoSyncEnabled {
-            return "아래 '보안 및 동기화 정책'에서 켜기 전까지 이 Mac은 CloudKit으로 동기화하거나 원격 승인을 받지 않습니다."
+            return "동기화와 원격 승인이 중지되어 있습니다."
         }
         if case .failed(let message) = status.phase {
-            return "동기화 오류: \(message) — '지금 동기화'로 다시 시도하세요."
+            return message
         }
         if status.deviceCount == 0 {
-            return "같은 Apple 계정의 iPhone/Watch 앱에서 동기화를 1회 실행하면 자동으로 등록됩니다."
+            return "같은 Apple 계정의 iPhone 또는 Apple Watch에서 동기화하면 자동으로 등록됩니다."
         }
         if status.lastSuccessAt == nil {
-            return "'지금 동기화'로 CloudKit 연결을 확인하세요."
+            return "CloudKit 응답 미확인"
         }
-        return "Mac 암호 없이 iPhone Face ID로 승인·잠금 해제할 수 있습니다."
+        return "iPhone Face ID 승인 및 잠금 해제 가능"
     }
 
     private var cloudKitStatusSection: some View {
@@ -311,21 +320,31 @@ struct DevicesAndSettingsTab: View {
                 Spacer()
 
                 VStack(alignment: .trailing, spacing: 6) {
-                    Button {
-                        model.syncNow()
-                    } label: {
-                        if model.core.sync.phase == .syncing {
-                            HStack(spacing: 5) {
-                                ProgressView().controlSize(.small)
-                                Text("동기화 중…")
-                            }
-                        } else {
-                            Label("지금 동기화", systemImage: "arrow.triangle.2.circlepath")
+                    if !status.autoSyncEnabled {
+                        Button {
+                            model.settingBinding(\.cloudKitSyncEnabled).wrappedValue = true
+                        } label: {
+                            Label("자동 동기화 켜기", systemImage: "icloud")
                         }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                    } else {
+                        Button {
+                            model.syncNow()
+                        } label: {
+                            if model.core.sync.phase == .syncing {
+                                HStack(spacing: 5) {
+                                    ProgressView().controlSize(.small)
+                                    Text("동기화 중…")
+                                }
+                            } else {
+                                Label("지금 동기화", systemImage: "arrow.triangle.2.circlepath")
+                            }
+                        }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                        .disabled(model.core.sync.phase == .syncing)
                     }
-                    .buttonStyle(.borderedProminent)
-                    .controlSize(.small)
-                    .disabled(model.core.sync.phase == .syncing || !status.autoSyncEnabled)
 
                     HStack(spacing: 6) {
                         Button("대기 요청 확인") {
@@ -374,9 +393,26 @@ struct DevicesAndSettingsTab: View {
     private var trustedDevicesSection: some View {
         Section("등록된 신뢰 기기 (\(model.pairedDevices.count))") {
             if model.pairedDevices.isEmpty {
-                Text("등록된 신뢰 기기가 없습니다. iPhone 앱에서 동기화를 실행하세요. CloudKit을 쓸 수 없을 때만 '고급'의 수동 QR 페어링을 사용합니다.")
-                    .font(.caption)
-                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                HStack(spacing: DesignTokens.Spacing.md) {
+                    Text("등록된 신뢰 기기가 없습니다.")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    Spacer(minLength: DesignTokens.Spacing.sm)
+                    if !status.autoSyncEnabled {
+                        Button("자동 동기화 켜기") {
+                            model.settingBinding(\.cloudKitSyncEnabled).wrappedValue = true
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    } else {
+                        Button("지금 동기화") {
+                            model.syncNow()
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                        .disabled(model.core.sync.phase == .syncing)
+                    }
+                }
             } else {
                 ForEach(model.pairedDevices, id: \.deviceID) { dev in
                     HStack(spacing: 10) {

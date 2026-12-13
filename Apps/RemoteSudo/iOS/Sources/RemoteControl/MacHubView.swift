@@ -136,6 +136,7 @@ struct MacHubView: View {
                     MacEmptyStateCard(
                         isSyncing: model.core.sync.phase == .syncing,
                         cloudKitEnabled: model.cloudKitSyncEnabled,
+                        onEnableCloudKit: { model.cloudKitSyncEnabled = true },
                         onSync: { Task { await model.sync(.userInitiated) } },
                         onScan: {
                             connectStartsWithScanner = true
@@ -667,32 +668,43 @@ private struct MacRecoveryInline: View {
 private struct MacEmptyStateCard: View {
     let isSyncing: Bool
     let cloudKitEnabled: Bool
+    let onEnableCloudKit: () -> Void
     let onSync: () -> Void
     let onScan: () -> Void
     let onManualAdd: () -> Void
 
     var body: some View {
         VStack(alignment: .leading, spacing: DesignTokens.Spacing.md) {
-            Label("연결된 Mac이 없습니다", systemImage: "desktopcomputer")
-                .font(DesignTokens.Typography.headline)
-                .foregroundStyle(DesignTokens.Colors.textPrimary)
-            Text("같은 Apple 계정으로 로그인한 Mac은 동기화 후 여기에 나타납니다.")
-                .font(DesignTokens.Typography.footnote)
-                .foregroundStyle(DesignTokens.Colors.textSecondary)
-
-            Button(action: onSync) {
-                if isSyncing {
-                    HStack(spacing: DesignTokens.Spacing.sm) {
-                        ProgressView()
-                        Text("동기화 중…")
-                    }
-                    .frame(maxWidth: .infinity, minHeight: IOSLayout.minTapTarget)
-                } else {
-                    RemoteSudoActionLabel("iCloud 자동 연결", systemImage: "icloud")
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                Label("연결된 Mac이 없습니다", systemImage: "desktopcomputer")
+                    .font(DesignTokens.Typography.headline)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                Spacer(minLength: DesignTokens.Spacing.xs)
+                if !cloudKitEnabled {
+                    RemoteSudoStatusPill("iCloud 꺼짐", systemImage: "icloud.slash", tone: .warning)
                 }
             }
-            .remoteSudoPrimaryAction()
-            .disabled(isSyncing || !cloudKitEnabled)
+
+            if !cloudKitEnabled {
+                Button(action: onEnableCloudKit) {
+                    RemoteSudoActionLabel("iCloud 자동 동기화 켜기", systemImage: "icloud")
+                }
+                .remoteSudoPrimaryAction()
+            } else {
+                Button(action: onSync) {
+                    if isSyncing {
+                        HStack(spacing: DesignTokens.Spacing.sm) {
+                            ProgressView()
+                            Text("동기화 중…")
+                        }
+                        .frame(maxWidth: .infinity, minHeight: IOSLayout.minTapTarget)
+                    } else {
+                        RemoteSudoActionLabel("iCloud 자동 연결", systemImage: "icloud")
+                    }
+                }
+                .remoteSudoPrimaryAction()
+                .disabled(isSyncing)
+            }
 
             Button(action: onScan) {
                 RemoteSudoActionLabel("QR 코드 스캔", systemImage: "qrcode.viewfinder")
@@ -703,12 +715,6 @@ private struct MacEmptyStateCard: View {
                 RemoteSudoActionLabel("수동 Mac 추가", systemImage: "plus.rectangle.on.rectangle")
             }
             .remoteSudoSecondaryAction()
-
-            if !cloudKitEnabled {
-                Label("iCloud 동기화가 꺼져 있습니다. 설정에서 켜면 Mac이 자동으로 추가됩니다.", systemImage: "icloud.slash")
-                    .font(DesignTokens.Typography.caption)
-                    .foregroundStyle(DesignTokens.Colors.textSecondary)
-            }
         }
         .remoteSudoCard()
     }
