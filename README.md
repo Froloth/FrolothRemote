@@ -21,17 +21,6 @@ RemoteSudo keeps the full `kc-secret` zero-plaintext secret broker and adds **re
 
 Architecture, layers, and wave status: [docs/remote-sudo-architecture.md](docs/remote-sudo-architecture.md).
 
-### Migrating from `kc-secret` / `froloth-remote`
-
-Nothing has to change. When you want the new name, pick one:
-
-```sh
-swift build -c release --product remote-sudo --product kc-secret     # dual binaries (both stay installable)
-ln -sf ~/.local/bin/remote-sudo ~/.local/bin/kc-secret               # or: make kc-secret an alias of remote-sudo
-```
-
-Secrets stored under `io.kc-secret.cli` or `dev.oozoofrog.kc-secret` (plus any `REMOTE_SUDO_SERVICE` / `FROLOTH_REMOTE_SERVICE` / `KC_SECRET_SERVICE` override) are read and migrated transparently by both binaries; no Keychain namespace is renamed.
-
 ### Change the Mac display resolution from an iPhone or iPad
 
 1. Pair the devices in RemoteSudo. On the Mac, open **기기 및 원격 제어** and turn on **페어링한 기기에서 주 모니터 해상도 변경 허용**. This setting lasts until you turn it off or quit the app.
