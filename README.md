@@ -10,7 +10,7 @@
   <img alt="RemoteSudo Mac &amp; iPhone Demo" src="docs/media/demo-mac-iphone.gif" width="100%" />
 </p>
 
-# RemoteSudo (formerly FrolothRemote / kc-secret)
+# RemoteSudo
 
 RemoteSudo keeps the full `kc-secret` zero-plaintext secret broker and adds **remote control of Macs** (RFB 3.8 with Apple Remote Desktop auth over Tailscale) on the same trust fabric. Two CLI binaries ship from one codebase and one command set:
 
