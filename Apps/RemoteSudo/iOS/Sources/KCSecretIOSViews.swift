@@ -109,14 +109,26 @@ struct LockScreenView: View {
                 .font(DesignTokens.Typography.display.bold())
                 .foregroundStyle(DesignTokens.Colors.textPrimary)
 
+            if let status = model.core.status.current {
+                StatusBannerView(status, onDismiss: model.core.status.dismiss)
+                    .frame(maxWidth: IOSLayout.popoverWidth)
+            }
+
             if let error = model.unlockError {
                 StatusBannerView(kind: .error, text: error)
+                    .frame(maxWidth: IOSLayout.popoverWidth)
             }
 
             Button {
                 Task { await model.unlock() }
             } label: {
-                if unlocking {
+                if model.isProcessingPushApproval {
+                    HStack(spacing: DesignTokens.Spacing.sm) {
+                        ProgressView()
+                        Text("푸시 승인 처리 중…")
+                    }
+                    .frame(maxWidth: .infinity, minHeight: IOSLayout.minTapTarget)
+                } else if unlocking {
                     HStack(spacing: DesignTokens.Spacing.sm) {
                         ProgressView()
                         Text("인증 중…")
@@ -128,7 +140,7 @@ struct LockScreenView: View {
             }
             .remoteSudoPrimaryAction()
             .controlSize(.large)
-            .disabled(unlocking)
+            .disabled(unlocking || model.isProcessingPushApproval)
             .frame(maxWidth: IOSLayout.popoverWidth)
 
             Spacer()
@@ -140,7 +152,13 @@ struct LockScreenView: View {
         .padding(DesignTokens.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .remoteSudoCanvas()
-        .task { await model.unlock() }
+        .task(id: model.isSceneActive) {
+            guard model.isSceneActive,
+                  !model.hasPendingPushApprovalHandoff,
+                  model.unlockError == nil,
+                  model.core.status.current == nil else { return }
+            await model.unlock()
+        }
     }
 }
 

@@ -906,6 +906,26 @@ struct AppCoreShapeBTests {
         }
     }
 
+    @Test
+    func pushApprovalHandoffURLRoundTripAndFreshness() throws {
+        let now = Date(timeIntervalSince1970: 1_760_000_000)
+        let requestID = UUID()
+        for action in [PushApprovalActionID.approve, .approveSession, .deny, .openApp] {
+            let handoff = PushApprovalHandoff(requestID: requestID, action: action, createdAt: now)
+            for scheme in ["remote-sudo", "froloth-remote", "kc-secret"] {
+                let url = try #require(handoff.url(scheme: scheme))
+                let parsed = try #require(PushApprovalHandoff(url: url, now: now))
+                #expect(parsed.requestID == requestID)
+                #expect(parsed.action == action)
+                #expect(parsed.isFresh(now: now.addingTimeInterval(30)))
+                #expect(!parsed.isFresh(now: now.addingTimeInterval(60)))
+            }
+        }
+        #expect(PushApprovalHandoff(url: URL(string: "remote-sudo://approve?id=not-a-uuid&action=KC_SECRET_APPROVE")!) == nil)
+        #expect(PushApprovalHandoff(url: URL(string: "remote-sudo://approve?id=\(requestID.uuidString)&action=UNKNOWN")!) == nil)
+        #expect(PushApprovalHandoff(url: URL(string: "https://example.com/approve?id=\(requestID.uuidString)&action=KC_SECRET_APPROVE")!) == nil)
+    }
+
     @Test(arguments: [false, true])
     func hybridAsyncCancellationDismissesThePendingRequest(duringPublish: Bool) async throws {
         let dispatched = AsyncStream<UUID>.makeStream()

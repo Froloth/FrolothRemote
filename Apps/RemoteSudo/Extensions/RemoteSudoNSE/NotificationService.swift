@@ -39,6 +39,9 @@ final class NotificationService: UNNotificationServiceExtension {
         }
         mutable.sound = .default
         mutable.interruptionLevel = .active
+        if mutable.categoryIdentifier.isEmpty {
+            mutable.categoryIdentifier = "KC_SECRET_APPROVAL"
+        }
 
         contentHandler(mutable)
     }

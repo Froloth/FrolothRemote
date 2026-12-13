@@ -4,100 +4,34 @@ import KcSecretCrypto
 import KcSecretDomain
 import KcSecretProtocol
 import KcSecretStorage
-import LocalAuthentication
 import Observation
+import OSLog
 import SwiftUI
 import UIKit
 import UserNotifications
 import UserNotificationsUI
 
-private final class SingleUseAuthContextBox: @unchecked Sendable {
-    private let lock = NSLock()
-    private var context: LAContext?
+private let nceLog = Logger(subsystem: "dev.oozoofrog.RemoteSudo", category: "nce")
 
-    func store(_ context: LAContext) {
-        let previous = lock.withLock {
-            let old = self.context
-            self.context = context
-            return old
-        }
-        previous?.invalidate()
-    }
-
-    func consume() -> LAContext? {
-        lock.withLock {
-            defer { context = nil }
-            return context
-        }
-    }
-
-    func invalidate() {
-        consume()?.invalidate()
+/// Read-only placeholder authenticator for `ApprovalInbox` inside `RemoteSudoNCE`.
+/// iOS forbids presenting `LAContext` biometric UI inside `UNNotificationContentExtension`
+/// (`LAError.notInteractive`), so interactive approval actions hand off to `RemoteSudoIOS`.
+private struct ExtensionReadOnlyAuthenticator: UserPresenceAuthenticator {
+    func authenticate(reason: String) async throws -> ApprovalAuthMethod {
+        throw NSError(
+            domain: "dev.oozoofrog.RemoteSudo.nce",
+            code: -1004,
+            userInfo: [NSLocalizedDescriptionKey: "앱에서 Face ID 인증을 완료하세요."]
+        )
     }
 }
 
-private struct AuthBoundSecureEnclaveSigner: DeviceSigningKeyProvider {
+private struct ReadOnlyDeviceSigner: DeviceSigningKeyProvider {
     let base: SecureEnclaveDeviceKeyProvider
-    let authBox: SingleUseAuthContextBox
-
     var usesSecureEnclave: Bool { base.usesSecureEnclave }
     func publicKeyX963() throws -> Data { try base.publicKeyX963() }
-
     func sign(_ payload: Data) throws -> Data {
-        let context = authBox.consume()
-        defer { context?.invalidate() }
-        return try base.sign(payload, authenticationContext: context)
-    }
-}
-
-private enum NCEPresenceError: LocalizedError {
-    case unavailable
-    case unsuccessful
-
-    var errorDescription: String? {
-        switch self {
-        case .unavailable: "Face ID 또는 기기 암호를 사용할 수 없습니다."
-        case .unsuccessful: "본인 인증을 완료하지 못했습니다."
-        }
-    }
-}
-
-private struct NCEUserPresenceAuthenticator: UserPresenceAuthenticator {
-    let authBox: SingleUseAuthContextBox
-
-    func authenticate(reason: String) async throws -> ApprovalAuthMethod {
-        do {
-            let context = try await evaluate(.deviceOwnerAuthenticationWithBiometrics, reason: reason)
-            authBox.store(context)
-            return .localBiometrics
-        } catch let error as LAError where [
-            .biometryNotAvailable, .biometryNotEnrolled, .biometryLockout, .userFallback
-        ].contains(error.code) {
-            try Task.checkCancellation()
-            let context = try await evaluate(.deviceOwnerAuthentication, reason: reason)
-            authBox.store(context)
-            return .localPasscode
-        }
-    }
-
-    private func evaluate(_ policy: LAPolicy, reason: String) async throws -> LAContext {
-        let context = LAContext()
-        var error: NSError?
-        guard context.canEvaluatePolicy(policy, error: &error) else {
-            context.invalidate()
-            if let error { throw error }
-            throw NCEPresenceError.unavailable
-        }
-        do {
-            guard try await context.evaluatePolicy(policy, localizedReason: reason) else {
-                context.invalidate()
-                throw NCEPresenceError.unsuccessful
-            }
-            return context
-        } catch {
-            context.invalidate()
-            throw error
-        }
+        throw DeviceKeyError.signingFailed("Extension hands off signing to main app")
     }
 }
 
@@ -110,8 +44,7 @@ final class PushApprovalExtensionModel {
         case empty
         case loadFailed(String)
         case ready(InboxItem)
-        case authenticating(InboxItem, RemoteApprovalAction)
-        case completed(title: String, detail: String, isPositive: Bool)
+        case handingOff(InboxItem, PushApprovalActionID)
     }
 
     var phase: Phase = .loading
@@ -121,13 +54,11 @@ final class PushApprovalExtensionModel {
 
     private let deviceClass: AppleDeviceClass = UIDevice.current.userInterfaceIdiom == .pad ? .iPad : .iPhone
     private let identityStore = SharedDeviceIdentityStore()
-    private let authBox = SingleUseAuthContextBox()
     private var settings = DeviceSettings()
     private var inbox: ApprovalInbox?
-    private var statusFeed: StatusFeed?
     private var loadTask: Task<Void, Never>?
 
-    var onDismissRequested: (() -> Void)?
+    var onHandoffRequested: ((PushApprovalHandoff) -> Void)?
     var onOpenAppRequested: (() -> Void)?
     var onLayoutChanged: (() -> Void)?
 
@@ -196,75 +127,35 @@ final class PushApprovalExtensionModel {
 
     func triggerAction(_ actionID: PushApprovalActionID) {
         if actionID == .openApp {
+            identityStore.clearPendingPushHandoff()
             onOpenAppRequested?()
             return
         }
-        Task { [weak self] in
-            guard let self else { return }
-            if await self.handleAction(actionID) {
-                self.onDismissRequested?()
-            }
+        guard let item = currentItem else {
+            onOpenAppRequested?()
+            return
         }
+        let handoff = PushApprovalHandoff(requestID: item.id, action: actionID)
+        let saved = identityStore.savePendingPushHandoff(handoff)
+        nceLog.notice("NCE handing off action=\(actionID.rawValue, privacy: .public) request=\(item.id.uuidString, privacy: .public) saved=\(saved, privacy: .public)")
+        inlineError = nil
+        phase = .handingOff(item, actionID)
+        onLayoutChanged?()
+        onHandoffRequested?(handoff)
     }
 
-    func handleAction(_ actionID: PushApprovalActionID) async -> Bool {
-        if let loadTask { await loadTask.value }
-        guard let remoteAction = actionID.remoteAction else { return false }
+    func prepareHandoff(for actionID: PushApprovalActionID) -> PushApprovalHandoff? {
+        guard actionID != .openApp, let item = currentItem else { return nil }
+        let handoff = PushApprovalHandoff(requestID: item.id, action: actionID)
+        _ = identityStore.savePendingPushHandoff(handoff)
+        return handoff
+    }
 
-        let targetItem: InboxItem? = switch phase {
-        case .ready(let item): item
+    private var currentItem: InboxItem? {
+        switch phase {
+        case .ready(let item), .handingOff(let item, _): item
         default: inbox?.items.first
         }
-        guard let item = targetItem, let inbox else {
-            phase = .empty
-            onLayoutChanged?()
-            return true
-        }
-
-        inlineError = nil
-        phase = .authenticating(item, remoteAction)
-        onLayoutChanged?()
-        defer { authBox.invalidate() }
-
-        await inbox.respond(id: item.id, action: remoteAction)
-
-        if !inbox.items.contains(where: { $0.id == item.id }) {
-            let statusText = statusFeed?.current?.text
-            let title: String
-            let detail: String
-            let isPositive: Bool
-            if statusText == "다른 기기에서 먼저 응답했습니다." {
-                title = "이미 처리된 요청"
-                detail = "다른 기기에서 먼저 응답했습니다."
-                isPositive = true
-            } else if remoteAction == .deny {
-                title = "요청을 거절했습니다"
-                detail = "Mac에 거절 응답을 전달했습니다."
-                isPositive = false
-            } else {
-                title = remoteAction == .approveForSession ? "5분간 허용 완료" : "FIDO 승인 완료"
-                detail = "Secure Enclave 서명을 Mac에 전달했습니다."
-                isPositive = true
-            }
-            phase = .completed(title: title, detail: detail, isPositive: isPositive)
-            onLayoutChanged?()
-            let generator = UINotificationFeedbackGenerator()
-            generator.notificationOccurred(isPositive ? .success : .warning)
-            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
-            try? await Task.sleep(for: .milliseconds(1000))
-            return true
-        }
-
-        let updated = inbox.items.first(where: { $0.id == item.id }) ?? item
-        if case .failed(let reason) = updated.submissionState {
-            inlineError = reason
-        } else {
-            inlineError = "본인 인증이 취소되었거나 완료되지 않았습니다."
-        }
-        UINotificationFeedbackGenerator().notificationOccurred(.error)
-        phase = .ready(updated)
-        onLayoutChanged?()
-        return false
     }
 
     func blockReason(for item: InboxItem) -> String? {
@@ -280,7 +171,7 @@ final class PushApprovalExtensionModel {
         #else
         let baseSigner = SecureEnclaveDeviceKeyProvider(accessGroup: group, allowSoftwareFallback: false)
         #endif
-        let signer = AuthBoundSecureEnclaveSigner(base: baseSigner, authBox: authBox)
+        let signer = ReadOnlyDeviceSigner(base: baseSigner)
         let identity = DeviceIdentity(
             id: deviceID,
             name: UIDevice.current.name,
@@ -288,17 +179,15 @@ final class PushApprovalExtensionModel {
             signer: signer
         )
         let relay = CloudKitPrivateDatabaseTransport()
-        let status = StatusFeed()
         let created = ApprovalInbox(
             vault: EncryptedVaultStore(keyringStore: keyring),
             identity: identity,
-            authenticator: NCEUserPresenceAuthenticator(authBox: authBox),
+            authenticator: ExtensionReadOnlyAuthenticator(),
             trustedDirectory: TrustedDeviceDirectory(),
             transportSelector: RelayTransportSelector(cloudKitTransport: relay),
             settings: { [weak self] in self?.settings ?? DeviceSettings() },
-            status: status
+            status: StatusFeed()
         )
-        self.statusFeed = status
         self.inbox = created
         return created
     }
@@ -361,17 +250,10 @@ private struct PushApprovalCardView: View {
                 }
             case .ready(let item):
                 approvalCard(item: item, busyMessage: nil)
-            case .authenticating(let item, let action):
+            case .handingOff(let item, let action):
                 approvalCard(
                     item: item,
-                    busyMessage: action == .deny ? "거절 응답 전송 중…" : "Face ID · FIDO 서명 중…"
-                )
-            case let .completed(title, detail, isPositive):
-                infoView(
-                    icon: isPositive ? "checkmark.seal.fill" : "hand.raised.fill",
-                    tint: isPositive ? .green : .orange,
-                    title: title,
-                    detail: detail
+                    busyMessage: action == .deny ? "RemoteSudo에서 거절 처리 중…" : "RemoteSudo에서 Face ID 확인 중…"
                 )
             }
         }
@@ -412,7 +294,7 @@ private struct PushApprovalCardView: View {
             HStack(alignment: .center, spacing: 8) {
                 Image(systemName: presentation.systemImage)
                     .font(.title3)
-                    .foregroundStyle(.indigo)
+                    .foregroundStyle(.green)
                 Text(presentation.actionTitle)
                     .font(.headline)
                 Spacer()
@@ -486,7 +368,7 @@ private struct PushApprovalCardView: View {
                         .frame(maxWidth: .infinity)
                 }
                 .buttonStyle(.borderedProminent)
-                .tint(.indigo)
+                .tint(.green)
                 .controlSize(.regular)
             }
 
@@ -565,8 +447,8 @@ final class NotificationViewController: UIViewController, @MainActor UNNotificat
         super.viewDidLoad()
         view.backgroundColor = .systemBackground
 
-        model.onDismissRequested = { [weak self] in
-            self?.extensionContext?.dismissNotificationContentExtension()
+        model.onHandoffRequested = { [weak self] handoff in
+            self?.handoffToMainApp(handoff)
         }
         model.onOpenAppRequested = { [weak self] in
             self?.extensionContext?.performNotificationDefaultAction()
@@ -616,15 +498,37 @@ final class NotificationViewController: UIViewController, @MainActor UNNotificat
             completion(.dismiss)
             return
         }
-
-        Task { @MainActor [weak self] in
-            guard let self else {
-                completion(.dismiss)
-                return
+        if let handoff = model.prepareHandoff(for: actionID), let url = handoff.url() {
+            nonisolated(unsafe) let finish = completion
+            extensionContext?.open(url) { [weak self] opened in
+                Task { @MainActor in
+                    if !opened {
+                        self?.extensionContext?.performNotificationDefaultAction()
+                    }
+                    finish(.dismiss)
+                }
             }
-            let shouldDismiss = await self.model.handleAction(actionID)
-            self.updatePreferredHeight()
-            completion(shouldDismiss ? .dismiss : .doNotDismiss)
+            return
+        }
+        extensionContext?.performNotificationDefaultAction()
+        completion(.dismiss)
+    }
+
+    private func handoffToMainApp(_ handoff: PushApprovalHandoff) {
+        guard let context = extensionContext else { return }
+        if let url = handoff.url() {
+            context.open(url) { [weak self] opened in
+                Task { @MainActor in
+                    nceLog.notice("NCE extensionContext.open(\(url.absoluteString, privacy: .public)) opened=\(opened, privacy: .public)")
+                    if !opened {
+                        self?.extensionContext?.performNotificationDefaultAction()
+                    }
+                    self?.extensionContext?.dismissNotificationContentExtension()
+                }
+            }
+        } else {
+            context.performNotificationDefaultAction()
+            context.dismissNotificationContentExtension()
         }
     }
 

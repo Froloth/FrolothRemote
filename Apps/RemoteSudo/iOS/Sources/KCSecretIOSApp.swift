@@ -337,6 +337,18 @@ final class KCSecretIOSAppModel {
     private(set) var pushAuthorizationStatus = "확인 중"
     var apnsRegistrationStatus = "등록 대기 중"
     private(set) var pendingApprovalPromptFromPush = false
+    private(set) var isSceneActive = false
+    private(set) var isProcessingPushApproval = false
+
+    private let sharedIdentityStore: SharedDeviceIdentityStore
+    private var queuedPushHandoff: PushApprovalHandoff?
+    private var activePushHandoffID: UUID?
+    private var lastHandledPushHandoffID: UUID?
+    private var queuedPushOpen = false
+
+    var hasPendingPushApprovalHandoff: Bool {
+        isProcessingPushApproval || queuedPushHandoff != nil
+    }
 
     private let authBox: SingleUseAuthContextBox
     private let authenticator: IOSUserPresenceAuthenticator
@@ -384,6 +396,7 @@ final class KCSecretIOSAppModel {
         let signer = AuthBoundSecureEnclaveSigner(base: baseSigner, authBox: authBox)
         let relay = CloudKitPrivateDatabaseTransport()
         let companion = IOSCompanionLink()
+        self.sharedIdentityStore = sharedStore
         self.deviceID = id
         self.deviceName = name
         self.approvalDeviceClass = deviceClass
@@ -589,10 +602,14 @@ final class KCSecretIOSAppModel {
         remoteHosts.reload()
         reconcilePairedMacs(pairedMacDevices)
         configurePushNotifications(promptUser: true, reregisterSubscriptions: false)
-        let openedFromPush = KCSecretIOSAppDelegate.consumePendingOpenApprovalsFromPush()
-        if openedFromPush { openApprovalsFromNotification() }
+        if let stored = sharedIdentityStore.consumePendingPushHandoff() {
+            enqueuePushHandoff(stored)
+        } else if KCSecretIOSAppDelegate.consumePendingOpenApprovalsFromPush() {
+            handleNotificationTap()
+        }
+        let hasPushWork = hasPendingPushApprovalHandoff || queuedPushOpen
         async let initialSync: UIBackgroundFetchResult = sync(.launch)
-        if openedFromPush {
+        if hasPushWork {
             _ = await initialSync
         } else {
             async let initialRefresh: UIBackgroundFetchResult = refreshApprovals()
@@ -699,6 +716,22 @@ final class KCSecretIOSAppModel {
 
     func handleIncomingURL(_ url: URL) {
         guard let scheme = url.scheme?.lowercased(), PairingInviteCodec.supportedSchemes.contains(scheme) else { return }
+        if let handoff = PushApprovalHandoff(url: url) {
+            sharedIdentityStore.clearPendingPushHandoff()
+            enqueuePushHandoff(handoff)
+            return
+        }
+        let host = url.host?.lowercased() ?? ""
+        if host.isEmpty || host == "approvals" {
+            isPresentingMacConnect = false
+            selectedTab = .approvals
+            if let stored = sharedIdentityStore.consumePendingPushHandoff() {
+                enqueuePushHandoff(stored)
+            } else {
+                handleNotificationTap()
+            }
+            return
+        }
         selectedTab = .macs
         isPresentingMacConnect = true
         applyPairingLink(url.absoluteString)
@@ -996,11 +1029,117 @@ final class KCSecretIOSAppModel {
         }
     }
 
-    func openApprovalsFromNotification() {
-        pendingApprovalPromptFromPush = !core.vault.isUnlocked
+    func updateScenePhase(isActive: Bool) {
+        isSceneActive = isActive
+        guard isActive else { return }
+        if core.sync.lastCompletedAt.map({ Date().timeIntervalSince($0) >= 3 }) ?? true {
+            Task { await sync(.foreground) }
+        }
+        if let stored = sharedIdentityStore.consumePendingPushHandoff() {
+            enqueuePushHandoff(stored)
+        } else if KCSecretIOSAppDelegate.consumePendingOpenApprovalsFromPush() {
+            handleNotificationTap()
+        } else if hasPendingPushApprovalHandoff || queuedPushOpen {
+            drainPendingPushWork()
+        } else {
+            Task { await refreshApprovals() }
+        }
+    }
+
+    func enqueuePushHandoff(_ handoff: PushApprovalHandoff) {
+        guard handoff.requestID != activePushHandoffID,
+              handoff.requestID != lastHandledPushHandoffID,
+              queuedPushHandoff?.requestID != handoff.requestID else { return }
+        isPresentingMacConnect = false
         selectedTab = .approvals
-        Task { _ = await refreshApprovals(retryIfEmpty: true, fromPush: true) }
-        Task { await unlock() }
+        pendingApprovalPromptFromPush = !core.vault.isUnlocked
+        queuedPushHandoff = handoff
+        queuedPushOpen = false
+        if isSceneActive {
+            drainPendingPushWork()
+        }
+    }
+
+    func handleNotificationTap() {
+        if let stored = sharedIdentityStore.consumePendingPushHandoff() {
+            enqueuePushHandoff(stored)
+            return
+        }
+        isPresentingMacConnect = false
+        selectedTab = .approvals
+        pendingApprovalPromptFromPush = !core.vault.isUnlocked
+        queuedPushOpen = true
+        if isSceneActive {
+            drainPendingPushWork()
+        }
+    }
+
+    func openApprovalsFromNotification() {
+        handleNotificationTap()
+    }
+
+    private func drainPendingPushWork() {
+        guard isSceneActive else { return }
+        if let handoff = queuedPushHandoff, !isProcessingPushApproval {
+            queuedPushHandoff = nil
+            Task { await executePushHandoff(handoff) }
+            return
+        }
+        if queuedPushOpen, !isProcessingPushApproval {
+            queuedPushOpen = false
+            Task { _ = await refreshApprovals(retryIfEmpty: true, fromPush: true) }
+            Task { await unlock() }
+        }
+    }
+
+    private func executePushHandoff(_ handoff: PushApprovalHandoff) async {
+        guard !isProcessingPushApproval else { return }
+        isProcessingPushApproval = true
+        activePushHandoffID = handoff.requestID
+        defer {
+            activePushHandoffID = nil
+            isProcessingPushApproval = false
+            if queuedPushHandoff != nil || queuedPushOpen {
+                drainPendingPushWork()
+            }
+        }
+
+        isPresentingMacConnect = false
+        selectedTab = .approvals
+        pendingApprovalPromptFromPush = !core.vault.isUnlocked
+        unlockError = nil
+
+        _ = await refreshApprovals(retryIfEmpty: true, fromPush: true)
+        guard let item = core.inbox.items.first(where: { $0.id == handoff.requestID }) else {
+            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+            pendingApprovalPromptFromPush = false
+            return
+        }
+
+        let requiresAppUI = handoff.action == .openApp
+            || item.envelope.request.requiresEphemeralSecretInput
+            || item.presentation.blockReason(deviceClass: approvalDeviceClass, settings: core.settings) != nil
+        guard !requiresAppUI, let remoteAction = handoff.action.remoteAction else {
+            await unlock()
+            return
+        }
+
+        defer { authBox.invalidate() }
+        await core.inbox.respond(id: item.id, action: remoteAction, secret: nil)
+        sendWatchSnapshot()
+
+        if !core.inbox.items.contains(where: { $0.id == item.id }) {
+            lastHandledPushHandoffID = handoff.requestID
+            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+            pendingApprovalPromptFromPush = false
+            UINotificationFeedbackGenerator().notificationOccurred(remoteAction == .deny ? .warning : .success)
+        } else {
+            let updated = core.inbox.items.first(where: { $0.id == item.id }) ?? item
+            if case .failed(let reason) = updated.submissionState {
+                core.status.post(.error, reason)
+            }
+            UINotificationFeedbackGenerator().notificationOccurred(.error)
+        }
     }
 }
 
@@ -1094,7 +1233,7 @@ final class KCSecretIOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotif
         Task { @MainActor in
             defer { finish() }
             if let model = KCSecretIOSAppModel.shared {
-                model.openApprovalsFromNotification()
+                model.handleNotificationTap()
             } else {
                 Self.pendingOpenApprovalsFromPush = true
             }
@@ -1128,16 +1267,8 @@ struct KCSecretIOSApp: App {
             IOSRootView(model: model)
                 .task { await model.start() }
                 .onOpenURL { model.handleIncomingURL($0) }
-                .onChange(of: scenePhase) { _, phase in
-                    guard phase == .active else { return }
-                    if model.core.sync.lastCompletedAt.map({ Date().timeIntervalSince($0) >= 3 }) ?? true {
-                        Task { await model.sync(.foreground) }
-                    }
-                    if KCSecretIOSAppDelegate.consumePendingOpenApprovalsFromPush() {
-                        model.openApprovalsFromNotification()
-                    } else {
-                        Task { await model.refreshApprovals() }
-                    }
+                .onChange(of: scenePhase, initial: true) { _, phase in
+                    model.updateScenePhase(isActive: phase == .active)
                 }
                 .onChange(of: model.core.sync.lastCompletedAt) { _, _ in
                     model.reconcileFromLastSync()

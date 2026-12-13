@@ -15,6 +15,7 @@ public struct SharedDeviceIdentityStore: Sendable {
     private static let deviceIDAccount = "local_device_id"
     private static let settingsAccount = "local_device_settings"
     private static let signingKeyAccount = "local_device_signing_key_p256"
+    private static let pendingPushHandoffAccount = "pending_push_handoff"
 
     public init(
         service: String = "\(KcSecretServiceDefaults.resolvedService()).device-identity",
@@ -69,6 +70,30 @@ public struct SharedDeviceIdentityStore: Sendable {
         return writeData(data, account: Self.settingsAccount)
     }
 
+    @discardableResult
+    public func savePendingPushHandoff(_ handoff: PushApprovalHandoff) -> Bool {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(handoff) else { return false }
+        return writeData(data, account: Self.pendingPushHandoffAccount)
+    }
+
+    public func consumePendingPushHandoff(now: Date = Date()) -> PushApprovalHandoff? {
+        guard let data = readData(account: Self.pendingPushHandoffAccount) else { return nil }
+        _ = deleteData(account: Self.pendingPushHandoffAccount)
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        guard let handoff = try? decoder.decode(PushApprovalHandoff.self, from: data),
+              handoff.isFresh(now: now) else {
+            return nil
+        }
+        return handoff
+    }
+
+    public func clearPendingPushHandoff() {
+        _ = deleteData(account: Self.pendingPushHandoffAccount)
+    }
+
     private func baseQuery(account: String) -> [String: Any] {
         var query: [String: Any] = [
             kSecClass as String: kSecClassGenericPassword,
@@ -104,5 +129,11 @@ public struct SharedDeviceIdentityStore: Sendable {
         add[kSecValueData as String] = data
         add[kSecAttrAccessible as String] = kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly
         return SecItemAdd(add as CFDictionary, nil) == errSecSuccess
+    }
+
+    @discardableResult
+    private func deleteData(account: String) -> Bool {
+        let status = SecItemDelete(baseQuery(account: account) as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
     }
 }
