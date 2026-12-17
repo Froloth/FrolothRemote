@@ -117,9 +117,17 @@ final class RemoteHostListModel {
     @ObservationIgnored let registry: RemoteHostRegistry
     @ObservationIgnored private var probeTasks: [UUID: Task<Void, Never>] = [:]
     @ObservationIgnored let vault: VaultSession?
+    @ObservationIgnored private let transportFactory: @Sendable (String, UInt16, TimeInterval) -> any RFBTransport
 
-    init(vault: VaultSession?, registry: RemoteHostRegistry? = nil) {
+    init(
+        vault: VaultSession?,
+        registry: RemoteHostRegistry? = nil,
+        transportFactory: @escaping @Sendable (String, UInt16, TimeInterval) -> any RFBTransport = { host, port, timeout in
+            NWConnectionTransport(host: host, port: port, connectTimeoutSeconds: timeout)
+        }
+    ) {
         self.vault = vault
+        self.transportFactory = transportFactory
         self.registry = registry ?? RemoteHostRegistry(
             storageURL: RemoteHostRegistry.defaultStorageURL,
             legacyPadVNCStorageURL: Self.legacyPadVNCStorageURL,
@@ -285,7 +293,7 @@ final class RemoteHostListModel {
     /// Runs a credential-free probe for a saved profile and records banner + security types.
     func probe(_ profile: RemoteHostProfile) async {
         probeStates[profile.id] = .running
-        let state = await Self.runProbe(host: profile.host, port: profile.port)
+        let state = await Self.runProbe(host: profile.host, port: profile.port, transportFactory: transportFactory)
         guard !Task.isCancelled else { return }
         probeStates[profile.id] = state
         if case let .succeeded(result) = state {
@@ -303,13 +311,41 @@ final class RemoteHostListModel {
     }
 
     /// Probes an arbitrary endpoint (editor draft). Never sends credentials.
-    static func runProbe(host: String, port: UInt16) async -> RemoteProbeState {
+    func runProbe(host: String, port: UInt16) async -> RemoteProbeState {
+        await Self.runProbe(host: host, port: port, transportFactory: transportFactory)
+    }
+
+    static func runProbe(
+        host: String,
+        port: UInt16,
+        transportFactory: (@Sendable (String, UInt16, TimeInterval) -> any RFBTransport)? = nil
+    ) async -> RemoteProbeState {
         let trimmed = host.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
             return .failed(RemoteProbeFailure(kind: .other, message: "주소를 먼저 입력하세요."))
         }
         do {
-            return .succeeded(try await RFBServerProbe.probe(host: trimmed, port: port))
+            guard let transportFactory else {
+                return .succeeded(try await RFBServerProbe.probe(host: trimmed, port: port))
+            }
+            let timeoutSeconds: TimeInterval = 5
+            let transport = transportFactory(trimmed, port, timeoutSeconds)
+            let result = try await withThrowingTaskGroup(of: RFBProbeResult.self) { group in
+                group.addTask {
+                    try await RFBServerProbe.probe(transport: transport, host: trimmed, port: port)
+                }
+                group.addTask {
+                    try await Task.sleep(for: .seconds(timeoutSeconds))
+                    await transport.close()
+                    throw RFBError.connectionTimeout
+                }
+                defer { group.cancelAll() }
+                guard let first = try await group.next() else {
+                    throw RFBError.connectionClosed
+                }
+                return first
+            }
+            return .succeeded(result)
         } catch {
             return .failed(classify(error, port: port))
         }

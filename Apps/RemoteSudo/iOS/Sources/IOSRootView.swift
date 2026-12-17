@@ -1,10 +1,26 @@
 import KcSecretAppCore
 import KcSecretDesign
+import SafariServices
 import SwiftUI
+
+private struct SwiftailSafariSheet: UIViewControllerRepresentable {
+    let url: URL
+
+    func makeUIViewController(context: Context) -> SFSafariViewController {
+        let config = SFSafariViewController.Configuration()
+        config.entersReaderIfAvailable = false
+        let vc = SFSafariViewController(url: url, configuration: config)
+        vc.dismissButtonStyle = .close
+        return vc
+    }
+
+    func updateUIViewController(_ controller: SFSafariViewController, context: Context) {}
+}
 
 /// Root: biometric lock screen until the vault opens, then the adaptive iOS / iPadOS shell.
 struct IOSRootView: View {
-    let model: KCSecretIOSAppModel
+    @Bindable var model: KCSecretIOSAppModel
+    @State private var presentedSwiftailLogin: IOSSwiftailManager.LoginPresentationRequest?
 
     var body: some View {
         Group {
@@ -18,6 +34,30 @@ struct IOSRootView: View {
         }
         .tint(DesignTokens.Colors.accent)
         .designMotion(trigger: model.core.vault.isUnlocked)
+        .onChange(of: model.swiftail.loginPresentationRequest) { _, next in
+            guard let next else { return }
+            presentedSwiftailLogin = model.swiftail.consumeLoginPresentationRequest() ?? next
+        }
+        .onChange(of: model.swiftail.snapshot.isReadyForConnections) { _, isReady in
+            // Only auto-dismiss SFSafariViewController once BOTH registration AND Tailnet Lock signing succeed.
+            // While Tailnet Lock is still unsigned (state == .running && isTailnetLockBlocked), keep the modal open
+            // so the user can finish the Tailscale web "Sign device" step without the sheet disappearing.
+            if isReady {
+                presentedSwiftailLogin = nil
+            }
+        }
+        .sheet(item: $presentedSwiftailLogin, onDismiss: {
+            model.swiftail.loginSheetDidDismiss()
+        }) { item in
+            SwiftailSafariSheet(url: item.url)
+                .ignoresSafeArea()
+        }
+        .background {
+            Color.clear
+                .sheet(isPresented: $model.isPresentingFIDOSettings) {
+                    PasskeyFIDOSettingsSheet(model: model)
+                }
+        }
     }
 }
 

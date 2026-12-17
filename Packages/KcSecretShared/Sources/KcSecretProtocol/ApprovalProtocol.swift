@@ -222,6 +222,15 @@ public struct ApprovalRequest: Equatable, Sendable, Codable {
     public var requiresEphemeralSecretInput: Bool {
         actionKind == .requestSecretEntry
             || (actionKind == .hostGate && keys.isEmpty && macEphemeralPublicKey != nil)
+            || isDesignStudioPairingConsent
+    }
+
+    /// Design Studio "approve this device pairing" consent. The approver must type the confirmation number shown
+    /// on the requesting device (stage 3); the number is sealed to `macEphemeralPublicKey`, so a plain approve,
+    /// a session approve, a notification action, a Watch or an older client that cannot enter it never wins.
+    public var isDesignStudioPairingConsent: Bool {
+        actionKind == .agentTool && keys.isEmpty && domain == DesignStudioPairingConsent.subject
+            && macEphemeralPublicKey != nil
     }
 
     public var requiresHighAssuranceApproval: Bool {
@@ -565,5 +574,28 @@ public final class UnlockCoordinator: ApprovalAuthorizer, @unchecked Sendable {
         if case let .approved(_, cacheEligible, grantedAt, _) = decision, cacheEligible {
             cache.recordApproval(for: request, grantedAt: grantedAt)
         }
+    }
+}
+
+/// Constants shared by the daemon and approving devices for Design Studio pairing consent.
+public enum DesignStudioPairingConsent {
+    public static let subject = "design-studio"
+    public static let operation = "approve_pairing"
+    public static let confirmationLabel = "ds-pair-confirm-v1"
+    public static let confirmationDigits = 6
+
+    /// Digits only, exactly six; anything else is not a confirmation number.
+    public static func normalize(_ entered: String) -> String? {
+        let digits = entered.filter { !$0.isWhitespace && $0 != "-" }
+        guard digits.count == confirmationDigits, digits.allSatisfy({ $0.isASCII && $0.isNumber }) else { return nil }
+        return digits
+    }
+
+    /// SHA-256(label ‖ salt ‖ number), the value Design Studio sends as `confirmationCommitment`.
+    public static func commitment(salt: Data, number: String) -> Data {
+        var data = Data(confirmationLabel.utf8)
+        data.append(salt)
+        data.append(Data(number.utf8))
+        return Data(SHA256.hash(data: data))
     }
 }

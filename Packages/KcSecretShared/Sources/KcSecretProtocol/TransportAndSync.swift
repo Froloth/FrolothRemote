@@ -2,6 +2,17 @@ import Foundation
 import KcSecretCrypto
 import KcSecretDomain
 
+/// An opt-in approved over the remote channel is restricted to that exact device and signing key.
+public struct DesignStudioApproverPin: Codable, Equatable, Sendable {
+    public let deviceID: UUID
+    public let keySHA256: String
+
+    public init(deviceID: UUID, keySHA256: String) {
+        self.deviceID = deviceID
+        self.keySHA256 = keySHA256
+    }
+}
+
 /// Owner-approved security defaults for v2/v3 remote authentication, multi-device approval, and sync.
 public struct RemoteSecuritySettings: Codable, Equatable, Sendable {
     /// Default OFF per finalized v2 security policy (Passkey / iPhone Device Key first; opt-in toggle in UI).
@@ -14,6 +25,9 @@ public struct RemoteSecuritySettings: Codable, Equatable, Sendable {
     public var cloudKitSyncEnabled: Bool
     /// Session cache window (seconds) for `.standard` keys. `.strict` and `--once` keys never use cache.
     public var standardSessionCacheTTL: TimeInterval
+    /// Default OFF: lets the signed Design Studio Mac app ask one pinned iPhone to approve a device pairing.
+    public var allowDesignStudioPairingApprovals: Bool
+    public var designStudioApproverPin: DesignStudioApproverPin?
 
     enum CodingKeys: String, CodingKey {
         case allowRemoteSystemPasswordFallback
@@ -21,6 +35,8 @@ public struct RemoteSecuritySettings: Codable, Equatable, Sendable {
         case allowWatchHighRiskApprovals
         case cloudKitSyncEnabled
         case standardSessionCacheTTL
+        case allowDesignStudioPairingApprovals
+        case designStudioApproverPin
     }
 
     public init(
@@ -28,8 +44,12 @@ public struct RemoteSecuritySettings: Codable, Equatable, Sendable {
         allowRemoteIOSUnlock: Bool = true,
         allowWatchHighRiskApprovals: Bool = false,
         cloudKitSyncEnabled: Bool = false,
-        standardSessionCacheTTL: TimeInterval = SessionApprovalCache.defaultTTL
+        standardSessionCacheTTL: TimeInterval = SessionApprovalCache.defaultTTL,
+        allowDesignStudioPairingApprovals: Bool = false,
+        designStudioApproverPin: DesignStudioApproverPin? = nil
     ) {
+        self.allowDesignStudioPairingApprovals = allowDesignStudioPairingApprovals
+        self.designStudioApproverPin = designStudioApproverPin
         self.allowRemoteSystemPasswordFallback = allowRemoteSystemPasswordFallback
         self.allowRemoteIOSUnlock = allowRemoteIOSUnlock
         self.allowWatchHighRiskApprovals = allowWatchHighRiskApprovals
@@ -44,6 +64,8 @@ public struct RemoteSecuritySettings: Codable, Equatable, Sendable {
         self.allowWatchHighRiskApprovals = try c.decodeIfPresent(Bool.self, forKey: .allowWatchHighRiskApprovals) ?? false
         self.cloudKitSyncEnabled = try c.decodeIfPresent(Bool.self, forKey: .cloudKitSyncEnabled) ?? false
         self.standardSessionCacheTTL = try c.decodeIfPresent(TimeInterval.self, forKey: .standardSessionCacheTTL) ?? SessionApprovalCache.defaultTTL
+        self.allowDesignStudioPairingApprovals = (try? c.decodeIfPresent(Bool.self, forKey: .allowDesignStudioPairingApprovals)) ?? false
+        self.designStudioApproverPin = try c.decodeIfPresent(DesignStudioApproverPin.self, forKey: .designStudioApproverPin)
     }
 }
 

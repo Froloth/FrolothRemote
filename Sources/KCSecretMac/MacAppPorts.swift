@@ -160,7 +160,9 @@ struct MacDeviceSettingsStore: DeviceSettingsStore {
             allowRemoteIOSUnlock: remote.allowRemoteIOSUnlock,
             allowWatchHighRiskApprovals: remote.allowWatchHighRiskApprovals,
             allowRemoteSystemPasswordFallback: remote.allowRemoteSystemPasswordFallback,
-            standardSessionCacheSeconds: Int(remote.standardSessionCacheTTL)
+            standardSessionCacheSeconds: Int(remote.standardSessionCacheTTL),
+            allowDesignStudioPairingApprovals: remote.allowDesignStudioPairingApprovals,
+            designStudioApproverPin: remote.designStudioApproverPin
         )
     }
 
@@ -170,7 +172,9 @@ struct MacDeviceSettingsStore: DeviceSettingsStore {
             allowRemoteIOSUnlock: settings.allowRemoteIOSUnlock,
             allowWatchHighRiskApprovals: settings.allowWatchHighRiskApprovals,
             cloudKitSyncEnabled: settings.cloudKitSyncEnabled,
-            standardSessionCacheTTL: TimeInterval(settings.standardSessionCacheSeconds)
+            standardSessionCacheTTL: TimeInterval(settings.standardSessionCacheSeconds),
+            allowDesignStudioPairingApprovals: settings.allowDesignStudioPairingApprovals,
+            designStudioApproverPin: settings.designStudioApproverPin
         )
     }
 }

@@ -128,8 +128,28 @@ public enum RFBCrypto: Sendable {
             privateKey = (BigUInt(bigEndianData: randomBytes) % pMinusTwo) + BigUInt.one
         }
 
-        let clientPubInt = g.modExp(exponent: privateKey, modulus: p)
-        let sharedSecretInt = serverPub.modExp(exponent: privateKey, modulus: p)
+        let clientPubInt: BigUInt
+        let sharedSecretInt: BigUInt
+        if let mont = BigUInt.MontgomeryContext(modulus: p) {
+            final class DHSlot: @unchecked Sendable {
+                var value: BigUInt = .zero
+            }
+            let pubSlot = DHSlot()
+            let secretSlot = DHSlot()
+            // Compute g^a mod p and B^a mod p concurrently on 2 cores, sharing the Montgomery context.
+            DispatchQueue.concurrentPerform(iterations: 2) { index in
+                if index == 0 {
+                    pubSlot.value = mont.modExp(base: g, exponent: privateKey)
+                } else {
+                    secretSlot.value = mont.modExp(base: serverPub, exponent: privateKey)
+                }
+            }
+            clientPubInt = pubSlot.value
+            sharedSecretInt = secretSlot.value
+        } else {
+            clientPubInt = g.modExp(exponent: privateKey, modulus: p)
+            sharedSecretInt = serverPub.modExp(exponent: privateKey, modulus: p)
+        }
 
         let clientPublicKey = clientPubInt.bigEndianData(paddedLength: keyLength)
         let sharedSecret = sharedSecretInt.bigEndianData(paddedLength: keyLength)

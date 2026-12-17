@@ -124,8 +124,17 @@ public final class HybridApprovalOrchestrator: RemoteApprovalChannel, @unchecked
     /// per device): a device deleted and re-registered, or launched for the first time, publishes itself just before
     /// answering, while the local device list only catches up on the next sync. Its committed response would
     /// otherwise block every other device (CAS) until the request times out.
-    private func submit(_ response: SignedRemoteApprovalResponse, relay: (any CloudKitApprovalRelayTransport)?) {
+    private func submit(
+        _ response: SignedRemoteApprovalResponse,
+        relay: (any CloudKitApprovalRelayTransport)?,
+        allowDiscovery: Bool = true
+    ) {
         guard case let .rejectedInvalidResponse(error) = arbiter.submitRemoteResponse(response) else { return }
+        // A request pinned to one approver never widens its device set while it is open.
+        guard allowDiscovery else {
+            Self.log.error("Rejected approval response for \(response.requestID.uuidString, privacy: .public) from \(response.deviceID.uuidString, privacy: .public): not the required approver or invalid")
+            return
+        }
         // The same committed response comes back on every poll; act and log at most every 10 s per device.
         let now = Date()
         let throttled = lookupLock.withLock {
@@ -160,7 +169,61 @@ public final class HybridApprovalOrchestrator: RemoteApprovalChannel, @unchecked
         _ request: ApprovalRequest,
         timeoutSeconds: TimeInterval? = nil
     ) throws -> (decision: ApprovalDecision, response: SignedRemoteApprovalResponse?) {
-        let activeDevices = pairedDevicesProvider()
+        try requestApproval(request, from: pairedDevicesProvider(), timeoutSeconds: timeoutSeconds, allowDiscovery: true)
+    }
+
+    /// Keep the request-time trust set fixed. A key removed or rotated before approval cannot win.
+    func requestPairedIOSApproval(
+        _ request: ApprovalRequest, pin: DesignStudioApproverPin? = nil
+    ) throws -> (decision: ApprovalDecision, device: DeviceKeyDescriptor?) {
+        let devices = pairedDevicesProvider().filter {
+            $0.deviceID != requesterDeviceID && (pin == nil || pin == DesignStudioApproverPin($0))
+                && (Self.matchesDeviceClass($0, .iPhone) || Self.matchesDeviceClass($0, .iPad))
+        }
+        // The Mac's ordinary unlock timeout is shorter than the signed approval window.
+        let result = try requestApproval(
+            request, from: devices, timeoutSeconds: request.expiresAt.timeIntervalSince(request.createdAt), allowDiscovery: false
+        )
+        guard case .approved = result.decision else { return (result.decision, nil) }
+        guard case .approved(.remoteIOSDeviceKey, _, _, _) = result.decision,
+              let response = result.response, response.requestDigest != nil, response.action == .approve,
+              response.deviceClass == .iPhone || response.deviceClass == .iPad,
+              let device = devices.first(where: { $0.deviceID == response.deviceID }),
+              Self.matchesDeviceClass(device, response.deviceClass),
+              pairedDevicesProvider().contains(where: {
+                  $0.deviceID == device.deviceID && $0.publicKeyX963 == device.publicKeyX963
+                      && Self.matchesDeviceClass($0, response.deviceClass)
+              })
+        else { return (.denied(reason: "A one-time signature from a paired iPhone or iPad is required."), nil) }
+        return (result.decision, device)
+    }
+
+    private static func matchesDeviceClass(_ device: DeviceKeyDescriptor, _ signedClass: AppleDeviceClass) -> Bool {
+        // iOS descriptors normally have no endpoint. Never accept a registered Mac claiming to be an iPhone.
+        guard let declared = device.remoteEndpoint?.deviceClass else { return true }
+        return declared.lowercased() == signedClass.rawValue
+    }
+
+    /// Sends `request` only to the paired device `deviceID` and accepts an answer only from it. A device found in
+    /// CloudKit while the request is open is not added. Returns the device so the caller can report its key hash.
+    public func requestApprovalFromRequiredDevice(
+        _ request: ApprovalRequest,
+        deviceID: UUID,
+        timeoutSeconds: TimeInterval? = nil
+    ) throws -> (decision: ApprovalDecision, response: SignedRemoteApprovalResponse?, device: DeviceKeyDescriptor?) {
+        guard let device = pairedDevicesProvider().first(where: { $0.deviceID == deviceID }) else {
+            return (.unavailable("The required approver device is not paired."), nil, nil)
+        }
+        let result = try requestApproval(request, from: [device], timeoutSeconds: timeoutSeconds, allowDiscovery: false)
+        return (result.decision, result.response, device)
+    }
+
+    private func requestApproval(
+        _ request: ApprovalRequest,
+        from activeDevices: [DeviceKeyDescriptor],
+        timeoutSeconds: TimeInterval?,
+        allowDiscovery: Bool
+    ) throws -> (decision: ApprovalDecision, response: SignedRemoteApprovalResponse?) {
         guard !activeDevices.isEmpty else {
             return (.unavailable("No paired Apple devices registered."), nil)
         }
@@ -195,11 +258,7 @@ public final class HybridApprovalOrchestrator: RemoteApprovalChannel, @unchecked
         }
         swiftailDispatcher?(envelope)
 
-        let maxWait = min(
-            timeoutSeconds ?? defaultTimeoutSeconds,
-            max(0.05, request.expiresAt.timeIntervalSince(Date()))
-        )
-        let deadline = Date().addingTimeInterval(maxWait)
+        let deadline = min(request.expiresAt, Date().addingTimeInterval(timeoutSeconds ?? defaultTimeoutSeconds))
 
         while Date() < deadline {
             if let existing = arbiter.currentDecision(for: request.id) {
@@ -210,13 +269,13 @@ public final class HybridApprovalOrchestrator: RemoteApprovalChannel, @unchecked
                 let decoder = JSONDecoder()
                 decoder.dateDecodingStrategy = .iso8601
                 if let signed = try? decoder.decode(SignedRemoteApprovalResponse.self, from: respData) {
-                    submit(signed, relay: relay)
+                    submit(signed, relay: relay, allowDiscovery: allowDiscovery)
                     if let won = arbiter.currentDecision(for: request.id) {
                         return won
                     }
                 }
             }
-            Thread.sleep(forTimeInterval: pollInterval)
+            Thread.sleep(forTimeInterval: max(0, min(pollInterval, deadline.timeIntervalSinceNow)))
         }
 
         _ = arbiter.timeoutIfPending(requestID: request.id)

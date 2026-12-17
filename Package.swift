@@ -14,13 +14,28 @@ let package = Package(
         .executable(name: "KCSecretMac", targets: ["KCSecretMac"]),
         .library(name: "KcSecretMacRuntime", targets: ["KcSecretMacRuntime"]),
         .library(name: "KcSecretCore", targets: ["KcSecretCore"]),
+        .library(name: "RemoteSudoSwiftail", targets: ["RemoteSudoSwiftail"]),
     ],
     dependencies: [
         .package(path: "Packages/KcSecretShared"),
         .package(path: "Packages/RFBKit"),
-        .package(url: "https://github.com/oozoofrog/Swiftail.git", .upToNextMinor(from: "0.1.2")),
+        .package(url: "https://github.com/oozoofrog/Swiftail.git", .upToNextMinor(from: "0.1.4")),
     ],
     targets: [
+        .target(
+            name: "RemoteSudoSwiftail",
+            dependencies: [
+                .product(name: "KcSecretDomain", package: "KcSecretShared"),
+                .product(name: "KcSecretProtocol", package: "KcSecretShared"),
+                .product(name: "RFBKit", package: "RFBKit"),
+                .product(name: "Swiftail", package: "Swiftail"),
+                .product(name: "SwiftailBase", package: "Swiftail"),
+                .product(name: "SwiftailControl", package: "Swiftail"),
+            ],
+            swiftSettings: [
+                .unsafeFlags(["-O"], .when(configuration: .debug)),
+            ]
+        ),
         .target(
             name: "KcSecretMacRuntime",
             dependencies: [
@@ -30,9 +45,11 @@ let package = Package(
                 .product(name: "KcSecretProtocol", package: "KcSecretShared"),
                 .product(name: "RFBKit", package: "RFBKit"),
                 .product(name: "Swiftail", package: "Swiftail"),
+                .product(name: "SwiftailControl", package: "Swiftail"),
                 .product(name: "SwiftailPairing", package: "Swiftail"),
                 .product(name: "SwiftailCertificates", package: "Swiftail"),
                 .product(name: "SwiftailLoopback", package: "Swiftail"),
+                "RemoteSudoSwiftail",
             ]
         ),
         .target(
@@ -80,6 +97,7 @@ let package = Package(
                 .product(name: "KcSecretProtocol", package: "KcSecretShared"),
                 .product(name: "KcSecretDesign", package: "KcSecretShared"),
                 "KcSecretMacRuntime",
+                "RemoteSudoSwiftail",
                 .product(name: "RFBKit", package: "RFBKit"),
                 .product(name: "SwiftailPairing", package: "Swiftail"),
             ]

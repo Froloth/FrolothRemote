@@ -1,10 +1,13 @@
 #if os(macOS)
 import CoreGraphics
 import Foundation
+import KcSecretDomain
 import KcSecretProtocol
+import RemoteSudoSwiftail
 import Swiftail
 import SwiftailBase
 import SwiftailCertificates
+import SwiftailControl
 import SwiftailLoopback
 import SwiftailPairing
 
@@ -20,24 +23,48 @@ public enum SwiftailLifecycleState: String, Codable, Equatable, Sendable {
 public struct SwiftailNodeSnapshot: Equatable, Sendable {
     public let state: SwiftailLifecycleState
     public let loginURL: URL?
+    public let loginURLIssuedAt: Date?
     public let fqdn: String?
+    public let addresses: [String]
     public let certDomains: [String]
     public let peerCount: Int
+    public let tailnetLockSigningCommand: String?
+    public let tailnetLockIssue: String?
+    public let isForwardingRFB: Bool
     public let lastError: String?
+
+    public var isTailnetLockBlocked: Bool {
+        tailnetLockSigningCommand != nil || tailnetLockIssue != nil
+    }
+
+    public func isLoginURLStale(now: Date = Date(), maxAgeSeconds: TimeInterval = 300) -> Bool {
+        guard loginURL != nil, let issuedAt = loginURLIssuedAt else { return true }
+        return now.timeIntervalSince(issuedAt) >= maxAgeSeconds
+    }
 
     public init(
         state: SwiftailLifecycleState = .stopped,
         loginURL: URL? = nil,
+        loginURLIssuedAt: Date? = nil,
         fqdn: String? = nil,
+        addresses: [String] = [],
         certDomains: [String] = [],
         peerCount: Int = 0,
+        tailnetLockSigningCommand: String? = nil,
+        tailnetLockIssue: String? = nil,
+        isForwardingRFB: Bool = false,
         lastError: String? = nil
     ) {
         self.state = state
         self.loginURL = loginURL
+        self.loginURLIssuedAt = loginURLIssuedAt
         self.fqdn = fqdn
+        self.addresses = addresses
         self.certDomains = certDomains
         self.peerCount = peerCount
+        self.tailnetLockSigningCommand = tailnetLockSigningCommand
+        self.tailnetLockIssue = tailnetLockIssue
+        self.isForwardingRFB = isForwardingRFB
         self.lastError = lastError
     }
 }
@@ -76,6 +103,10 @@ public final class SwiftailTransportProvider: TransportProvider, @unchecked Send
     private var node: TailnetNode?
     private var runTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
+    private var forwarderTask: Task<Void, Never>?
+    private var rfbForwarder: SwiftailTCPForwarder?
+    private var displayForwarder: SwiftailTCPForwarder?
+    private var displayControlForwardingEnabled = false
     private var onSnapshotChange: (@Sendable (SwiftailNodeSnapshot) -> Void)?
 
     public static func defaultStateDirectory() -> URL {
@@ -128,8 +159,70 @@ public final class SwiftailTransportProvider: TransportProvider, @unchecked Send
         lock.unlock()
     }
 
-    /// Starts the in-process `TailnetNode` (`.inProcess`) and streams state/loginURL/FQDN updates.
-    public func start(authKey: String? = nil) throws {
+    public var hasStoredIdentity: Bool {
+        FileManager.default.fileExists(atPath: stateDirectory.appendingPathComponent("identity.json").path)
+    }
+
+    public var hasRegisteredIdentity: Bool {
+        SwiftailIdentityCheck.hasRegisteredNodeKey(in: stateDirectory)
+    }
+
+    public func setDisplayControlForwarding(enabled: Bool) {
+        lock.lock()
+        displayControlForwardingEnabled = enabled
+        lock.unlock()
+    }
+
+    private func isDisplayControlForwardingEnabled() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return displayControlForwardingEnabled
+    }
+
+    public func stopAndWait() async {
+        let (rTask, eTask, fTask, rfb, display): (Task<Void, Never>?, Task<Void, Never>?, Task<Void, Never>?, SwiftailTCPForwarder?, SwiftailTCPForwarder?) = lock.withLock {
+            let result = (runTask, eventTask, forwarderTask, rfbForwarder, displayForwarder)
+            runTask = nil
+            eventTask = nil
+            forwarderTask = nil
+            rfbForwarder = nil
+            displayForwarder = nil
+            node = nil
+            return result
+        }
+        fTask?.cancel()
+        rfb?.stop()
+        display?.stop()
+        eTask?.cancel()
+        rTask?.cancel()
+        await fTask?.value
+        await eTask?.value
+        await rTask?.value
+        updateSnapshot(SwiftailNodeSnapshot(state: .stopped))
+    }
+
+    public func resetTailnetLockState() async throws {
+        await stopAndWait()
+        try ControlClient.removeTailnetLockState(inDirectory: stateDirectory)
+    }
+
+    public func requestFreshLogin() {
+        guard let active = activeNode() else { return }
+        Task {
+            await active.startInteractiveLogin()
+        }
+    }
+
+    public func resetIdentity() async throws {
+        await stopAndWait()
+        if FileManager.default.fileExists(atPath: stateDirectory.path) {
+            try FileManager.default.removeItem(at: stateDirectory)
+        }
+    }
+
+    /// Starts the in-process `TailnetNode` (`.inProcess`), forwards tailnet RFB (`5900`) and
+    /// `DisplayControl` (`49583`) streams to loopback, and streams state/loginURL/FQDN updates.
+    public func start(authKey: String? = nil, rfbPort: UInt16 = RemoteHostProfile.defaultPort) throws {
         lock.lock()
         if node != nil {
             lock.unlock()
@@ -138,12 +231,7 @@ public final class SwiftailTransportProvider: TransportProvider, @unchecked Send
         lock.unlock()
 
         do {
-            try FileManager.default.createDirectory(
-                at: stateDirectory,
-                withIntermediateDirectories: true,
-                attributes: [.posixPermissions: 0o700]
-            )
-            try FileManager.default.setAttributes([.posixPermissions: 0o700], ofItemAtPath: stateDirectory.path)
+            try SwiftailIdentityCheck.prepareStateDirectory(stateDirectory)
         } catch {
             throw SwiftailTransportError.directoryPermissionFailed(error.localizedDescription)
         }
@@ -155,7 +243,35 @@ public final class SwiftailTransportProvider: TransportProvider, @unchecked Send
         )
         let createdNode = try TailnetNode(configuration: nodeConfig, device: .inProcess)
 
-        updateSnapshot(SwiftailNodeSnapshot(state: .starting))
+        let rfb = SwiftailTCPForwarder(
+            node: createdNode,
+            tailnetPort: rfbPort,
+            loopbackPort: rfbPort,
+            requireWhoIs: configuration.requireWhoIsVerification
+        )
+        let display = SwiftailTCPForwarder(
+            node: createdNode,
+            tailnetPort: DisplayControl.port,
+            loopbackPort: DisplayControl.port,
+            requireWhoIs: configuration.requireWhoIsVerification,
+            isAllowed: { [weak self] in
+                self?.isDisplayControlForwardingEnabled() ?? false
+            }
+        )
+
+        updateSnapshot(SwiftailNodeSnapshot(state: .starting, isForwardingRFB: false))
+
+        let forwardStarter = Task { [weak self] in
+            do {
+                try await rfb.start()
+                try? await display.start()
+                guard let self else { return }
+                let status = await createdNode.status
+                self.applyNodeStatus(status, event: nil, isForwardingRFB: true)
+            } catch {
+                // Keep node alive even if listener registration fails; snapshot reflects forwarding=false.
+            }
+        }
 
         let runner = Task { [weak self] in
             do {
@@ -180,6 +296,9 @@ public final class SwiftailTransportProvider: TransportProvider, @unchecked Send
         self.node = createdNode
         self.runTask = runner
         self.eventTask = observer
+        self.forwarderTask = forwardStarter
+        self.rfbForwarder = rfb
+        self.displayForwarder = display
         lock.unlock()
     }
 
@@ -187,11 +306,20 @@ public final class SwiftailTransportProvider: TransportProvider, @unchecked Send
         lock.lock()
         let rTask = runTask
         let eTask = eventTask
+        let fTask = forwarderTask
+        let rfb = rfbForwarder
+        let display = displayForwarder
         runTask = nil
         eventTask = nil
+        forwarderTask = nil
+        rfbForwarder = nil
+        displayForwarder = nil
         node = nil
         lock.unlock()
 
+        fTask?.cancel()
+        rfb?.stop()
+        display?.stop()
         eTask?.cancel()
         rTask?.cancel()
         updateSnapshot(SwiftailNodeSnapshot(state: .stopped))
@@ -285,7 +413,7 @@ public final class SwiftailTransportProvider: TransportProvider, @unchecked Send
         return node
     }
 
-    private func applyNodeStatus(_ status: NodeStatus, event: NodeEvent) {
+    private func applyNodeStatus(_ status: NodeStatus, event: NodeEvent?, isForwardingRFB: Bool? = nil) {
         let mappedState: SwiftailLifecycleState
         var loginURL: URL?
         switch status.state {
@@ -302,13 +430,26 @@ public final class SwiftailTransportProvider: TransportProvider, @unchecked Send
         if case let .stateChanged(.needsLogin(url)) = event {
             loginURL = url
         }
+        let previous = currentSnapshot()
+        let forwarding = isForwardingRFB ?? previous.isForwardingRFB
+        let issuedAt: Date?
+        if let loginURL {
+            issuedAt = (previous.loginURL == loginURL) ? (previous.loginURLIssuedAt ?? Date()) : Date()
+        } else {
+            issuedAt = nil
+        }
         updateSnapshot(
             SwiftailNodeSnapshot(
                 state: mappedState,
                 loginURL: loginURL,
+                loginURLIssuedAt: issuedAt,
                 fqdn: status.fqdn,
+                addresses: SwiftailTailnetLockFormatter.addressStrings(for: status),
                 certDomains: status.certDomains,
                 peerCount: status.peerCount,
+                tailnetLockSigningCommand: SwiftailTailnetLockFormatter.signingCommand(for: status),
+                tailnetLockIssue: SwiftailTailnetLockFormatter.issueDescription(for: status),
+                isForwardingRFB: forwarding,
                 lastError: nil
             )
         )

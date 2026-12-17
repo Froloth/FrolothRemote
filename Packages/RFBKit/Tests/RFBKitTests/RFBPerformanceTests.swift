@@ -71,6 +71,12 @@ struct RFBPerformanceTests {
             }
         }
         Self.report("raw-bgra32 256x64 x50", ms: msSmall, bytes: smallData.count * 50)
+
+        let rgb565Data = Data(Self.noise(count: Self.width * Self.height * 2))
+        let msRGB565 = try Self.median(iterations: 15) {
+            try fb.applyRaw(rect: rect, data: rgb565Data, pixelFormat: .rgb565)
+        }
+        Self.report("raw-rgb565 \(Self.width)x\(Self.height)", ms: msRGB565, bytes: rgb565Data.count)
     }
 
     @Test("bench: CopyRect scroll", .enabled(if: enabled))
@@ -273,17 +279,74 @@ struct RFBPerformanceTests {
             let stream = RFBBufferedStream(transport: transport)
             let start = ContinuousClock.now
             for _ in 0..<headerCount {
-                _ = try await stream.readUInt16()
-                _ = try await stream.readUInt16()
-                _ = try await stream.readUInt16()
-                _ = try await stream.readUInt16()
-                _ = try await stream.readInt32()
+                _ = try await stream.readRectHeader()
             }
             let elapsed = ContinuousClock.now - start
             samples.append(Double(elapsed.components.attoseconds) / 1e15 + Double(elapsed.components.seconds) * 1e3)
         }
         samples.sort()
-        Self.report("stream \(headerCount) rect headers (5 reads each)", ms: samples[samples.count / 2])
+        Self.report("stream \(headerCount) rect headers (batched readRectHeader)", ms: samples[samples.count / 2])
+    }
+
+    // MARK: - Wire bytes & decode: BGRA32 vs RGB565 (Zlib & ZRLE)
+
+    @Test("bench: BGRA32 vs RGB565 wire size and end-to-end decode (1920x1080 desktop)", .enabled(if: enabled))
+    func benchColorQualityComparison() throws {
+        let w = 1920, h = 1080
+        let rect = RFBRect(x: 0, y: 0, width: w, height: h)
+        let fb = RFBFramebuffer(width: w, height: h)
+
+        // Realistic desktop frame: dark chrome background, editor window with horizontal text-like stripes,
+        // subtle gradient sidebar, and accent buttons.
+        var bgra = [UInt8](repeating: 0, count: w * h * 4)
+        var rgb565 = [UInt8](repeating: 0, count: w * h * 2)
+        for y in 0..<h {
+            for x in 0..<w {
+                let r: UInt8
+                let g: UInt8
+                let b: UInt8
+                if x < 280 {
+                    // Subtle sidebar gradient
+                    r = UInt8(24 + (y * 18) / h)
+                    g = UInt8(27 + (y * 22) / h)
+                    b = UInt8(34 + (y * 26) / h)
+                } else if y < 64 {
+                    // Top toolbar
+                    r = 36; g = 39; b = 46
+                } else if (y % 22) < 10 && x > 320 && x < 1600 && ((x + y * 3) % 7 != 0) {
+                    // Text line band with anti-aliased variation
+                    let tone = UInt8(190 + ((x * 5 + y) & 0x1F))
+                    r = tone; g = tone; b = UInt8(min(255, Int(tone) + 12))
+                } else {
+                    // Editor canvas
+                    r = 18; g = 20; b = 26
+                }
+                let i4 = (y * w + x) * 4
+                bgra[i4] = b; bgra[i4 + 1] = g; bgra[i4 + 2] = r; bgra[i4 + 3] = 0xFF
+
+                let px565 = (UInt16(r >> 3) << 11) | (UInt16(g >> 2) << 5) | UInt16(b >> 3)
+                let i2 = (y * w + x) * 2
+                rgb565[i2] = UInt8(px565 & 0xFF)
+                rgb565[i2 + 1] = UInt8(px565 >> 8)
+            }
+        }
+
+        let bgraData = Data(bgra)
+        let rgb565Data = Data(rgb565)
+        let bgraZlib = Self.zlibSyncFlush(bgraData)
+        let rgb565Zlib = Self.zlibSyncFlush(rgb565Data)
+
+        let msBGRA = try Self.median(iterations: 15) {
+            let dec = try RFBZlibDecompressor().decompress(bgraZlib)
+            try fb.applyRaw(rect: rect, data: dec, pixelFormat: .bgra32)
+        }
+        let msRGB565 = try Self.median(iterations: 15) {
+            let dec = try RFBZlibDecompressor().decompress(rgb565Zlib)
+            try fb.applyRaw(rect: rect, data: dec, pixelFormat: .rgb565)
+        }
+
+        Self.report("desktop-1080p zlib-bgra32 wire=\(bgraZlib.count)B", ms: msBGRA, bytes: bgraData.count)
+        Self.report("desktop-1080p zlib-rgb565 wire=\(rgb565Zlib.count)B", ms: msRGB565, bytes: rgb565Data.count)
     }
 }
 

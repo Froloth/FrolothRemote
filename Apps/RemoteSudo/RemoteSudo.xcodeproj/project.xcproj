@@ -99,6 +99,7 @@
       "children": [
         { "path": "IOSDesignComponents.swift", "target-membership": [ "RemoteSudoIOS/compile-sources" ] },
         { "path": "IOSPairingHelpView.swift", "target-membership": [ "RemoteSudoIOS/compile-sources" ] },
+        { "path": "IOSPasskeyFIDO.swift", "target-membership": [ "RemoteSudoIOS/compile-sources" ] },
         { "path": "IOSRootView.swift", "target-membership": [ "RemoteSudoIOS/compile-sources" ] },
         { "path": "KCSecretIOSApp.swift", "target-membership": [ "RemoteSudoIOS/compile-sources" ] },
         { "path": "KCSecretIOSViews.swift", "target-membership": [ "RemoteSudoIOS/compile-sources" ] },
@@ -107,6 +108,7 @@
           "kind": "group",
           "path": "RemoteControl",
           "children": [
+            { "path": "IOSSwiftailManager.swift", "target-membership": [ "RemoteSudoIOS/compile-sources" ] },
             { "path": "MacConnectPanel.swift", "target-membership": [ "RemoteSudoIOS/compile-sources" ] },
             { "path": "MacHubView.swift", "target-membership": [ "RemoteSudoIOS/compile-sources" ] },
             { "path": "MacShareViews.swift", "target-membership": [ "RemoteSudoIOS/compile-sources" ] },
@@ -273,6 +275,9 @@
         }, {
           "product-name": "KcSecretStorage",
           "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "KcSecretDesign",
+          "build-phase": { "build-phase": "frameworks" },
         },
       ],
       "build-settings": {
@@ -391,6 +396,9 @@
         }, {
           "product-name": "RFBKit",
           "build-phase": { "build-phase": "frameworks" },
+        }, {
+          "product-name": "RemoteSudoSwiftail",
+          "build-phase": { "build-phase": "frameworks" },
         },
       ],
       "build-settings": {
@@ -459,6 +467,7 @@
     "GCC_DYNAMIC_NO_PIC[config=Debug]": "NO",
     "GCC_NO_COMMON_BLOCKS": "YES",
     "GCC_OPTIMIZATION_LEVEL[config=Debug]": "0",
+    "GCC_OPTIMIZATION_LEVEL[config=Debug][sdk=iphoneos*]": "s",
     "GCC_PREPROCESSOR_DEFINITIONS[config=Debug]": [
       "$(inherited)",
       "DEBUG=1",
@@ -479,6 +488,7 @@
     "SWIFT_ACTIVE_COMPILATION_CONDITIONS[config=Debug]": "DEBUG",
     "SWIFT_COMPILATION_MODE[config=Release]": "wholemodule",
     "SWIFT_OPTIMIZATION_LEVEL[config=Debug]": "-Onone",
+    "SWIFT_OPTIMIZATION_LEVEL[config=Debug][sdk=iphoneos*]": "-O",
     "SWIFT_OPTIMIZATION_LEVEL[config=Release]": "-O",
     "SWIFT_VERSION": "5.0",
     "WATCHOS_DEPLOYMENT_TARGET": "11.0",

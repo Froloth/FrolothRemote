@@ -23,6 +23,33 @@ public struct ApprovalResponder: Sendable {
         self.deviceClass = deviceClass
     }
 
+    public static func sealRequestedDEKs(
+        from vault: EncryptedVaultStore,
+        for request: ApprovalRequest,
+        action: RemoteApprovalAction,
+        requestDigest: Data,
+        responderDeviceID: UUID
+    ) throws -> [HPKEDEKBox]? {
+        guard (action == .approve || action == .approveForSession), !request.wrappedDEKs.isEmpty else {
+            return nil
+        }
+        guard let recipientKey = request.macEphemeralPublicKey else {
+            throw EnvelopeCryptoError.invalidPublicKey
+        }
+        return try request.wrappedDEKs.map { descriptor in
+            var dek = try vault.unwrapRequestedDEK(descriptor)
+            defer { MemoryZeroizer.zeroize(&dek) }
+            return try HPKEDEKCrypto.sealDEK(
+                dekData: dek,
+                recordID: descriptor.recordID,
+                masterKeyID: descriptor.masterKeyID,
+                macEphemeralPublicKey: recipientKey,
+                requestDigest: requestDigest,
+                responderDeviceID: responderDeviceID
+            )
+        }
+    }
+
     public func makeResponse(
         for envelope: ApprovalRelayEnvelope,
         action: RemoteApprovalAction,
@@ -31,24 +58,13 @@ public struct ApprovalResponder: Sendable {
     ) throws -> Data {
         let request = envelope.request
         let digest = CanonicalRequestDigest.compute(for: request, challengeNonce: envelope.challengeNonce)
-        var boxes: [HPKEDEKBox]?
-        if (action == .approve || action == .approveForSession), !request.wrappedDEKs.isEmpty {
-            guard let recipientKey = request.macEphemeralPublicKey else {
-                throw EnvelopeCryptoError.invalidPublicKey
-            }
-            boxes = try request.wrappedDEKs.map { descriptor in
-                var dek = try vault.unwrapRequestedDEK(descriptor)
-                defer { MemoryZeroizer.zeroize(&dek) }
-                return try HPKEDEKCrypto.sealDEK(
-                    dekData: dek,
-                    recordID: descriptor.recordID,
-                    masterKeyID: descriptor.masterKeyID,
-                    macEphemeralPublicKey: recipientKey,
-                    requestDigest: digest,
-                    responderDeviceID: deviceID
-                )
-            }
-        }
+        let boxes = try Self.sealRequestedDEKs(
+            from: vault,
+            for: request,
+            action: action,
+            requestDigest: digest,
+            responderDeviceID: deviceID
+        )
         let response = try SignedRemoteApprovalResponse.createSigned(
             requestID: request.id,
             deviceID: deviceID,
@@ -67,6 +83,15 @@ public struct ApprovalResponder: Sendable {
     }
 
     public func commit(
+        _ responseData: Data,
+        requestID: UUID,
+        via transport: any CloudKitApprovalRelayTransport
+    ) throws -> ResponderCommit {
+        try Self.commitSignedResponse(responseData, requestID: requestID, via: transport)
+    }
+
+    /// Device-key and passkey responses compete for the same first-writer slot.
+    public static func commitSignedResponse(
         _ responseData: Data,
         requestID: UUID,
         via transport: any CloudKitApprovalRelayTransport

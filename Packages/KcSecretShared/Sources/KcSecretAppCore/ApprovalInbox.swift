@@ -293,24 +293,27 @@ public final class ApprovalInbox {
         }
     }
 
-    public func respond(id: UUID, action: RemoteApprovalAction, secret: String? = nil) async {
+    @discardableResult
+    public func respond(id: UUID, action: RemoteApprovalAction, secret: String? = nil) async -> Bool {
         guard let item = items.first(where: { $0.id == id }),
-              item.submissionState != .submitting, item.submissionState != .waitingRelay else { return }
+              item.submissionState != .submitting, item.submissionState != .waitingRelay else { return false }
         setState(.submitting, for: item.envelope)
         do {
             try validate(item, action: action)
             try await AppPresence.authenticate(using: authenticator, reason: item.envelope.request.displayReason)
-            guard isSubmitting(item.envelope) else { return }
+            guard isSubmitting(item.envelope) else { return false }
             try validate(item, action: action)
             let data = try await makeResponse(for: item.envelope, action: action, secret: secret)
             try Task.checkCancellation()
-            guard isSubmitting(item.envelope) else { return }
+            guard isSubmitting(item.envelope) else { return false }
             try validate(item, action: action)
-            await deliver(data, for: item.envelope)
+            return await deliver(data, for: item.envelope)
         } catch is CancellationError {
             setState(.idle, for: item.envelope)
+            return false
         } catch {
             setFailure(error.localizedDescription, for: item.envelope)
+            return false
         }
     }
 
@@ -337,8 +340,14 @@ public final class ApprovalInbox {
     ) async throws -> Data {
         let box: E2EESealedBox?
         if action == .submitSecret {
-            guard let secret, !secret.isEmpty, let recipient = envelope.request.macEphemeralPublicKey else {
+            guard var secret, !secret.isEmpty, let recipient = envelope.request.macEphemeralPublicKey else {
                 throw InboxError.blocked("비밀 값과 수신 기기의 공개 키가 필요합니다.")
+            }
+            if envelope.request.isDesignStudioPairingConsent {
+                guard let number = DesignStudioPairingConsent.normalize(secret) else {
+                    throw InboxError.blocked("확인 숫자 6자리를 입력하세요.")
+                }
+                secret = number
             }
             box = try EphemeralSecretHandoffCodec.seal(
                 secret: secret,
@@ -351,7 +360,7 @@ public final class ApprovalInbox {
         return try responder.makeResponse(for: envelope, action: action, encryptedSecret: box, now: now())
     }
 
-    private func deliver(_ data: Data, for envelope: ApprovalRelayEnvelope) async {
+    private func deliver(_ data: Data, for envelope: ApprovalRelayEnvelope) async -> Bool {
         do {
             guard let transport = selector.activeTransport() else {
                 throw InboxError.blocked("CloudKit 연결을 사용할 수 없습니다.")
@@ -359,14 +368,18 @@ public final class ApprovalInbox {
             let commit = try await commit(data, requestID: envelope.request.id, via: transport)
             settle(envelope)
             switch commit {
-            case .committed: status.post(.success, "승인 요청에 응답했습니다.")
-            case .alreadyAnswered: status.post(.info, "다른 기기에서 먼저 응답했습니다.")
+            case .committed:
+                status.post(.success, "승인 요청에 응답했습니다.")
+                return true
+            case .alreadyAnswered:
+                status.post(.info, "다른 기기에서 먼저 응답했습니다.")
+                return false
             }
         } catch {
-            guard isSubmitting(envelope) else { return }
+            guard isSubmitting(envelope) else { return false }
             guard !Task.isCancelled else {
                 setState(.idle, for: envelope)
-                return
+                return false
             }
             if identity.deviceClass == .watch, let companion, policy.admits(envelope, now: now()) {
                 if companion.send(.approvalResponse(requestID: envelope.request.id, responseData: data, needsRelay: true)) {
@@ -378,6 +391,7 @@ public final class ApprovalInbox {
             } else {
                 setFailure(error.localizedDescription, for: envelope)
             }
+            return false
         }
     }
 

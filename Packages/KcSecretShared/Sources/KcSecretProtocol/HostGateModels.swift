@@ -417,7 +417,7 @@ public enum HostGateStatusParser {
     }
 
     private static func extractFolderPath(from trimmedLine: String) -> String? {
-        // Real Xcode output format: "0D32B6E4-0EAF-4692-AAAE-84A868EE31CB: /Volumes/eyedisk/..."
+        // Real Xcode output format: "0D32B6E4-0EAF-4692-AAAE-84A868EE31CB: /Users/oozoofrog/develop/..."
         if let colonIndex = trimmedLine.firstIndex(of: ":") {
             let candidate = trimmedLine[trimmedLine.index(after: colonIndex)...]
                 .trimmingCharacters(in: .whitespacesAndNewlines)

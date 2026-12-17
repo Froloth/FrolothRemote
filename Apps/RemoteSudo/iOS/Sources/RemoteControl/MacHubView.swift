@@ -5,6 +5,166 @@ import OSLog
 import RFBKit
 import SwiftUI
 
+/// Pure status and recovery banner for the built-in in-process Swiftail node.
+/// The `SFSafariViewController` sheet itself is hosted at `IOSRootView` so navigation/selection
+/// changes or sibling sheets never dismiss it mid-login.
+struct SwiftailStatusBannerView: View {
+    let sw: IOSSwiftailManager
+
+    var body: some View {
+        let snap = sw.snapshot
+        let tone: RemoteSudoStatusTone = {
+            if snap.isReadyForConnections { return .success }
+            if snap.state == .needsLogin || snap.state == .needsMachineAuth || snap.isTailnetLockBlocked { return .warning }
+            if snap.state == .failed { return .danger }
+            return .neutral
+        }()
+        let icon: String = {
+            if snap.isReadyForConnections { return "bolt.shield.fill" }
+            if snap.state == .needsLogin || (sw.isStopped && !sw.hasRegisteredIdentity) { return "person.badge.key" }
+            if snap.isTailnetLockBlocked { return "lock.shield" }
+            return "network"
+        }()
+
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                RemoteSudoStatusPill(sw.statusTitle, systemImage: icon, tone: tone)
+                if let address = snap.addresses.first ?? snap.fqdn {
+                    Text(address)
+                        .font(DesignTokens.Typography.caption2Mono)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                        .lineLimit(1)
+                        .truncationMode(.middle)
+                }
+                Spacer(minLength: DesignTokens.Spacing.sm)
+                if snap.state == .needsLogin {
+                    Button {
+                        sw.beginLogin(forceRefresh: true)
+                    } label: {
+                        if sw.isWaitingForFreshLoginURL {
+                            ProgressView().controlSize(.small)
+                        } else {
+                            Label("재로그인", systemImage: "safari")
+                        }
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if snap.tailnetLockSigningCommand != nil {
+                    Button {
+                        sw.copySigningCommand()
+                    } label: {
+                        Label("서명 복사", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if snap.tailnetLockIssue != nil {
+                    Button("잠금 초기화") { sw.resetTailnetLockState() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                } else if snap.state == .failed || snap.state == .needsMachineAuth {
+                    Button("초기화 후 재로그인") { sw.resetAndLogin() }
+                        .buttonStyle(.borderedProminent)
+                        .controlSize(.small)
+                } else if sw.isStopped && !sw.hasRegisteredIdentity {
+                    Button {
+                        sw.beginLogin()
+                    } label: {
+                        Label("Swiftail 로그인", systemImage: "safari")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if snap.state == .starting || sw.isResetting {
+                    ProgressView().controlSize(.small)
+                } else {
+                    Button(sw.isStopped ? "연결" : "중지") { sw.toggle() }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                }
+
+                Menu {
+                    Button {
+                        sw.beginLogin(forceRefresh: true)
+                    } label: {
+                        Label("새 링크로 다시 로그인", systemImage: "safari")
+                    }
+                    Button(role: .destructive) {
+                        sw.resetAndLogin()
+                    } label: {
+                        Label("기기 등록 초기화 후 재로그인", systemImage: "arrow.counterclockwise")
+                    }
+                    if snap.tailnetLockIssue != nil || snap.tailnetLockSigningCommand != nil {
+                        Button {
+                            sw.resetTailnetLockState()
+                        } label: {
+                            Label("Tailnet Lock 상태 초기화", systemImage: "lock.slash")
+                        }
+                    }
+                    Divider()
+                    Button {
+                        sw.toggle()
+                    } label: {
+                        Label(sw.isStopped ? "Swiftail 시작" : "Swiftail 중지", systemImage: sw.isStopped ? "play.fill" : "stop.fill")
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .accessibilityLabel("Swiftail 재로그인 및 초기화 메뉴")
+            }
+
+            if let signCmd = snap.tailnetLockSigningCommand {
+                Text("기기 등록은 완료됐습니다. 이 기기의 Tailscale 앱이 아니라 서명 기기(Mac)에서 아래 명령을 실행하세요.")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.warning)
+                Text(signCmd)
+                    .font(DesignTokens.Typography.caption2Mono)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .textSelection(.enabled)
+            } else if let issue = snap.tailnetLockIssue {
+                Text(issue)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.warning)
+            } else if let notice = sw.lastActionNotice {
+                Text(notice)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+            } else if let error = snap.lastError, !error.isEmpty {
+                Text(error)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.danger)
+            } else if snap.state == .needsLogin || (sw.isStopped && !sw.hasRegisteredIdentity) {
+                Text("앱 안 브라우저에서 Tailscale 로그인 후 ‘Connect’를 누르세요. Tailnet Lock 서명은 Mac에서 진행합니다.")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+            }
+
+            if !snap.isReadyForConnections && (snap.state == .needsLogin || snap.state == .failed || snap.state == .needsMachineAuth || sw.lastActionNotice != nil) {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    Button {
+                        sw.resetAndLogin()
+                    } label: {
+                        Label("기기 초기화 후 재로그인", systemImage: "arrow.counterclockwise")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(sw.isResetting)
+                }
+            }
+        }
+        .padding(DesignTokens.Spacing.panelPadding)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            DesignTokens.Colors.surfaceElevated,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                .strokeBorder(tone.borderColor, lineWidth: DesignTokens.Border.width)
+        )
+    }
+}
+
 /// Editor presentation request: a saved host, or a draft seeded from a paired Mac.
 struct MacEditorRequest: Identifiable {
     let id = UUID()
@@ -104,6 +264,9 @@ struct MacHubView: View {
                     displayRequest: { try await model.displayRequest($0, profile: profile) },
                     passwordProvider: { try await hosts.resolvePassword(for: $0) },
                     onConnected: { hosts.markConnected($0) },
+                    transportFactory: { host, port, timeout in
+                        model.swiftail.makeTransport(host: host, port: port, connectTimeoutSeconds: timeout)
+                    },
                     onClose: { activeSessionProfile = nil }
                 )
             }
@@ -181,6 +344,7 @@ struct MacHubView: View {
 
     @ViewBuilder
     private var banners: some View {
+        SwiftailStatusBannerView(sw: model.swiftail)
         if let status = model.core.status.current {
             StatusBannerView(status, onDismiss: model.core.status.dismiss)
         }
@@ -206,6 +370,9 @@ struct MacHubView: View {
         ToolbarItemGroup(placement: .topBarLeading) {
             Button(action: model.lock) { Label("잠금", systemImage: "lock.fill") }
             Button { showingSettings = true } label: { Label("설정", systemImage: "gearshape") }
+            Button { model.isPresentingFIDOSettings = true } label: {
+                Label("패스키(FIDO)", systemImage: "person.badge.key.fill")
+            }
         }
         ToolbarItem(placement: .primaryAction) {
             Button {
@@ -847,6 +1014,8 @@ private struct MacDetailView: View {
     var body: some View {
         ScrollView {
             VStack(alignment: .leading, spacing: DesignTokens.Spacing.lg) {
+                SwiftailStatusBannerView(sw: model.swiftail)
+
                 if let current = model.core.status.current {
                     StatusBannerView(current, onDismiss: model.core.status.dismiss)
                 }

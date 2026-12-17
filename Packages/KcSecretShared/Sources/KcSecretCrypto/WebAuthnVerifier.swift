@@ -480,6 +480,13 @@ public enum WebAuthnVerifier {
         )
     }
 
+    public static func base64URLEncode(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
+
     public static func verifyAssertion(
         credential: PasskeyCredentialDescriptor,
         authenticatorData: Data,
@@ -489,6 +496,61 @@ public enum WebAuthnVerifier {
         expectedOrigin: String,
         expectedRPID: String,
         requireUserVerification: Bool = true
+    ) throws -> UInt32 {
+        let publicKey = try extractP256PublicKey(fromCOSE: credential.publicKeyCOSE)
+        return try verifyAssertion(
+            publicKey: publicKey,
+            storedSignCount: credential.signCount,
+            authenticatorData: authenticatorData,
+            clientDataJSON: clientDataJSON,
+            signature: signature,
+            expectedChallenge: expectedChallenge,
+            expectedOrigin: expectedOrigin,
+            expectedRPID: expectedRPID,
+            requireUserVerification: requireUserVerification
+        )
+    }
+
+    public static func verifyAssertion(
+        publicKeyX963: Data,
+        storedSignCount: UInt32 = 0,
+        authenticatorData: Data,
+        clientDataJSON: Data,
+        signature: Data,
+        expectedChallenge: String,
+        expectedOrigin: String,
+        expectedRPID: String,
+        requireUserVerification: Bool = true
+    ) throws -> UInt32 {
+        let publicKey: P256.Signing.PublicKey
+        do {
+            publicKey = try P256.Signing.PublicKey(x963Representation: publicKeyX963)
+        } catch {
+            throw WebAuthnError.unsupportedCOSEKey("Invalid P-256 x963 public key")
+        }
+        return try verifyAssertion(
+            publicKey: publicKey,
+            storedSignCount: storedSignCount,
+            authenticatorData: authenticatorData,
+            clientDataJSON: clientDataJSON,
+            signature: signature,
+            expectedChallenge: expectedChallenge,
+            expectedOrigin: expectedOrigin,
+            expectedRPID: expectedRPID,
+            requireUserVerification: requireUserVerification
+        )
+    }
+
+    private static func verifyAssertion(
+        publicKey: P256.Signing.PublicKey,
+        storedSignCount: UInt32,
+        authenticatorData: Data,
+        clientDataJSON: Data,
+        signature: Data,
+        expectedChallenge: String,
+        expectedOrigin: String,
+        expectedRPID: String,
+        requireUserVerification: Bool
     ) throws -> UInt32 {
         try validateClientData(
             clientDataJSON,
@@ -505,13 +567,12 @@ public enum WebAuthnVerifier {
         )
 
         // SignCount rollback detection (allows 0 -> 0 for synced iCloud Passkeys per WebAuthn Level 2/3).
-        if credential.signCount > 0 || authData.signCount > 0 {
-            guard authData.signCount > credential.signCount else {
-                throw WebAuthnError.signCountRollback(stored: credential.signCount, received: authData.signCount)
+        if storedSignCount > 0 || authData.signCount > 0 {
+            guard authData.signCount > storedSignCount else {
+                throw WebAuthnError.signCountRollback(stored: storedSignCount, received: authData.signCount)
             }
         }
 
-        let publicKey = try extractP256PublicKey(fromCOSE: credential.publicKeyCOSE)
         let clientDataHash = Data(SHA256.hash(data: clientDataJSON))
         var signedPayload = Data(authenticatorData)
         signedPayload.append(clientDataHash)

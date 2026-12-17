@@ -192,6 +192,20 @@ public struct RFBPixelFormat: Sendable, Equatable {
         blueShift: 16
     )
 
+    /// 16-bit little-endian RGB565 (`R:5 G:6 B:5`), halving raw pixel size for faster WAN updates.
+    public static let rgb565 = RFBPixelFormat(
+        bitsPerPixel: 16,
+        depth: 16,
+        isBigEndian: false,
+        isTrueColor: true,
+        redMax: 31,
+        greenMax: 63,
+        blueMax: 31,
+        redShift: 11,
+        greenShift: 5,
+        blueShift: 0
+    )
+
     public var bytesPerPixel: Int {
         Int(bitsPerPixel) / 8
     }

@@ -363,78 +363,170 @@ public struct BigUInt: Sendable, Equatable, Comparable, Hashable {
         return BigUInt(limbs: limbs)
     }
 
+    /// Precomputed 64-bit Montgomery context for an odd modulus so multiple exponentiations
+    /// sharing the same prime (such as Apple DH `g^a mod p` and `B^a mod p`) reuse `nPrime`,
+    /// `R mod m`, and `R^2 mod m`.
+    internal struct MontgomeryContext: Sendable {
+        let modulus: BigUInt
+        let n: Int
+        let m: [UInt64]
+        let nPrime: UInt64
+        let rWords: [UInt64]
+        let r2Words: [UInt64]
+
+        init?(modulus: BigUInt) {
+            guard let lowestLimb = modulus.limbs.first, (lowestLimb & 1) == 1, modulus > .one else {
+                return nil
+            }
+            let n = (modulus.limbs.count + 1) / 2
+            let m = modulus.toWords64(count: n)
+
+            // Compute nPrime = -m[0]^{-1} mod 2^64 via Newton-Raphson (6 iterations for 64 bits).
+            let m0 = m[0]
+            var inv: UInt64 = 1
+            for _ in 0..<6 {
+                inv = inv &* (2 &- m0 &* inv)
+            }
+            let nPrime: UInt64 = 0 &- inv
+
+            let rModM = BigUInt.one.shiftedLeft(bits: n * 64) % modulus
+            let r2ModM = (rModM * rModM) % modulus
+
+            self.modulus = modulus
+            self.n = n
+            self.m = m
+            self.nPrime = nPrime
+            self.rWords = rModM.toWords64(count: n)
+            self.r2Words = r2ModM.toWords64(count: n)
+        }
+
+        /// Computes `(base ^ exponent) mod modulus` using a 4-bit fixed-window Montgomery ladder.
+        func modExp(base: BigUInt, exponent: BigUInt) -> BigUInt {
+            if exponent.isZero { return .one }
+            if base.isZero { return .zero }
+
+            let baseReduced = base >= modulus ? (base % modulus) : base
+            if baseReduced.isZero { return .zero }
+
+            let baseWords = baseReduced.toWords64(count: n)
+            var baseMont = [UInt64](repeating: 0, count: n)
+            var next = [UInt64](repeating: 0, count: n)
+            var scratch = [UInt64](repeating: 0, count: n + 2)
+
+            BigUInt.montgomeryMultiply(
+                a: baseWords,
+                b: r2Words,
+                m: m,
+                nPrime: nPrime,
+                scratch: &scratch,
+                out: &baseMont
+            )
+
+            // Precompute table[k] = base^k * R mod m for k = 1...15 (4-bit window).
+            let bits = exponent.bitWidth
+            var acc = rWords
+
+            if bits <= 16 {
+                for bitIndex in 0..<bits {
+                    let limbIndex = bitIndex / 32
+                    let bitOffset = bitIndex % 32
+                    if ((exponent.limbs[limbIndex] >> bitOffset) & 1) != 0 {
+                        BigUInt.montgomeryMultiply(
+                            a: acc,
+                            b: baseMont,
+                            m: m,
+                            nPrime: nPrime,
+                            scratch: &scratch,
+                            out: &next
+                        )
+                        swap(&acc, &next)
+                    }
+                    if bitIndex + 1 < bits {
+                        BigUInt.montgomeryMultiply(
+                            a: baseMont,
+                            b: baseMont,
+                            m: m,
+                            nPrime: nPrime,
+                            scratch: &scratch,
+                            out: &next
+                        )
+                        swap(&baseMont, &next)
+                    }
+                }
+            } else {
+                var table = [[UInt64]](repeating: [], count: 16)
+                table[0] = rWords
+                table[1] = baseMont
+                for k in 2..<16 {
+                    var entry = [UInt64](repeating: 0, count: n)
+                    BigUInt.montgomeryMultiply(
+                        a: table[k - 1],
+                        b: baseMont,
+                        m: m,
+                        nPrime: nPrime,
+                        scratch: &scratch,
+                        out: &entry
+                    )
+                    table[k] = entry
+                }
+
+                let nibbleCount = (bits + 3) / 4
+                var started = false
+                for nibbleIndex in stride(from: nibbleCount - 1, through: 0, by: -1) {
+                    let limbIndex = nibbleIndex / 8
+                    let bitShift = (nibbleIndex % 8) * 4
+                    let nibble = Int((exponent.limbs[limbIndex] >> bitShift) & 0xF)
+
+                    if started {
+                        for _ in 0..<4 {
+                            BigUInt.montgomeryMultiply(
+                                a: acc,
+                                b: acc,
+                                m: m,
+                                nPrime: nPrime,
+                                scratch: &scratch,
+                                out: &next
+                            )
+                            swap(&acc, &next)
+                        }
+                        if nibble != 0 {
+                            BigUInt.montgomeryMultiply(
+                                a: acc,
+                                b: table[nibble],
+                                m: m,
+                                nPrime: nPrime,
+                                scratch: &scratch,
+                                out: &next
+                            )
+                            swap(&acc, &next)
+                        }
+                    } else if nibble != 0 {
+                        acc = table[nibble]
+                        started = true
+                    }
+                }
+            }
+
+            // Convert out of Montgomery form: result = acc * 1 * R^{-1} mod m.
+            var oneWords = [UInt64](repeating: 0, count: n)
+            oneWords[0] = 1
+            BigUInt.montgomeryMultiply(
+                a: acc,
+                b: oneWords,
+                m: m,
+                nPrime: nPrime,
+                scratch: &scratch,
+                out: &next
+            )
+            return BigUInt.fromWords64(next)
+        }
+    }
+
     private func modExpMontgomery(exponent: BigUInt, modulus: BigUInt) -> BigUInt {
-        let n = (modulus.limbs.count + 1) / 2
-        let m = modulus.toWords64(count: n)
-
-        // Compute nPrime = -m[0]^{-1} mod 2^64 via Newton-Raphson (6 iterations for 64 bits).
-        let m0 = m[0]
-        var inv: UInt64 = 1
-        for _ in 0..<6 {
-            inv = inv &* (2 &- m0 &* inv)
+        guard let context = MontgomeryContext(modulus: modulus) else {
+            return .zero
         }
-        let nPrime: UInt64 = 0 &- inv
-
-        let rModM = BigUInt.one.shiftedLeft(bits: n * 64) % modulus
-        let r2ModM = (rModM * rModM) % modulus
-        let baseReduced = self % modulus
-
-        let r2Words = r2ModM.toWords64(count: n)
-        let baseWords = baseReduced.toWords64(count: n)
-        var acc = rModM.toWords64(count: n)
-        var baseMont = [UInt64](repeating: 0, count: n)
-        var next = [UInt64](repeating: 0, count: n)
-        var scratch = [UInt64](repeating: 0, count: n + 2)
-
-        Self.montgomeryMultiply(
-            a: baseWords,
-            b: r2Words,
-            m: m,
-            nPrime: nPrime,
-            scratch: &scratch,
-            out: &baseMont
-        )
-
-        let bits = exponent.bitWidth
-        for bitIndex in 0..<bits {
-            let limbIndex = bitIndex / 32
-            let bitOffset = bitIndex % 32
-            if ((exponent.limbs[limbIndex] >> bitOffset) & 1) != 0 {
-                Self.montgomeryMultiply(
-                    a: acc,
-                    b: baseMont,
-                    m: m,
-                    nPrime: nPrime,
-                    scratch: &scratch,
-                    out: &next
-                )
-                swap(&acc, &next)
-            }
-            if bitIndex + 1 < bits {
-                Self.montgomeryMultiply(
-                    a: baseMont,
-                    b: baseMont,
-                    m: m,
-                    nPrime: nPrime,
-                    scratch: &scratch,
-                    out: &next
-                )
-                swap(&baseMont, &next)
-            }
-        }
-
-        // Convert out of Montgomery form: result = acc * 1 * R^{-1} mod m.
-        var oneWords = [UInt64](repeating: 0, count: n)
-        oneWords[0] = 1
-        Self.montgomeryMultiply(
-            a: acc,
-            b: oneWords,
-            m: m,
-            nPrime: nPrime,
-            scratch: &scratch,
-            out: &next
-        )
-        return Self.fromWords64(next)
+        return context.modExp(base: self, exponent: exponent)
     }
 
     /// Computes `out = a * b * R^{-1} mod m` using Coarsely Integrated Operand Scanning (CIOS).

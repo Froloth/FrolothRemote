@@ -41,6 +41,23 @@ remote-sudo remote status --json                   # host count, default trust, 
 
 Passwords are never accepted on argv (`--password` exits 2). Weaker auth is opt-in per host (`--auth vnc --trust allow_legacy_vnc`), and non-Tailscale hosts need `--allow-non-tailscale`.
 
+### One-time approvals and pairing invitations
+
+Run RemoteSudo on the Mac and pair an iPhone or iPad first. For approvals, use the trusted Developer ID–signed `io.remotesudo.cli` binary with the hardened runtime enabled. A `kc-secret` symlink to that binary also works.
+
+```sh
+remote-sudo auth request --method confirm --service "Build service" --action "Approve release" --challenge-sha256 "$CHALLENGE_SHA256" --ttl 60 --json
+remote-sudo auth request --method pair_qr --service "Design Studio" --action "Pair iPhone" --qr-stdin --comparison-code "$PUBLIC_CODE" --json < pairing.png
+remote-sudo auth invite --provider design-studio --json
+```
+
+- **`request_remote_auth`** takes `method` (`sign_in`, `pair_qr`, `confirm` or `custom`), public labels `service` and `action`, and `challengeSHA256` (64 lowercase hex digits from a fresh challenge). `ttlSeconds` is 1–120, default 120. Supply a public six-digit `comparisonCode` for `pair_qr`. The CLI can hash the QR locally from piped text, PNG or JPEG input. Keep raw QR contents, private URLs, one-time passwords and credentials out of MCP and command arguments. The daemon immediately consumes one signed iPhone or iPad approval for the exact request. The caller performs the approved action separately. Local prompts, Watch approvals and cached grants cannot satisfy this request.
+- **`send_remote_pairing_invite`** takes only `provider`. On explicit user request, RemoteSudo delivers the registered app’s pending invitation to a paired iPhone or iPad. The owner has up to 120 seconds to acknowledge receipt. Design Studio requires remote pairing approvals enabled on this Mac and a pinned approver. Only that device can acknowledge a Studio invitation. A successful response has `delivered: true` and `approved: false`. Pairing still needs the owner’s approval.
+
+In the iOS development build 65, accepting a Design Studio or Cydeck live invitation in the inbox or notification opens Design Studio once this device saves the response. Dismissing the notification or responding on another device does not open a link. To reopen or copy a valid link, go to **승인 → 받은 초대**. The app keeps up to five invitations in memory until they expire, the user explicitly locks RemoteSudo, or the app process exits. Other providers support copying the address only. Opening an approval URL alone cannot select a response. The app checks the notification extension’s selection in the shared keychain against the current request and challenge, and returns to manual review after 45 seconds.
+
+Register each provider at `~/Library/Application Support/kc-secret/PairingProviders/<provider>.json` with exactly `service`, `route`, `port` and `invitation`. The invitation file path must be absolute. Use private directories (0700) and files (0600) with no symlinks. A standard invitation supplies `host` (Tailscale IPv4), `port`, `ticket` (64 lowercase hex digits) and `expiresAt` (ISO 8601, within five minutes). For Design Studio use `design-workbench://remote-pair`, port `4749` and the expanded path to `~/Library/Application Support/design-workbench/remote-pair/status.json`. Open a fresh, unused pairing window in Studio before sending.
+
 `kc-secret` v3 is an **Any-One-Device-Wins, Zero-Plaintext Secret Broker & Multi-Device Vault** across macOS, iPhone/iPad, Apple Watch, WebAuthn Passkeys, AI coding agents (CLI & MCP), and human recipients.
 
 ## Core Architecture
@@ -59,7 +76,7 @@ Passwords are never accepted on argv (`--password` exits 2). Weaker auth is opt-
    - CLI ↔ Daemon IPC uses `0700`/`0600` Unix Domain Sockets with `lstat` symlink protection and bidirectional **`LOCAL_PEERTOKEN` (`audit_token_t`) + `SecCodeCopyGuestWithAttributes` + process lineage** mutual authentication.
    - **`kc-secret run`** executes subprocesses inside the broker daemon and returns only `[REDACTED]` stdout/stderr. Plaintext secrets never cross `ipc.sock`.
    - **Capability Leases** (`issue`, `delegate`, `revoke`, `exec`, `http`) issue opaque `lease_id` handles with monotonic `ContinuousClock` TTLs, atomic parent-budget debiting on delegation, and cascading subtree revocation.
-   - **`kc-secret mcp`** runs a JSON-RPC 2.0 stdio MCP server exposing 13 zero-plaintext tools (`list_secrets`, `secret_status`, `request_secret_from_owner`, `request_lease`, `delegate_lease`, `revoke_lease`, `http_request_with_lease`, `exec_with_lease`, `create_sealed_drop`, `list_pending_host_gates`, `request_host_gate_approval`, plus the remote tools `list_remote_hosts` and `probe_remote_host`, which need no daemon).
+   - **`kc-secret mcp`** runs a JSON-RPC 2.0 stdio MCP server exposing 15 zero-plaintext tools (`list_secrets`, `secret_status`, `request_secret_from_owner`, `request_lease`, `delegate_lease`, `revoke_lease`, `http_request_with_lease`, `exec_with_lease`, `create_sealed_drop`, `list_pending_host_gates`, `request_host_gate_approval`, `request_remote_auth`, `send_remote_pairing_invite`, plus the remote tools `list_remote_hosts` and `probe_remote_host`, which need no daemon).
    - **Fail-Closed CLI**: Refuses unbrokered execution when the `RemoteSudo` Mac app is unreachable (`exit 8`) unless explicitly opted in with `--standalone-local` + mandatory `LocalAuthentication`.
 
 4. **`login.keychain-db` Bridge & E2EE Sealed Drops**:

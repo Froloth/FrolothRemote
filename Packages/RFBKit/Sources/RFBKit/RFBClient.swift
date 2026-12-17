@@ -110,6 +110,10 @@ public actor RFBClient {
         return "st=\(debugStage) upd=\(debugUpdatesCount) last=\(debugLastRectSummary) tx=\(txB) rx=\(rxB)"
     }
 
+    public func totalBytesRead() async -> Int {
+        await stream.totalBytesRead
+    }
+
     /// Connects, performs RFB 3.8 handshake & authentication, initializes pixel format & encodings,
     /// and starts the background server message receive loop.
     @discardableResult
@@ -191,18 +195,28 @@ public actor RFBClient {
             self.zlibDecompressor = try RFBZlibDecompressor()
             framebuffer.resize(width: width, height: height)
 
-            // 6. Negotiate pixel format (skip redundant SetPixelFormat when server already matches) & encodings
+            // 6 & 7. Coalesce SetPixelFormat (when needed), SetEncodings, and the initial full
+            // FramebufferUpdateRequest into a single TCP write to avoid extra WAN round-trips.
+            var initialBatch = Data(capacity: 64)
             if serverPixelFormat != activePixelFormat {
-                try await stream.write(RFBWireCodec.encodeSetPixelFormat(activePixelFormat))
+                initialBatch.append(RFBWireCodec.encodeSetPixelFormat(activePixelFormat))
             }
-            try await stream.write(RFBWireCodec.encodeSetEncodings(configuration.encodings))
+            initialBatch.append(RFBWireCodec.encodeSetEncodings(configuration.encodings))
+            initialBatch.append(
+                RFBWireCodec.encodeFramebufferUpdateRequest(
+                    incremental: false,
+                    x: 0,
+                    y: 0,
+                    width: UInt16(clamping: width),
+                    height: UInt16(clamping: height)
+                )
+            )
 
             updateState(.connected(info))
             emit(.framebufferResized(width: width, height: height))
 
-            // 7. Request initial full framebuffer and start server read loop
             handshakeWatchdog.cancel()
-            try await requestFramebufferUpdate(incremental: false)
+            try await stream.write(initialBatch)
             startReceiveLoop()
 
             return info
@@ -415,11 +429,7 @@ public actor RFBClient {
 
         for rectIndex in 0..<rectCount {
             debugStage = "rect-hdr(\(rectIndex + 1)/\(rectCount))"
-            let x = Int(try await stream.readUInt16())
-            let y = Int(try await stream.readUInt16())
-            let width = Int(try await stream.readUInt16())
-            let height = Int(try await stream.readUInt16())
-            let encodingRaw = try await stream.readInt32()
+            let (x, y, width, height, encodingRaw) = try await stream.readRectHeader()
             debugLastRectSummary = "e\(encodingRaw):\(x),\(y)+\(width)x\(height)"
 
             guard let encoding = RFBEncoding(rawValue: encodingRaw) else {

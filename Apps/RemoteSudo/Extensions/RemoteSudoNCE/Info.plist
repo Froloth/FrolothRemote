@@ -22,6 +22,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>KCSecretCloudKitContainerIdentifier</key>
 	<string>$(ICLOUD_CONTAINER_IDENTIFIER)</string>
+	<key>KCSecretFIDORelyingPartyID</key>
+	<string>$(FIDO_RP_ID)</string>
 	<key>KCSecretKeychainAccessGroup</key>
 	<string>$(AppIdentifierPrefix)$(KEYCHAIN_ACCESS_GROUP)</string>
 	<key>NSFaceIDUsageDescription</key>

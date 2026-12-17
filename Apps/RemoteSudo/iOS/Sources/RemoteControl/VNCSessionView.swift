@@ -14,6 +14,11 @@ struct VNCSessionView: View {
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     @State private var showingResolution = false
     @State private var showsStatistics = false
+    @AppStorage("remotesudo.vnc.autoRestoreResolution") private var autoRestoreResolution = true
+    @State private var originalDisplayModeID: Int32?
+    @State private var pendingPreview: (token: UUID, label: String)?
+    @State private var resolutionNotice: String?
+    @State private var resolutionTask: Task<Void, Never>?
     let displayRequest: @MainActor (DisplayControl.Action) async throws -> DisplayControl.Result
     let onClose: () -> Void
 
@@ -22,6 +27,9 @@ struct VNCSessionView: View {
         displayRequest: @escaping @MainActor (DisplayControl.Action) async throws -> DisplayControl.Result,
         passwordProvider: @escaping @MainActor (RemoteHostProfile) async throws -> String,
         onConnected: @escaping @MainActor (UUID) -> Void,
+        transportFactory: @escaping @Sendable (String, UInt16, TimeInterval) -> any RFBTransport = { host, port, timeout in
+            NWConnectionTransport(host: host, port: port, connectTimeoutSeconds: timeout)
+        },
         onClose: @escaping () -> Void
     ) {
         _username = State(initialValue: profile.username)
@@ -29,7 +37,8 @@ struct VNCSessionView: View {
             initialValue: VNCSessionController(
                 profile: profile,
                 passwordProvider: passwordProvider,
-                onConnected: onConnected
+                onConnected: onConnected,
+                transportFactory: transportFactory
             )
         )
         self.displayRequest = displayRequest
@@ -81,6 +90,8 @@ struct VNCSessionView: View {
         .onAppear { session.connect() }
         .onDisappear {
             password = ""
+            resolutionTask?.cancel()
+            restoreResolutionOnExitIfNeeded()
             session.disconnect()
         }
     }
@@ -137,6 +148,44 @@ struct VNCSessionView: View {
     private var controls: some View {
         VStack(spacing: DesignTokens.Spacing.sm) {
             topStatusBar
+            if let preview = pendingPreview {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    Image(systemName: "display")
+                        .foregroundStyle(DesignTokens.Colors.accent)
+                        .accessibilityHidden(true)
+                    Text("\(preview.label) 적용됨 (30초 내 유지하지 않으면 자동 복원)")
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+                    Button("유지") { confirmPreview(keep: true) }
+                        .font(DesignTokens.Typography.caption.weight(.semibold))
+                        .buttonStyle(.borderedProminent)
+                        .tint(DesignTokens.Colors.accent)
+                    Button("되돌리기") { confirmPreview(keep: false) }
+                        .font(DesignTokens.Typography.caption)
+                        .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.vertical, DesignTokens.Spacing.xs)
+                .background(.ultraThinMaterial)
+                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+            } else if let resolutionNotice {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    Text(resolutionNotice)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    Spacer(minLength: DesignTokens.Spacing.xs)
+                    Button("닫기") { self.resolutionNotice = nil }
+                        .font(DesignTokens.Typography.caption)
+                        .buttonStyle(.bordered)
+                }
+                .padding(.horizontal, DesignTokens.Spacing.md)
+                .padding(.vertical, DesignTokens.Spacing.xs)
+                .background(.ultraThinMaterial)
+                .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.md, style: .continuous))
+                .padding(.horizontal, DesignTokens.Spacing.lg)
+            }
             if showsStatistics, let debugLine = session.debugTelemetrySummary {
                 HStack(spacing: DesignTokens.Spacing.sm) {
                     Text(debugLine)
@@ -239,12 +288,37 @@ struct VNCSessionView: View {
                     Button("화면 채우기", systemImage: "arrow.up.left.and.arrow.down.right") {
                         session.renderer.transform.fill()
                     }
-                    #if DEBUG
                     Toggle("전송 통계", isOn: $showsStatistics)
-                    #endif
                     Divider()
-                    Button("Mac 해상도 변경", systemImage: "display") {
-                        showingResolution = true
+                    Picker(
+                        "화질",
+                        selection: Binding(
+                            get: { session.colorQuality },
+                            set: { session.setColorQuality($0) }
+                        )
+                    ) {
+                        ForEach(VNCColorQuality.allCases) { quality in
+                            Text(quality.label).tag(quality)
+                        }
+                    }
+                    Divider()
+                    Menu("원격 해상도", systemImage: "display") {
+                        Button("고속 (1280×720 · 전송량↓)") {
+                            applyResolutionPreset(targetWidth: 1280)
+                        }
+                        Button("표준 (1920×1080)") {
+                            applyResolutionPreset(targetWidth: 1920)
+                        }
+                        if originalDisplayModeID != nil {
+                            Button("원래 해상도로 복원", systemImage: "arrow.uturn.backward") {
+                                restoreOriginalResolution()
+                            }
+                        }
+                        Divider()
+                        Toggle("연결 종료 시 원래 해상도 복원", isOn: $autoRestoreResolution)
+                        Button("세부 해상도 목록…", systemImage: "list.bullet") {
+                            showingResolution = true
+                        }
                     }
                 } label: {
                     Label("화면 크기", systemImage: "arrow.up.left.and.arrow.down.right.circle.fill")
@@ -359,6 +433,129 @@ struct VNCSessionView: View {
             .padding(DesignTokens.Spacing.xl)
             .background(.regularMaterial)
             .clipShape(RoundedRectangle(cornerRadius: DesignTokens.Radius.sheet, style: .continuous))
+    }
+
+    private func applyResolutionPreset(targetWidth: Int) {
+        resolutionTask?.cancel()
+        resolutionNotice = "Mac 해상도를 변경하는 중…"
+        resolutionTask = Task {
+            do {
+                let listReply = try await displayRequest(.list)
+                guard !Task.isCancelled else { return }
+                guard case let .modes(token, current, options) = listReply else {
+                    if case let .failed(message) = listReply {
+                        resolutionNotice = message
+                    } else {
+                        resolutionNotice = "Mac 해상도 목록을 가져오지 못했습니다."
+                    }
+                    return
+                }
+                guard let target = DisplayControl.Mode.recommendedRemoteMode(in: options, targetWidth: targetWidth) else {
+                    resolutionNotice = "적용할 수 있는 해상도를 찾지 못했습니다."
+                    return
+                }
+                if target.id == current {
+                    resolutionNotice = "이미 \(target.pixelWidth)×\(target.pixelHeight) 해상도입니다."
+                    return
+                }
+                if originalDisplayModeID == nil {
+                    originalDisplayModeID = current
+                }
+                let previewReply = try await displayRequest(.preview(token: token, mode: target.id))
+                guard !Task.isCancelled else { return }
+                switch previewReply {
+                case let .previewing(previewToken):
+                    resolutionNotice = nil
+                    pendingPreview = (token: previewToken, label: "\(target.pixelWidth)×\(target.pixelHeight)")
+                case let .failed(message):
+                    resolutionNotice = message
+                default:
+                    resolutionNotice = nil
+                }
+            } catch DisplayControl.Failure.untrusted {
+                resolutionNotice = "Mac과 이 기기의 페어링을 확인하세요."
+            } catch {
+                guard !Task.isCancelled else { return }
+                resolutionNotice = "Mac의 ‘기기 및 원격 제어’에서 해상도 변경 허용을 켜세요."
+            }
+        }
+    }
+
+    private func confirmPreview(keep: Bool) {
+        guard let preview = pendingPreview else { return }
+        pendingPreview = nil
+        resolutionTask?.cancel()
+        resolutionTask = Task {
+            do {
+                let reply = try await displayRequest(keep ? .keep(token: preview.token) : .restore(token: preview.token))
+                guard !Task.isCancelled else { return }
+                if case let .failed(message) = reply {
+                    resolutionNotice = message
+                } else if !keep {
+                    originalDisplayModeID = nil
+                    resolutionNotice = "이전 해상도로 복원했습니다."
+                } else {
+                    resolutionNotice = nil
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                resolutionNotice = "해상도 확정 요청을 보내지 못했습니다."
+            }
+        }
+    }
+
+    private func restoreOriginalResolution() {
+        guard let originalID = originalDisplayModeID else { return }
+        if let preview = pendingPreview {
+            confirmPreview(keep: false)
+            return
+        }
+        resolutionTask?.cancel()
+        resolutionNotice = "원래 해상도로 복원하는 중…"
+        resolutionTask = Task {
+            do {
+                let listReply = try await displayRequest(.list)
+                guard !Task.isCancelled else { return }
+                guard case let .modes(token, current, _) = listReply else {
+                    resolutionNotice = "원래 해상도를 복원하지 못했습니다."
+                    return
+                }
+                if current == originalID {
+                    originalDisplayModeID = nil
+                    resolutionNotice = "이미 원래 해상도입니다."
+                    return
+                }
+                if case let .previewing(previewToken) = try await displayRequest(.preview(token: token, mode: originalID)) {
+                    _ = try await displayRequest(.keep(token: previewToken))
+                    originalDisplayModeID = nil
+                    resolutionNotice = "원래 해상도로 복원했습니다."
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                resolutionNotice = "원래 해상도를 복원하지 못했습니다."
+            }
+        }
+    }
+
+    private func restoreResolutionOnExitIfNeeded() {
+        let previewToken = pendingPreview?.token
+        let originalID = autoRestoreResolution ? originalDisplayModeID : nil
+        pendingPreview = nil
+        originalDisplayModeID = nil
+        guard previewToken != nil || originalID != nil else { return }
+        let request = displayRequest
+        Task { @MainActor in
+            if let previewToken {
+                _ = try? await request(.restore(token: previewToken))
+                return
+            }
+            guard let originalID else { return }
+            guard case let .modes(token, current, _) = try? await request(.list),
+                  current != originalID,
+                  case let .previewing(nextToken) = try? await request(.preview(token: token, mode: originalID))
+            else { return }
+            _ = try? await request(.keep(token: nextToken))
+        }
     }
 }
 

@@ -118,7 +118,11 @@ struct DevicesAndSettingsTab: View {
     private var readiness: (title: String, icon: String, tone: RemoteSudoStatusTone) {
         guard let endpoint else { return ("확인 중", "hourglass", .neutral) }
         if endpoint.screenSharingEnabled == false { return ("화면 공유 꺼짐", "exclamationmark.triangle.fill", .warning) }
-        if endpoint.tailscaleIPs.isEmpty && endpoint.magicDNSName == nil { return ("Tailscale 대기", "network.slash", .warning) }
+        if model.swiftailSnapshot.state == .needsLogin { return ("Swiftail 로그인 필요", "person.badge.key", .warning) }
+        if model.swiftailSnapshot.state == .needsMachineAuth { return ("기기 승인 필요", "checkmark.shield", .warning) }
+        if model.swiftailSnapshot.isTailnetLockBlocked { return ("Tailnet Lock 서명 필요", "lock.shield", .warning) }
+        if endpoint.tailscaleIPs.isEmpty && endpoint.magicDNSName == nil { return ("Swiftail 대기", "network.slash", .warning) }
+        if model.swiftailSnapshot.state == .running { return ("Swiftail 연결됨", "checkmark.seal.fill", .success) }
         return ("화면 공유 활성", "checkmark.seal.fill", .success)
     }
 
@@ -167,11 +171,9 @@ struct DevicesAndSettingsTab: View {
 
                     if endpoint.screenSharingEnabled == false {
                         screenSharingRecovery
-                    } else if endpoint.tailscaleIPs.isEmpty && endpoint.magicDNSName == nil {
-                        Label("Tailscale 연결 대기 중", systemImage: "network")
-                            .font(DesignTokens.Typography.caption)
-                            .foregroundStyle(DesignTokens.Colors.textSecondary)
                     }
+
+                    swiftailReadinessCallout
                 } else {
                     ProgressView("이 Mac의 연결 정보를 확인하는 중…")
                         .controlSize(.small)
@@ -188,6 +190,131 @@ struct DevicesAndSettingsTab: View {
                     .strokeBorder(readiness.tone.borderColor, lineWidth: DesignTokens.Border.width)
             )
             .accessibilityElement(children: .contain)
+        }
+    }
+
+    @ViewBuilder
+    private var swiftailReadinessCallout: some View {
+        let snap = model.swiftailSnapshot
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            HStack(spacing: DesignTokens.Spacing.sm) {
+                Label(
+                    swiftailStatusLabel(for: snap),
+                    systemImage: snap.state == .running && !snap.isTailnetLockBlocked ? "bolt.shield.fill" : "network"
+                )
+                .font(DesignTokens.Typography.caption.weight(.semibold))
+                .foregroundStyle(
+                    snap.state == .running && !snap.isTailnetLockBlocked
+                        ? DesignTokens.Colors.success
+                        : DesignTokens.Colors.textPrimary
+                )
+                Spacer(minLength: DesignTokens.Spacing.sm)
+                if snap.state == .needsLogin {
+                    Button {
+                        model.beginSwiftailLogin(forceRefresh: true)
+                    } label: {
+                        Label("새 링크로 로그인", systemImage: "arrow.up.right.square")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if let signCmd = snap.tailnetLockSigningCommand {
+                    Button {
+                        model.copyEndpointValue(signCmd, label: "Tailnet Lock 서명 명령")
+                    } label: {
+                        Label("서명 명령 복사", systemImage: "doc.on.doc")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if snap.state == .failed || snap.state == .needsMachineAuth {
+                    Button("초기화 후 재로그인") {
+                        model.resetSwiftailAndLogin()
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else if isSwiftailStopped && !model.hasRegisteredSwiftailIdentity {
+                    Button {
+                        model.beginSwiftailLogin()
+                    } label: {
+                        Label("Swiftail 로그인", systemImage: "person.badge.key")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+                } else {
+                    Button(isSwiftailStopped ? "Swiftail 시작" : "Swiftail 중지") {
+                        model.toggleSwiftail()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Menu {
+                    Button("새 링크로 다시 로그인") {
+                        model.beginSwiftailLogin(forceRefresh: true)
+                    }
+                    Button("기기 등록 초기화 후 재로그인", role: .destructive) {
+                        model.resetSwiftailAndLogin()
+                    }
+                    Button("Tailnet Lock 상태 초기화") {
+                        model.resetSwiftailTailnetLock()
+                    }
+                } label: {
+                    Image(systemName: "ellipsis.circle")
+                }
+                .menuStyle(.borderlessButton)
+                .fixedSize()
+                .accessibilityLabel("Swiftail 재로그인 및 초기화 메뉴")
+            }
+
+            if let signCmd = snap.tailnetLockSigningCommand {
+                Text(signCmd)
+                    .font(DesignTokens.Typography.caption2Mono)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+                    .textSelection(.enabled)
+            } else if let issue = snap.tailnetLockIssue {
+                HStack(spacing: DesignTokens.Spacing.sm) {
+                    Text(issue)
+                        .font(DesignTokens.Typography.caption)
+                        .foregroundStyle(DesignTokens.Colors.warning)
+                    Spacer()
+                    Button("잠금 상태 초기화") {
+                        model.resetSwiftailTailnetLock()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            } else if let err = snap.lastError, !err.isEmpty {
+                Text(err)
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.danger)
+            } else if snap.state == .running {
+                Text("Tailscale 앱 없이도 내장 Swiftail로 iPhone·iPad 원격 화면과 해상도 제어를 중계합니다.")
+                    .font(DesignTokens.Typography.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+            }
+        }
+        .padding(DesignTokens.Spacing.sm)
+        .background(
+            DesignTokens.Colors.surface,
+            in: RoundedRectangle(cornerRadius: DesignTokens.Radius.sm, style: .continuous)
+        )
+    }
+
+    private func swiftailStatusLabel(for snap: SwiftailNodeSnapshot) -> String {
+        switch snap.state {
+        case .running:
+            if snap.tailnetLockSigningCommand != nil { return "내장 Swiftail · Tailnet Lock 서명 필요" }
+            if snap.tailnetLockIssue != nil { return "내장 Swiftail · Tailnet Lock 확인 필요" }
+            return snap.isForwardingRFB ? "내장 Swiftail 활성 · 화면 공유 중계 중" : "내장 Swiftail 활성"
+        case .needsLogin:
+            return "내장 Swiftail · 브라우저 로그인 필요"
+        case .needsMachineAuth:
+            return "내장 Swiftail · 관리 콘솔 기기 승인 필요"
+        case .starting:
+            return "내장 Swiftail 연결 중…"
+        case .stopped:
+            return "내장 Swiftail 꺼짐"
+        case .failed:
+            return "내장 Swiftail 오류"
         }
     }
 
@@ -453,6 +580,13 @@ struct DevicesAndSettingsTab: View {
             Toggle("Apple Watch 고위험(.strict / 1회성 / 셸) 승인 허용", isOn: model.settingBinding(\.allowWatchHighRiskApprovals))
 
             Toggle("원격 Mac 시스템 암호 대체 입력 허용 (권장: 꺼짐)", isOn: model.settingBinding(\.allowRemoteSystemPasswordFallback))
+
+            VStack(alignment: .leading, spacing: 4) {
+                Toggle("다른 앱의 승인 요청 받기: Design Studio 페어링", isOn: model.designStudioPairingApprovalsBinding)
+                Text("켜면 서명된 Design Studio가 새 기기 페어링 승인을 iPhone에 요청할 수 있습니다. 켤 때 이 Mac에서 인증합니다. 기본값은 꺼짐입니다.")
+                    .font(.caption)
+                    .foregroundStyle(DesignTokens.Colors.textSecondary)
+            }
         }
     }
 

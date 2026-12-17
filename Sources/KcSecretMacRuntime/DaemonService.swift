@@ -131,6 +131,7 @@ public final class DaemonService: @unchecked Sendable {
     public let onVaultDidMutate: (@Sendable () -> Void)?
     /// Invoked after active capability leases change (issue/delegate/revoke/lock).
     public let onLeaseDidMutate: (@Sendable () -> Void)?
+    private let enableStudioPairing: (@Sendable (DesignStudioApproverPin) -> Bool)?
     /// Pins `authorize_action`, `consume_action` and `revoke_all_leases` to kernel-attested, Developer-ID-signed
     /// first-party callers. Ad-hoc signed or unknown peers are rejected before any approval UI is shown.
     public let privilegedActionPeerPolicy: @Sendable (IPCPeerContext) -> Bool
@@ -141,11 +142,111 @@ public final class DaemonService: @unchecked Sendable {
         "dev.oozoofrog.RemoteSudoMac", "io.remotesudo.mac",
     ]
 
+    private static func isFirstPartySigned(_ peer: IPCPeerContext) -> Bool {
+        peer.isAppleGenericSigned && !peer.isAdHoc && peer.teamIdentifier == "HY47J4787Q"
+    }
+
+    static let remoteAuthCLIIdentifier = "io.remotesudo.cli"
+
+    static func requiresPairedIOS(_ signingIdentifier: String?) -> Bool {
+        signingIdentifier == CydeckLiveScope.signingIdentifier || signingIdentifier == remoteAuthCLIIdentifier
+    }
+
     public static let defaultPrivilegedActionPeerPolicy: @Sendable (IPCPeerContext) -> Bool = { peer in
-        peer.isAppleGenericSigned
-            && !peer.isAdHoc
-            && peer.teamIdentifier == "HY47J4787Q"
-            && privilegedActionSigningIDs.contains(peer.signingIdentifier ?? "")
+        isFirstPartySigned(peer) && privilegedActionSigningIDs.contains(peer.signingIdentifier ?? "")
+    }
+
+    /// Design Studio's pairing-approval scope. Its Mac app may ask for this one action and nothing else.
+    public enum DesignStudioPairingScope {
+        public static let signingIdentifier = "dev.oozoofrog.DesignWorkbenchStudio"
+        public static let subject = "design-studio"
+        public static let operation = "approve_pairing"
+    }
+
+    private func permits(_ request: IPCRequestEnvelope, from peer: IPCPeerContext) -> Bool {
+        if Self.requiresPairedIOS(peer.signingIdentifier) {
+            if peer.signingIdentifier == CydeckLiveScope.signingIdentifier {
+                return Self.isFirstPartySigned(peer) && peer.isDeveloperIDApplication
+                    && currentSettings().allowRemoteIOSUnlock && CydeckLiveScope.permits(request)
+            }
+            switch request.method {
+            case .authorizeAction, .consumeAction:
+                return Self.isFirstPartySigned(peer) && peer.isDeveloperIDApplication && peer.isHardenedRuntime
+                    && currentSettings().allowRemoteIOSUnlock
+                    && (RemoteAuthIntent.permits(request) || RemoteInvitation.permits(request))
+            case .revokeAllLeases, .listApproverDevices:
+                return false
+            default:
+                break // Ordinary CLI operations retain the existing same-user policy.
+            }
+        }
+        // Dedicated scopes never fall through to the general privileged-client policy.
+        let actionSubject: String?
+        switch request.method {
+        case .authorizeAction: actionSubject = request.authorizeAction?.subject
+        case .consumeAction: actionSubject = request.consumeAction?.subject
+        default: actionSubject = nil
+        }
+        let normalized = actionSubject?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if normalized == CydeckLiveScope.subject || normalized == RemoteAuthIntent.subject
+            || normalized == RemoteInvitation.subject { return false }
+        if normalized == StudioPairingOptIn.subject {
+            let settings = currentSettings()
+            return peer.signingIdentifier == DesignStudioPairingScope.signingIdentifier && Self.isFirstPartySigned(peer)
+                && peer.isDeveloperIDApplication && enableStudioPairing != nil
+                && settings.allowRemoteIOSUnlock
+                && StudioPairingOptIn.permits(request)
+        }
+        // Design Studio: off unless the owner opted in on this Mac; one strict, single-use, pinned-approver action.
+        if peer.signingIdentifier == DesignStudioPairingScope.signingIdentifier {
+            let settings = currentSettings()
+            guard Self.isFirstPartySigned(peer), settings.allowDesignStudioPairingApprovals else { return false }
+            if let pin = settings.designStudioApproverPin {
+                guard peer.isDeveloperIDApplication, settings.allowRemoteIOSUnlock, isPaired(pin) else { return false }
+                if request.method == .authorizeAction, request.authorizeAction?.requiredApproverDeviceID != pin.deviceID {
+                    return false
+                }
+            }
+            switch request.method {
+            case .authorizeAction:
+                guard let action = request.authorizeAction else { return false }
+                return action.kind == .agentTool && action.subject == DesignStudioPairingScope.subject
+                    && action.operation == DesignStudioPairingScope.operation && action.risk == "strict"
+                    && action.requestedMaxUses == 1 && action.preferRemoteUnlock && action.allowRemoteUnlock
+                    && action.requiredApproverDeviceID != nil
+                    && Self.designStudioConfirmation(action) != nil
+            case .consumeAction:
+                guard let action = request.consumeAction else { return false }
+                return action.kind == .agentTool && action.subject == DesignStudioPairingScope.subject
+                    && action.operation == DesignStudioPairingScope.operation && action.parametersDigest != nil
+            case .listApproverDevices:
+                return true
+            default:
+                return false
+            }
+        }
+        // BrowserHub is restricted even on methods that normally accept any same-UID peer.
+        if peer.signingIdentifier == "dev.oozoofrog.browserctl" || peer.signingIdentifier == "dev.oozoofrog.BrowserHub" {
+            guard Self.isFirstPartySigned(peer) else { return false }
+            switch request.method {
+            case .authorizeAction:
+                guard let action = request.authorizeAction else { return false }
+                return action.kind == .agentTool && action.subject == "browserhub"
+                    && action.operation == "human_handoff" && action.risk == "strict" && action.requestedMaxUses == 1
+            case .consumeAction:
+                // Only authorize_action can issue this caller-bound, single-use action lease.
+                guard let action = request.consumeAction else { return false }
+                return action.kind == .agentTool && action.subject == "browserhub" && action.operation == "human_handoff"
+            default:
+                return false
+            }
+        }
+        switch request.method {
+        case .authorizeAction, .consumeAction, .revokeAllLeases, .listApproverDevices:
+            return privilegedActionPeerPolicy(peer)
+        default:
+            return true
+        }
     }
 
     private let settingsLock = NSLock()
@@ -191,10 +292,12 @@ public final class DaemonService: @unchecked Sendable {
         now: @escaping @Sendable () -> Date = { Date() },
         onVaultDidMutate: (@Sendable () -> Void)? = nil,
         onLeaseDidMutate: (@Sendable () -> Void)? = nil,
+        enableStudioPairing: (@Sendable (DesignStudioApproverPin) -> Bool)? = nil,
         privilegedActionPeerPolicy: @escaping @Sendable (IPCPeerContext) -> Bool = DaemonService.defaultPrivilegedActionPeerPolicy
     ) {
         self.onVaultDidMutate = onVaultDidMutate
         self.onLeaseDidMutate = onLeaseDidMutate
+        self.enableStudioPairing = enableStudioPairing
         self.privilegedActionPeerPolicy = privilegedActionPeerPolicy
         self.store = store
         self.auditLog = auditLog
@@ -261,6 +364,9 @@ public final class DaemonService: @unchecked Sendable {
     }
 
     public func handle(_ request: IPCRequestEnvelope, peer: IPCPeerContext) -> IPCResponseEnvelope {
+        guard permits(request, from: peer) else {
+            return rejectUnauthorizedPeer(requestID: request.id, method: request.method.rawValue, peer: peer)
+        }
         let tracksDisconnect = Self.tracksClientDisconnect(for: request.method)
         if tracksDisconnect {
             generationLock.withLock { _ = activeDisconnectableRequestIDs.insert(request.id) }
@@ -463,9 +569,6 @@ public final class DaemonService: @unchecked Sendable {
             )
 
         case .authorizeAction:
-            guard privilegedActionPeerPolicy(peer) else {
-                return rejectUnauthorizedPeer(requestID: request.id, method: "authorize_action", peer: peer)
-            }
             guard let req = request.authorizeAction else {
                 return .failure(
                     id: request.id,
@@ -478,9 +581,6 @@ public final class DaemonService: @unchecked Sendable {
             return handleAuthorizeAction(requestID: request.id, req: req, peer: peer)
 
         case .consumeAction:
-            guard privilegedActionPeerPolicy(peer) else {
-                return rejectUnauthorizedPeer(requestID: request.id, method: "consume_action", peer: peer)
-            }
             guard let req = request.consumeAction else {
                 return .failure(
                     id: request.id,
@@ -492,10 +592,12 @@ public final class DaemonService: @unchecked Sendable {
             }
             return handleConsumeAction(requestID: request.id, req: req, peer: peer)
 
+        case .listApproverDevices:
+            let pin = peer.signingIdentifier == DesignStudioPairingScope.signingIdentifier ? currentSettings().designStudioApproverPin : nil
+            let devices = approverDevices().filter { pin == nil || ($0.deviceID == pin?.deviceID && $0.keySHA256 == pin?.keySHA256) }
+            return IPCResponseEnvelope(id: request.id, ok: true, exitCode: .ok, approverDevices: devices)
+
         case .revokeAllLeases:
-            guard privilegedActionPeerPolicy(peer) else {
-                return rejectUnauthorizedPeer(requestID: request.id, method: "revoke_all_leases", peer: peer)
-            }
             // A missing payload defaults to a full revoke; stopping is always cheap and never needs approval.
             return handleRevokeAllLeases(
                 requestID: request.id,
@@ -724,16 +826,52 @@ public final class DaemonService: @unchecked Sendable {
             }
         }
 
-        let ttlCap = req.kind == .macUIApp ? 1800 : 300
-        let ttl = max(1, min(req.requestedTTLSeconds, ttlCap))
-        let maxUses = req.risk == "strict" ? 1 : min(max(1, req.requestedMaxUses), 100)
-        let scopeMaterial = "\(req.kind.rawValue)|\(subject.lowercased())|\(operation)|\(parametersDigest)|ttl=\(ttl)|uses=\(maxUses)|risk=\(req.risk)"
-        let leaseScopeDigest = SHA256.hash(data: Data(scopeMaterial.utf8)).map { String(format: "%02x", $0) }.joined()
+        // Design Studio pairing consent is only ever the pinned, typed-number (stage 3) form, whoever asks.
+        var designStudioConfirmation: (salt: Data, commitment: Data)?
+        if req.kind == .agentTool, subject.lowercased() == DesignStudioPairingConsent.subject {
+            guard operation == DesignStudioPairingConsent.operation, req.requiredApproverDeviceID != nil,
+                  let confirmation = Self.designStudioConfirmation(req) else {
+                return .failure(
+                    id: requestID,
+                    exitCode: .invalidUsage,
+                    errorCode: .invalidUsage,
+                    message: "Design Studio pairing consent needs a required approver and a confirmation commitment.",
+                    nextAction: "Request it from Design Studio."
+                )
+            }
+            designStudioConfirmation = confirmation
+        }
+        let macEphemeralPrivate = designStudioConfirmation == nil ? nil : E2EEChannelCrypto.generateKeyPair()
+
+        let ttl = req.effectiveTTLSeconds
+        let maxUses = req.effectiveMaxUses
+        let leaseScopeDigest = req.leaseScopeDigest
 
         let currentTime = now()
         let currentSettings = currentSettings()
         let isStrict = req.risk == "strict"
-        let cmdSummary = "[\(operation)] \(req.summary) [sha256:\(parametersDigest.prefix(12))]"
+        let studioOptIn = subject == StudioPairingOptIn.subject
+        let requiresPairedIOS = Self.requiresPairedIOS(peer.signingIdentifier) || studioOptIn
+        let invitation: RemoteInvitation?
+        if subject == RemoteInvitation.subject {
+            guard let parsed = RemoteInvitation(summary: req.summary, now: currentTime) else {
+                return rejectUnauthorizedPeer(requestID: requestID, method: operation, peer: peer)
+            }
+            invitation = parsed
+        } else {
+            invitation = nil
+        }
+        let studioInvitation = invitation?.isStudioPairing == true
+        let requiredPin = studioOptIn || studioInvitation ? currentSettings.designStudioApproverPin : nil
+        if studioInvitation {
+            guard currentSettings.allowDesignStudioPairingApprovals, let requiredPin, isPaired(requiredPin) else {
+                return rejectUnauthorizedPeer(requestID: requestID, method: operation, peer: peer)
+            }
+        }
+        // Only the signed approval reason carries the invitation. Never copy its link to audit or IPC events.
+        let caption = invitation.map { "\($0.service) · 페어링 초대 전달 · 등록은 별도 승인" } ?? req.summary
+        let cmdSummary = "[\(operation)] \(caption) [sha256:\(parametersDigest.prefix(12))]"
+        let approvalTTL = requiresPairedIOS ? TimeInterval(ttl) : 120
         let approvalReq = ApprovalRequest(
             keys: [],
             action: req.kind.rawValue,
@@ -745,9 +883,12 @@ public final class DaemonService: @unchecked Sendable {
             requiredAuthLevel: isStrict ? .strict : .standard,
             allowRemoteUnlock: req.allowRemoteUnlock && currentSettings.allowRemoteIOSUnlock,
             preferRemoteUnlock: req.preferRemoteUnlock,
+            macEphemeralPublicKey: macEphemeralPrivate?.publicKey.rawRepresentation,
+            recipientID: studioInvitation ? requiredPin?.deviceID.uuidString : nil,
             leaseScopeDigest: leaseScopeDigest,
-            allowWatchHighRiskApprovals: currentSettings.allowWatchHighRiskApprovals,
-            createdAt: currentTime
+            allowWatchHighRiskApprovals: !requiresPairedIOS && designStudioConfirmation == nil && currentSettings.allowWatchHighRiskApprovals,
+            createdAt: currentTime,
+            timeoutSeconds: min(approvalTTL, invitation?.expiresAt.timeIntervalSince(currentTime) ?? approvalTTL)
         )
 
         var events: [ApprovalEventPayload] = [
@@ -766,7 +907,42 @@ public final class DaemonService: @unchecked Sendable {
             _ = finishInFlightApproval(requestID: requestID)
             return supersededResponse(requestID: requestID, reason: "Client disconnected before approval", events: events)
         }
-        let decision = evaluateApproval(request: approvalReq, now: currentTime)
+        var pinnedApprover: DeviceKeyDescriptor?
+        let decision: ApprovalDecision
+        if requiresPairedIOS {
+            if approvalReq.allowRemoteUnlock,
+               let hybrid = remoteChannel as? HybridApprovalOrchestrator,
+               let result = try? hybrid.requestPairedIOSApproval(approvalReq, pin: requiredPin) {
+                decision = result.decision
+                pinnedApprover = result.device
+            } else {
+                decision = .unavailable("A registered iPhone or iPad is required for this approval.")
+            }
+        } else if let requiredDeviceID = req.requiredApproverDeviceID {
+            // Pinned approver: remote channel only, that device only, no discovery, no local or cached approval.
+            if req.preferRemoteUnlock, approvalReq.allowRemoteUnlock,
+               let hybrid = remoteChannel as? HybridApprovalOrchestrator,
+               let pinned = try? hybrid.requestApprovalFromRequiredDevice(approvalReq, deviceID: requiredDeviceID) {
+                if case .approved = pinned.decision,
+                   pinned.response?.deviceID != requiredDeviceID || pinned.device?.deviceID != requiredDeviceID {
+                    decision = .denied(reason: "Approval came from a device other than the required approver.")
+                } else if case .approved = pinned.decision, let confirmation = designStudioConfirmation,
+                          let macEphemeralPrivate,
+                          !Self.typedConfirmationMatches(
+                              pinned.response, confirmation: confirmation, key: macEphemeralPrivate, requestID: approvalReq.id
+                          ) {
+                    // Typed number missing (older client, plain approve) or different from the requester's screen.
+                    decision = .denied(reason: "The confirmation number entered on the approver did not match.")
+                } else {
+                    decision = pinned.decision
+                    pinnedApprover = pinned.device
+                }
+            } else {
+                decision = .unavailable("The required approver device cannot be reached.")
+            }
+        } else {
+            decision = evaluateApproval(request: approvalReq, now: currentTime)
+        }
         let clientDisconnected = finishInFlightApproval(requestID: requestID)
         guard case let .approved(method, _, _, deviceName) = decision else {
             return makeApprovalFailureResponse(
@@ -780,6 +956,21 @@ public final class DaemonService: @unchecked Sendable {
         }
         if clientDisconnected {
             return supersededResponse(requestID: requestID, reason: "Client disconnected before approval", events: events)
+        }
+        if requiresPairedIOS && (now() >= approvalReq.expiresAt || !self.currentSettings().allowRemoteIOSUnlock) {
+            return supersededResponse(requestID: requestID, reason: "Remote consent expired or was disabled", events: events)
+        }
+        let studioCaller = peer.signingIdentifier == DesignStudioPairingScope.signingIdentifier || studioInvitation
+        let studioPin = studioCaller ? pinnedApprover.map(DesignStudioApproverPin.init) : nil
+        if studioCaller {
+            let latest = self.currentSettings()
+            guard let studioPin, latest.allowRemoteIOSUnlock, studioOptIn || latest.allowDesignStudioPairingApprovals,
+                  currentSettings.allowDesignStudioPairingApprovals == latest.allowDesignStudioPairingApprovals,
+                  currentSettings.designStudioApproverPin == latest.designStudioApproverPin,
+                  latest.designStudioApproverPin.map({ $0 == studioPin && method == .remoteIOSDeviceKey }) ?? true,
+                  isPaired(studioPin) else {
+                return supersededResponse(requestID: requestID, reason: "Studio approval settings or device changed", events: events)
+            }
         }
 
         events.append(ApprovalEventPayload(
@@ -803,13 +994,18 @@ public final class DaemonService: @unchecked Sendable {
             if superseded {
                 return supersededResponse(requestID: requestID, reason: "Authorization superseded by revoke_all_leases", events: events)
             }
+            let leaseTTL = min(ttl, invitation.map { Int($0.expiresAt.timeIntervalSince(now())) } ?? ttl)
+            guard leaseTTL > 0 else {
+                return supersededResponse(requestID: requestID, reason: "The pairing invitation expired", events: events)
+            }
             let record = try leaseRegistry.issueLease(
                 keys: [],
                 allowedActions: [action],
                 holderDigest: peer.identityDigest,
                 maxUses: maxUses,
-                ttlSeconds: ttl,
-                maxDepth: 0
+                ttlSeconds: leaseTTL,
+                maxDepth: 0,
+                studioApproverPin: studioPin
             )
             auditLog.record(AuditEntry(
                 timestamp: now(),
@@ -835,7 +1031,9 @@ public final class DaemonService: @unchecked Sendable {
                     expiresAt: record.expiresAt ?? currentTime,
                     remainingUses: record.remainingUses ?? 0,
                     authMethod: method.rawValue,
-                    approvedByDevice: deviceName
+                    approvedByDevice: deviceName,
+                    approvedByDeviceID: pinnedApprover?.deviceID,
+                    approvedByDeviceKeySHA256: pinnedApprover.map { Self.keySHA256($0.publicKeyX963) }
                 ),
                 events: events
             )
@@ -850,6 +1048,64 @@ public final class DaemonService: @unchecked Sendable {
                 nextAction: "Retry.",
                 events: events
             )
+        }
+    }
+
+    /// Salt and commitment of a Design Studio consent request, when both are well-formed hex.
+    static func designStudioConfirmation(_ req: IPCAuthorizeActionRequest) -> (salt: Data, commitment: Data)? {
+        guard let salt = req.confirmationSalt.flatMap(Self.hexData), salt.count >= 16, salt.count <= 64,
+              let commitment = req.confirmationCommitment.flatMap(Self.hexData), commitment.count == 32 else { return nil }
+        return (salt, commitment)
+    }
+
+    /// Opens the number the approver typed (sealed to this request's one-time key) and compares its commitment.
+    /// The number is never logged, stored or returned.
+    static func typedConfirmationMatches(
+        _ response: SignedRemoteApprovalResponse?,
+        confirmation: (salt: Data, commitment: Data),
+        key: Curve25519.KeyAgreement.PrivateKey,
+        requestID: UUID
+    ) -> Bool {
+        guard let response, response.action == .submitSecret, let box = response.encryptedSecret,
+              var opened = try? EphemeralSecretHandoffCodec.openBytes(box, recipientPrivateKey: key, requestID: requestID) else {
+            return false
+        }
+        defer { MemoryZeroizer.zeroize(&opened) }
+        guard opened.count <= 32, let typed = String(data: opened, encoding: .utf8),
+              let number = DesignStudioPairingConsent.normalize(typed) else { return false }
+        let candidate = DesignStudioPairingConsent.commitment(salt: confirmation.salt, number: number)
+        return TOTPAuth.constantTimeEqual(candidate, confirmation.commitment)
+    }
+
+    private static func hexData(_ hex: String) -> Data? {
+        let chars = Array(hex.lowercased())
+        guard chars.count % 2 == 0, !chars.isEmpty else { return nil }
+        var out = Data(capacity: chars.count / 2)
+        var index = 0
+        while index < chars.count {
+            guard let byte = UInt8(String(chars[index ... index + 1]), radix: 16) else { return nil }
+            out.append(byte)
+            index += 2
+        }
+        return out
+    }
+
+    static func keySHA256(_ publicKeyX963: Data) -> String {
+        SHA256.hash(data: publicKeyX963).map { String(format: "%02x", $0) }.joined()
+    }
+
+    /// Paired approver devices with their public-key hash; empty when no remote channel is configured.
+    private func approverDevices() -> [IPCApproverDevice] {
+        guard let hybrid = remoteChannel as? HybridApprovalOrchestrator else { return [] }
+        return hybrid.pairedDevicesProvider().map {
+            IPCApproverDevice(deviceID: $0.deviceID, deviceName: $0.deviceName, keySHA256: Self.keySHA256($0.publicKeyX963))
+        }
+    }
+
+    private func isPaired(_ pin: DesignStudioApproverPin) -> Bool {
+        guard let hybrid = remoteChannel as? HybridApprovalOrchestrator else { return false }
+        return hybrid.pairedDevicesProvider().contains {
+            $0.deviceID == pin.deviceID && Self.keySHA256($0.publicKeyX963) == pin.keySHA256
         }
     }
 
@@ -903,6 +1159,25 @@ public final class DaemonService: @unchecked Sendable {
                 parametersDigest: req.parametersDigest,
                 now: now()
             )
+            let studioInvitation = req.subject == RemoteInvitation.subject && record.studioApproverPin != nil
+            if peer.signingIdentifier == DesignStudioPairingScope.signingIdentifier || studioInvitation {
+                let settings = currentSettings()
+                guard let pin = record.studioApproverPin, settings.allowRemoteIOSUnlock, isPaired(pin) else {
+                    throw CapabilityLeaseError.leaseRevoked(record.id)
+                }
+                if studioInvitation && settings.designStudioApproverPin != pin {
+                    throw CapabilityLeaseError.leaseRevoked(record.id)
+                }
+                if req.subject == StudioPairingOptIn.subject {
+                    guard settings.designStudioApproverPin == nil || settings.designStudioApproverPin == pin,
+                          enableStudioPairing?(pin) == true,
+                          currentSettings().designStudioApproverPin == pin, currentSettings().allowDesignStudioPairingApprovals else {
+                        throw CapabilityLeaseError.leaseRevoked(record.id)
+                    }
+                } else if !settings.allowDesignStudioPairingApprovals || settings.designStudioApproverPin.map({ $0 != pin }) == true {
+                    throw CapabilityLeaseError.leaseRevoked(record.id)
+                }
+            }
             return IPCResponseEnvelope(
                 id: requestID,
                 ok: true,

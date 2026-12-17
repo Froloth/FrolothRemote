@@ -214,6 +214,26 @@ struct AppCoreShapeBTests {
         #expect(try decoder.decode(SignedRemoteApprovalResponse.self, from: denial).unwrappedDEKs == nil)
     }
 
+    @Test func invitationIsAdmittedOnlyByItsIntendedPhone() throws {
+        let phone = UUID()
+        let id = UUID().uuidString.lowercased()
+        let link = "design-workbench://remote-pair#v=1&h=studio.example.ts.net&p=4749&w=\(id)&s=host1"
+        let invite = try #require(RemoteInvitation(service: "Design Studio", link: link,
+            expiresAt: fixtureDate.addingTimeInterval(300), now: fixtureDate))
+        func admits(recipient: String?, local: UUID?, reason: String) -> Bool {
+            let request = ApprovalRequest(keys: [], action: "agent_tool", domain: RemoteInvitation.subject,
+                reason: reason, requiredAuthLevel: .strict, recipientID: recipient,
+                leaseScopeDigest: invite.authorization.leaseScopeDigest, createdAt: fixtureDate)
+            return RelayInboxPolicy(localDeviceID: local).admits(.init(request: request, challengeNonce: Data([42])), now: fixtureDate)
+        }
+        let summary = invite.authorization.summary
+        #expect(admits(recipient: phone.uuidString, local: phone, reason: summary))
+        #expect(!admits(recipient: phone.uuidString, local: UUID(), reason: summary))
+        #expect(!admits(recipient: nil, local: phone, reason: summary))
+        #expect(!admits(recipient: phone.uuidString, local: nil, reason: summary))
+        #expect(!admits(recipient: phone.uuidString, local: phone, reason: "bogus"))
+    }
+
     @Test func inboxPolicyRejectsSelfExpiredAndTamperedProxyRequests() throws {
         let local = UUID()
         let remote = UUID()

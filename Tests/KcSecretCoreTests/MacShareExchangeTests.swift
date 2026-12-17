@@ -18,7 +18,7 @@ struct MacShareExchangeTests {
         lastConnectedAt: Date(timeIntervalSince1970: 1_000)
     )
 
-    private func makeInvite(port: UInt16 = 1, expiresIn: TimeInterval = 60)
+    private func makeInvite(port: UInt16 = 1, expiresIn: TimeInterval = 60, now: Date = Date())
         -> (MacShareInvite, Curve25519.KeyAgreement.PrivateKey) {
         let key = E2EEChannelCrypto.generateKeyPair()
         let invite = MacShareInvite(
@@ -27,7 +27,7 @@ struct MacShareExchangeTests {
             sharerKey: key.publicKey.rawRepresentation,
             hosts: ["127.0.0.1"],
             port: port,
-            expiresAt: Date().addingTimeInterval(expiresIn)
+            expiresAt: now.addingTimeInterval(expiresIn)
         )
         return (invite, key)
     }
@@ -41,11 +41,13 @@ struct MacShareExchangeTests {
 
     @Test("Share links round-trip and are never mistaken for Mac pairing invites")
     func codecSeparatesShareAndPairLinks() throws {
-        let (invite, _) = makeInvite(port: 50_000)
+        // Use an exactly representable fraction for equality across Date and Unix seconds.
+        let now = Date(timeIntervalSince1970: 1_700_000_000.125)
+        let (invite, _) = makeInvite(port: 50_000, now: now)
         let link = try MacShareCodec.encode(invite)
         #expect(link.hasPrefix("remote-sudo://share#"))
         #expect(MacShareCodec.isShareLink(link))
-        #expect(try MacShareCodec.decode(link) == invite)
+        #expect(try MacShareCodec.decode(link, now: now) == invite)
         #expect(throws: (any Error).self) { _ = try PairingInviteCodec.decode(link) }
 
         let pairLink = try PairingInviteCodec.encode(PairingInvitePayload(
@@ -53,9 +55,9 @@ struct MacShareExchangeTests {
         ))
         #expect(!MacShareCodec.isShareLink(pairLink))
 
-        let (expired, _) = makeInvite(expiresIn: -1)
+        let (expired, _) = makeInvite(expiresIn: -1, now: now)
         #expect(throws: PairingInviteParseError.self) {
-            _ = try MacShareCodec.decode(try MacShareCodec.encode(expired))
+            _ = try MacShareCodec.decode(try MacShareCodec.encode(expired), now: now)
         }
     }
 

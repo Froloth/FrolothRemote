@@ -20,25 +20,34 @@ final class NotificationService: UNNotificationServiceExtension {
         let mutable = (request.content.mutableCopy() as? UNMutableNotificationContent) ?? UNMutableNotificationContent()
         self.bestAttemptContent = mutable
 
-        let keyHint = (request.content.userInfo["keyNames"] as? String)
-            ?? (request.content.userInfo["aps"] as? [String: Any])?["thread-id"] as? String
-            ?? "보안 키"
+        let metadata = CloudKitNotificationRouter.parse(userInfo: request.content.userInfo)
+        let summary = metadata.summary
+            ?? ApprovalPushSummaryBuilder.sanitize(request.content.userInfo["keyNames"] as? String)
+            ?? ApprovalPushSummaryBuilder.defaultSummary
+
+        if let requestID = metadata.requestID {
+            mutable.threadIdentifier = CloudKitPushMetadata.threadIdentifier(for: requestID)
+            var updatedUserInfo = mutable.userInfo
+            updatedUserInfo[CloudKitPushMetadata.userInfoRequestIDKey] = requestID.uuidString
+            mutable.userInfo = updatedUserInfo
+        }
 
         // Probe synced keyring non-interactively; expect errSecInteractionNotAllowed (-25308) when iPhone is locked.
         let status = Self.probeSyncedKeyringLockState()
         switch status {
         case errSecSuccess:
             mutable.title = "RemoteSudo 승인 요청"
-            mutable.body = "\(keyHint) 접근 승인이 요청되었습니다. 눌러서 Face ID로 승인하세요."
+            mutable.body = "\(summary) 요청이 도착했습니다. 눌러서 Face ID로 확인하세요."
         case errSecInteractionNotAllowed, errSecItemNotFound:
             mutable.title = "RemoteSudo 승인 대기"
-            mutable.body = "잠금을 해제하고 Face ID로 보안 요청을 확인하세요."
+            mutable.body = "\(summary) · 잠금을 해제하고 Face ID로 확인하세요."
         default:
             mutable.title = "RemoteSudo 보안 알림"
             mutable.body = "새 승인 요청을 확인하려면 앱을 여세요."
         }
         mutable.sound = .default
-        mutable.interruptionLevel = .active
+        mutable.interruptionLevel = .timeSensitive
+        mutable.relevanceScore = 1.0
         if mutable.categoryIdentifier.isEmpty {
             mutable.categoryIdentifier = "KC_SECRET_APPROVAL"
         }

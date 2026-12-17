@@ -212,6 +212,15 @@ public enum UnixSocketIPCConfig {
         return SecCodeCheckValidity(code, SecCSFlags(), requirement) == errSecSuccess
     }
 
+    static func isDeveloperIDApplication(code: SecCode) -> Bool {
+        let text = "anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists "
+            + "and certificate leaf[field.1.2.840.113635.100.6.1.13] exists"
+        var requirement: SecRequirement?
+        guard SecRequirementCreateWithString(text as CFString, [], &requirement) == errSecSuccess,
+              let requirement else { return false }
+        return SecCodeCheckValidity(code, [], requirement) == errSecSuccess
+    }
+
     static func inspectPeer(fd: Int32, expectedUID: uid_t = Darwin.geteuid()) throws -> IPCPeerContext {
         var peerUID: uid_t = 0
         var peerGID: gid_t = 0
@@ -311,6 +320,8 @@ public enum UnixSocketIPCConfig {
             isAdHoc: isAdHoc,
             isHardenedRuntime: isHardenedRuntime,
             isAppleGenericSigned: isAppleGenericSigned,
+            isDeveloperIDApplication: (DaemonService.requiresPairedIOS(signingIdentifier)
+                || signingIdentifier == DaemonService.DesignStudioPairingScope.signingIdentifier) && isDeveloperIDApplication(code: secCode),
             parentLineage: lineage
         )
     }
@@ -672,6 +683,10 @@ public struct UnixSocketIPCClient: DaemonIPCClient {
     }
 
     public func send(_ request: IPCRequestEnvelope) throws -> IPCResponseEnvelope {
+        try send(request, remoteAuth: nil)
+    }
+
+    func send(_ request: IPCRequestEnvelope, remoteAuth: RemoteAuthCancellation?) throws -> IPCResponseEnvelope {
         try UnixSocketIPCConfig.verifySocketPathSecurity(at: socketURL)
 
         let fd = Darwin.socket(AF_UNIX, SOCK_STREAM, 0)
@@ -698,9 +713,15 @@ public struct UnixSocketIPCClient: DaemonIPCClient {
             throw UnixSocketIPCError.connectFailed(errno: code, message: String(cString: strerror(code)))
         }
 
+        try remoteAuth?.attach(fd)
+        defer { remoteAuth?.detach() }
+
         // Mutual authentication: verify the listening daemon's kernel-attested LOCAL_PEERTOKEN and SecCode identity
         // while the server connection is live, before transmitting any request frame.
         let serverPeer = try UnixSocketIPCConfig.inspectPeer(fd: fd)
+        if remoteAuth != nil, !RemoteAuthBroker.trustsServer(serverPeer) {
+            throw UnixSocketIPCError.peerSignatureRejected("RemoteSudo server identity mismatch.")
+        }
         if !allowAdHocServer && serverPeer.isAdHoc {
             throw UnixSocketIPCError.peerSignatureRejected("Ad-hoc server binary is not permitted.")
         }

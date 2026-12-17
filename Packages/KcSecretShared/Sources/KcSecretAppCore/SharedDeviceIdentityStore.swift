@@ -16,6 +16,8 @@ public struct SharedDeviceIdentityStore: Sendable {
     private static let settingsAccount = "local_device_settings"
     private static let signingKeyAccount = "local_device_signing_key_p256"
     private static let pendingPushHandoffAccount = "pending_push_handoff"
+    private static let fidoPasskeyProfileAccount = "fido_passkey_profile"
+    private static let fidoRelyingPartyIDAccount = "fido_relying_party_id"
 
     public init(
         service: String = "\(KcSecretServiceDefaults.resolvedService()).device-identity",
@@ -92,6 +94,50 @@ public struct SharedDeviceIdentityStore: Sendable {
 
     public func clearPendingPushHandoff() {
         _ = deleteData(account: Self.pendingPushHandoffAccount)
+    }
+
+    public func loadFIDOPasskeyProfile() -> StoredFIDOPasskeyProfile? {
+        guard let data = readData(account: Self.fidoPasskeyProfileAccount) else { return nil }
+        let decoder = JSONDecoder()
+        decoder.dateDecodingStrategy = .iso8601
+        return try? decoder.decode(StoredFIDOPasskeyProfile.self, from: data)
+    }
+
+    @discardableResult
+    public func saveFIDOPasskeyProfile(_ profile: StoredFIDOPasskeyProfile) -> Bool {
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        guard let data = try? encoder.encode(profile) else { return false }
+        return writeData(data, account: Self.fidoPasskeyProfileAccount)
+    }
+
+    @discardableResult
+    public func clearFIDOPasskeyProfile() -> Bool {
+        deleteData(account: Self.fidoPasskeyProfileAccount)
+    }
+
+    public func loadFIDORelyingPartyID(bundle: Bundle = .main) -> String? {
+        if let data = readData(account: Self.fidoRelyingPartyIDAccount),
+           let stored = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !stored.isEmpty {
+            return stored
+        }
+        if let raw = bundle.object(forInfoDictionaryKey: "KCSecretFIDORelyingPartyID") as? String {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty, !trimmed.contains("$(") {
+                return trimmed
+            }
+        }
+        return nil
+    }
+
+    @discardableResult
+    public func saveFIDORelyingPartyID(_ rpID: String) -> Bool {
+        let normalized = rpID.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !normalized.isEmpty else {
+            return deleteData(account: Self.fidoRelyingPartyIDAccount)
+        }
+        return writeData(Data(normalized.utf8), account: Self.fidoRelyingPartyIDAccount)
     }
 
     private func baseQuery(account: String) -> [String: Any] {

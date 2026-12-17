@@ -17,7 +17,10 @@ let package = Package(
     targets: [
         .target(
             name: "RFBKit",
-            path: "Sources/RFBKit"
+            path: "Sources/RFBKit",
+            swiftSettings: [
+                .unsafeFlags(["-O"], .when(configuration: .debug)),
+            ]
         ),
         .testTarget(
             name: "RFBKitTests",

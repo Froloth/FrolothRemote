@@ -17,15 +17,10 @@ public final class RFBFramebuffer: Sendable {
     private let lock: Mutex<Storage>
 
     public init(width: Int = 0, height: Int = 0) {
-        let count = max(0, width) * max(0, height) * 4
-        var initial = [UInt8](repeating: 0, count: count)
-        // Initialize alpha channel to 0xFF (opaque black)
-        var i = 3
-        while i < count {
-            initial[i] = 0xFF
-            i += 4
-        }
-        self.lock = Mutex(Storage(width: max(0, width), height: max(0, height), pixels: initial))
+        let w = max(0, width)
+        let h = max(0, height)
+        let initial = Self.makeOpaqueBlackBuffer(width: w, height: h)
+        self.lock = Mutex(Storage(width: w, height: h, pixels: initial))
     }
 
     public var size: (width: Int, height: Int) {
@@ -36,17 +31,31 @@ public final class RFBFramebuffer: Sendable {
     public func resize(width: Int, height: Int) {
         let w = max(0, width)
         let h = max(0, height)
+        let buffer = Self.makeOpaqueBlackBuffer(width: w, height: h)
         lock.withLock { storage in
             storage.width = w
             storage.height = h
-            var buffer = [UInt8](repeating: 0, count: w * h * 4)
-            var i = 3
-            while i < buffer.count {
-                buffer[i] = 0xFF
-                i += 4
-            }
             storage.pixels = buffer
         }
+    }
+
+    private static func makeOpaqueBlackBuffer(width: Int, height: Int) -> [UInt8] {
+        let count = width * height * 4
+        guard count > 0 else { return [] }
+        var buffer = [UInt8](repeating: 0, count: count)
+        buffer.withUnsafeMutableBytes { raw in
+            guard let base = raw.baseAddress else { return }
+            var vbuf = vImage_Buffer(
+                data: base,
+                height: vImagePixelCount(height),
+                width: vImagePixelCount(width),
+                rowBytes: width * 4
+            )
+            // BGRA8 opaque black: [B=0, G=0, R=0, A=0xFF]
+            var black: [UInt8] = [0, 0, 0, 0xFF]
+            _ = vImageBufferFill_ARGB8888(&vbuf, &black, vImage_Flags(kvImageNoFlags))
+        }
+        return buffer
     }
 
     /// Provides zero-copy locked read access to the BGRA8 framebuffer for Metal texture uploads.
@@ -104,6 +113,7 @@ public final class RFBFramebuffer: Sendable {
         }
 
         let isFastBGRA = (pixelFormat == .bgra32)
+        let isFastRGB565 = (pixelFormat == .rgb565)
 
         try lock.withLock { storage in
             try validate(rect: rect, in: storage)
@@ -134,6 +144,28 @@ public final class RFBFramebuffer: Sendable {
                         )
                         guard error == kvImageNoError else {
                             throw RFBError.invalidData("vImage raw copy failed: \(error)")
+                        }
+                        return
+                    }
+
+                    if isFastRGB565 {
+                        var srcBuffer = vImage_Buffer(
+                            data: UnsafeMutableRawPointer(mutating: srcBase),
+                            height: vImagePixelCount(rect.height),
+                            width: vImagePixelCount(rect.width),
+                            rowBytes: rect.width * 2
+                        )
+                        var dstBuffer = vImage_Buffer(
+                            data: dstOrigin,
+                            height: vImagePixelCount(rect.height),
+                            width: vImagePixelCount(rect.width),
+                            rowBytes: stride
+                        )
+                        let error = vImageConvert_RGB565toBGRA8888(
+                            0xFF, &srcBuffer, &dstBuffer, vImage_Flags(kvImageDoNotTile)
+                        )
+                        guard error == kvImageNoError else {
+                            throw RFBError.invalidData("vImage RGB565 convert failed: \(error)")
                         }
                         return
                     }
@@ -196,6 +228,7 @@ public final class RFBFramebuffer: Sendable {
         let bigEndian = pixelFormat.isBigEndian
         // `[B, G, R]` little-endian 3-byte CPIXELs of `.bgra32` map straight onto BGRA8 bytes.
         let isFastBGR24 = (pixelFormat == .bgra32) && cpixelMode == .threeByteLeastSignificant
+        let isFastRGB565 = (pixelFormat == .rgb565) && cpixelMode == .fullPixel(bytes: 2)
 
         try lock.withLock { storage in
             try validate(rect: rect, in: storage)
@@ -225,6 +258,10 @@ public final class RFBFramebuffer: Sendable {
                             | (UInt32(bytes[cursor + 1]) << 8)
                             | (UInt32(bytes[cursor + 2]) << 16)
                             | 0xFF00_0000
+                    }
+                    if isFastRGB565 {
+                        let raw16 = UInt16(bytes[cursor]) | (UInt16(bytes[cursor + 1]) << 8)
+                        return Self.rgb565ToBGRA32(raw16)
                     }
                     let rawValue: UInt32
                     switch cpixelMode {
@@ -311,6 +348,18 @@ public final class RFBFramebuffer: Sendable {
                                                 | (UInt32(bytes[cursor + 2]) << 16)
                                                 | 0xFF00_0000
                                             cursor += 3
+                                        }
+                                    }
+                                } else if isFastRGB565 {
+                                    guard cursor + tilePixelCount * 2 <= byteCount else {
+                                        throw RFBError.invalidData("ZRLE stream truncated reading CPIXEL at byte \(cursor)")
+                                    }
+                                    for ty in 0..<tileH {
+                                        let row = tileOrigin + ty * stride
+                                        for tx in 0..<tileW {
+                                            let raw16 = UInt16(bytes[cursor]) | (UInt16(bytes[cursor + 1]) << 8)
+                                            row[tx] = Self.rgb565ToBGRA32(raw16)
+                                            cursor += 2
                                         }
                                     }
                                 } else {
@@ -434,6 +483,19 @@ public final class RFBFramebuffer: Sendable {
     @inline(__always)
     private static func pack(_ px: (b: UInt8, g: UInt8, r: UInt8, a: UInt8)) -> UInt32 {
         UInt32(px.b) | (UInt32(px.g) << 8) | (UInt32(px.r) << 16) | (UInt32(px.a) << 24)
+    }
+
+    /// Expands a little-endian 16-bit RGB565 pixel to packed BGRA8 (`[B, G, R, 0xFF]`).
+    /// Bit replication matches `vImageConvert_RGB565toBGRA8888` rounded scaling across all 5/6-bit values.
+    @inline(__always)
+    private static func rgb565ToBGRA32(_ raw16: UInt16) -> UInt32 {
+        let r5 = UInt32((raw16 >> 11) & 0x1F)
+        let g6 = UInt32((raw16 >> 5) & 0x3F)
+        let b5 = UInt32(raw16 & 0x1F)
+        let r = (r5 << 3) | (r5 >> 2)
+        let g = (g6 << 2) | (g6 >> 4)
+        let b = (b5 << 3) | (b5 >> 2)
+        return b | (g << 8) | (r << 16) | 0xFF00_0000
     }
 
     @inline(__always)

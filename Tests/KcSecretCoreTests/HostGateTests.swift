@@ -233,12 +233,12 @@ struct HostGateTests {
           CD4E21CD-5771-4474-8F80-96BD1563D637: signed 2DC432GLL2 codex
           9ED1297F-603B-4054-B250-29CF994DBE01: signed Q6L2SF6YDW com.anthropic.claude-code
         Permitted folders:
-          A70FE498-54AE-4F15-BF21-43B5D73E6F43: /Volumes/eyedisk/develop/oozoofrog/Papers
-          7BE89C8F-09CB-486F-8B8F-2D8C271BD194: /Volumes/eyedisk/develop/apps/RunnersHeart\r
-          0D32B6E4-0EAF-4692-AAAE-84A868EE31CB: /Volumes/eyedisk/develop/plugins/design-workbench/Apps
+          A70FE498-54AE-4F15-BF21-43B5D73E6F43: /Users/oozoofrog/develop/apps/Papers
+          7BE89C8F-09CB-486F-8B8F-2D8C271BD194: /Users/oozoofrog/develop/apps/RunnersHeart\r
+          0D32B6E4-0EAF-4692-AAAE-84A868EE31CB: /Users/oozoofrog/develop/plugins/design-workbench/Apps
         mcp-server: running
         Open workspaces:
-          - AgentBrowser — /Volumes/eyedisk/develop/tools/agent-browser/AgentBrowser.xcworkspace (scheme: AgentBrowser)
+          - AgentBrowser — /Users/oozoofrog/develop/tools/agent-browser/AgentBrowser.xcworkspace (scheme: AgentBrowser)
         """
         let status = HostGateStatusParser.parse(sample)
         #expect(status.permissionState == "enabled")
@@ -246,13 +246,13 @@ struct HostGateTests {
         #expect(status.serverState == "running")
         #expect(status.permittedAgentsCount == 2)
         #expect(status.permittedFolders == [
-            "/Volumes/eyedisk/develop/oozoofrog/Papers",
-            "/Volumes/eyedisk/develop/apps/RunnersHeart",
-            "/Volumes/eyedisk/develop/plugins/design-workbench/Apps",
+            "/Users/oozoofrog/develop/apps/Papers",
+            "/Users/oozoofrog/develop/apps/RunnersHeart",
+            "/Users/oozoofrog/develop/plugins/design-workbench/Apps",
         ])
         #expect(status.isSatisfied(for: .xcodeMcpApprove) == true)
-        #expect(status.isSatisfied(for: .xcodeMcpAllowFolder(canonicalFolderPath: "/Volumes/eyedisk/develop/plugins/design-workbench/Apps")) == true)
-        #expect(status.isSatisfied(for: .xcodeMcpAllowFolder(canonicalFolderPath: "/Volumes/eyedisk/develop/other")) == false)
+        #expect(status.isSatisfied(for: .xcodeMcpAllowFolder(canonicalFolderPath: "/Users/oozoofrog/develop/plugins/design-workbench/Apps")) == true)
+        #expect(status.isSatisfied(for: .xcodeMcpAllowFolder(canonicalFolderPath: "/Users/oozoofrog/develop/other")) == false)
 
         let disabled = HostGateStatusParser.parse("Permission: disabled\nPermitted folders:\n")
         #expect(disabled.isEnabled == false)

@@ -2,6 +2,7 @@ import CloudKit
 import Foundation
 import KcSecretAppCore
 import KcSecretCrypto
+import KcSecretDesign
 import KcSecretProtocol
 import KcSecretStorage
 import LocalAuthentication
@@ -351,13 +352,16 @@ final class KCSecretWatchModel {
     }
 
     /// Handles a CloudKit approval push on the Watch.
-    func handleApprovalPush(isDismissal: Bool) async -> WKBackgroundFetchResult {
+    func handleApprovalPush(isDismissal: Bool, dismissedRequestID: UUID? = nil) async -> WKBackgroundFetchResult {
         lastPushAt = Date()
         let result = await refreshApprovals(trigger: .push)
         let center = UNUserNotificationCenter.current()
         if isDismissal || (result != .failed && core.inbox.items.isEmpty) {
-            center.removeAllDeliveredNotifications()
-            Self.log.notice("Approval push: nothing pending, cleared notifications")
+            await KCSecretWatchDelegate.removeDeliveredNotifications(
+                for: dismissedRequestID,
+                remainingPendingCount: core.inbox.items.count
+            )
+            Self.log.notice("Approval push: cleared notifications (remaining: \(self.core.inbox.items.count, privacy: .public))")
             return result
         }
         await notifyUnseenApprovals(center: center)
@@ -373,18 +377,35 @@ final class KCSecretWatchModel {
             notifiedRequestIDs.insert(item.id)
             let request = item.envelope.request
             let since = (item.envelope.dispatchedAt ?? request.createdAt).addingTimeInterval(-5)
-            let remoteShownHere = delivered.contains {
-                $0.request.trigger is UNPushNotificationTrigger && $0.date >= since
+            let remoteShownHere = delivered.contains { notification in
+                guard notification.request.trigger is UNPushNotificationTrigger else { return false }
+                if CloudKitPushMetadata.matchesDeliveredNotification(
+                    requestIdentifier: notification.request.identifier,
+                    threadIdentifier: notification.request.content.threadIdentifier,
+                    userInfo: notification.request.content.userInfo,
+                    targetRequestID: request.id
+                ) {
+                    return true
+                }
+                return notification.date >= since
             }
             Self.log.notice("Approval push for \(request.id.uuidString, privacy: .public): remote alert on Watch \(remoteShownHere, privacy: .public)")
             guard !remoteShownHere, request.expiresAt > Date() else { continue }
+            let threadID = CloudKitPushMetadata.threadIdentifier(for: request.id)
             let content = UNMutableNotificationContent()
             content.title = "RemoteSudo 승인 요청"
             content.body = item.presentation.actionTitle
             content.sound = .default
             content.interruptionLevel = .timeSensitive
+            content.relevanceScore = 1.0
+            content.categoryIdentifier = PushApprovalNotification.categoryID
+            content.threadIdentifier = threadID
+            content.userInfo = [
+                CloudKitPushMetadata.userInfoRequestIDKey: request.id.uuidString,
+                "summary": item.presentation.actionTitle,
+            ]
             try? await center.add(UNNotificationRequest(
-                identifier: "approval-\(request.id.uuidString)", content: content, trigger: nil
+                identifier: threadID, content: content, trigger: nil
             ))
         }
         let pending = Set(core.inbox.items.map(\.id))
@@ -420,12 +441,55 @@ final class KCSecretWatchModel {
               current.submissionState != .waitingRelay else { return }
         lastDecisions[item.id] = action
         await core.inbox.respond(id: item.id, action: action)
+        if !core.inbox.items.contains(where: { $0.id == item.id }) {
+            await KCSecretWatchDelegate.removeDeliveredNotifications(
+                for: item.id,
+                remainingPendingCount: core.inbox.items.count
+            )
+        }
     }
 }
 
 final class KCSecretWatchDelegate: NSObject, WKApplicationDelegate, UNUserNotificationCenterDelegate {
+    static func registerApprovalNotificationCategories() {
+        let openAction = UNNotificationAction(
+            identifier: PushApprovalActionID.openApp.rawValue,
+            title: "앱에서 확인",
+            options: [.foreground]
+        )
+        let category = UNNotificationCategory(
+            identifier: PushApprovalNotification.categoryID,
+            actions: [openAction],
+            intentIdentifiers: [],
+            options: []
+        )
+        UNUserNotificationCenter.current().setNotificationCategories([category])
+    }
+
+    static func removeDeliveredNotifications(for requestID: UUID?, remainingPendingCount: Int) async {
+        let center = UNUserNotificationCenter.current()
+        if remainingPendingCount == 0 {
+            center.removeAllDeliveredNotifications()
+            return
+        }
+        guard let requestID else { return }
+        let delivered = await center.deliveredNotifications()
+        let matchingIDs = delivered.compactMap { notification -> String? in
+            CloudKitPushMetadata.matchesDeliveredNotification(
+                requestIdentifier: notification.request.identifier,
+                threadIdentifier: notification.request.content.threadIdentifier,
+                userInfo: notification.request.content.userInfo,
+                targetRequestID: requestID
+            ) ? notification.request.identifier : nil
+        }
+        if !matchingIDs.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+        }
+    }
+
     func applicationDidFinishLaunching() {
         UNUserNotificationCenter.current().delegate = self
+        Self.registerApprovalNotificationCategories()
         WKApplication.shared().registerForRemoteNotifications()
     }
 
@@ -440,15 +504,21 @@ final class KCSecretWatchDelegate: NSObject, WKApplicationDelegate, UNUserNotifi
     }
 
     func didReceiveRemoteNotification(_ userInfo: [AnyHashable: Any]) async -> WKBackgroundFetchResult {
-        let kind = CloudKitNotificationRouter.classify(userInfo: userInfo)
-        let isDismissal = CKNotification(fromRemoteNotificationDictionary: userInfo)?.subscriptionID
-            == "kc-secret-approval-dismiss-silent-v4"
+        let metadata = CloudKitNotificationRouter.parse(userInfo: userInfo)
         guard let model = KCSecretWatchModel.shared else {
-            if isDismissal { UNUserNotificationCenter.current().removeAllDeliveredNotifications() }
+            if metadata.isDismissal {
+                await Self.removeDeliveredNotifications(
+                    for: metadata.requestID,
+                    remainingPendingCount: metadata.requestID == nil ? 0 : 1
+                )
+            }
             return .noData
         }
-        if kind == .vaultChanged { return await model.sync(.push) }
-        return await model.handleApprovalPush(isDismissal: isDismissal)
+        if metadata.kind == .vaultChanged { return await model.sync(.push) }
+        return await model.handleApprovalPush(
+            isDismissal: metadata.isDismissal,
+            dismissedRequestID: metadata.requestID
+        )
     }
 
     nonisolated func userNotificationCenter(
@@ -458,6 +528,90 @@ final class KCSecretWatchDelegate: NSObject, WKApplicationDelegate, UNUserNotifi
     ) {
         Task { @MainActor in _ = await KCSecretWatchModel.shared?.refreshApprovals(trigger: .push) }
         completionHandler([.banner, .sound, .list])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        nonisolated(unsafe) let finish = completionHandler
+        Task { @MainActor in
+            defer { finish() }
+            _ = await KCSecretWatchModel.shared?.refreshApprovals(trigger: .push)
+        }
+    }
+}
+
+struct WatchApprovalNotificationView: View {
+    let summary: String
+    let requestIDPrefix: String?
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: DesignTokens.Spacing.sm) {
+            HStack(spacing: DesignTokens.Spacing.xs) {
+                Image(systemName: "lock.shield.fill")
+                    .font(DesignTokens.Typography.headline)
+                    .foregroundStyle(DesignTokens.Colors.accent)
+                Text("RemoteSudo")
+                    .font(DesignTokens.Typography.headline)
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                Spacer(minLength: 0)
+                RemoteSudoStatusPill("긴급", systemImage: "bell.badge.fill", tone: .warning)
+            }
+
+            VStack(alignment: .leading, spacing: DesignTokens.Spacing.xs) {
+                Text(summary)
+                    .font(DesignTokens.Typography.body.weight(.semibold))
+                    .foregroundStyle(DesignTokens.Colors.textPrimary)
+                    .fixedSize(horizontal: false, vertical: true)
+                if let requestIDPrefix {
+                    LabeledContent("요청 ID", value: requestIDPrefix)
+                        .font(DesignTokens.Typography.caption2Mono)
+                        .foregroundStyle(DesignTokens.Colors.textSecondary)
+                }
+            }
+            .padding(DesignTokens.Spacing.sm)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(
+                DesignTokens.Colors.surface,
+                in: RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+            )
+            .overlay(
+                RoundedRectangle(cornerRadius: DesignTokens.Radius.card, style: .continuous)
+                    .strokeBorder(DesignTokens.Colors.border, lineWidth: DesignTokens.Border.width)
+            )
+
+            Text("아래 '앱에서 확인'으로 손목 인증 후 승인하거나 거절하세요.")
+                .font(DesignTokens.Typography.caption2)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.vertical, DesignTokens.Spacing.xs)
+    }
+}
+
+final class WatchApprovalNotificationController: WKUserNotificationHostingController<WatchApprovalNotificationView> {
+    private var summary: String = ApprovalPushSummaryBuilder.defaultSummary
+    private var requestIDPrefix: String?
+
+    override var body: WatchApprovalNotificationView {
+        WatchApprovalNotificationView(summary: summary, requestIDPrefix: requestIDPrefix)
+    }
+
+    override func didReceive(_ notification: UNNotification) {
+        let content = notification.request.content
+        let metadata = CloudKitNotificationRouter.parse(userInfo: content.userInfo)
+        summary = metadata.summary
+            ?? ApprovalPushSummaryBuilder.sanitize(content.body)
+            ?? ApprovalPushSummaryBuilder.defaultSummary
+        if let requestID = metadata.requestID
+            ?? CloudKitPushMetadata.parseRequestID(fromThreadIdentifier: content.threadIdentifier) {
+            requestIDPrefix = String(requestID.uuidString.prefix(8))
+        } else {
+            requestIDPrefix = nil
+        }
     }
 }
 
@@ -624,6 +778,10 @@ struct KCSecretWatchApp: App {
                 }
             }
         }
+        WKNotificationScene(
+            controller: WatchApprovalNotificationController.self,
+            category: PushApprovalNotification.categoryID
+        )
     }
 
     private var registeredDevices: String {

@@ -17,6 +17,30 @@ public enum DisplayControl {
             self.pixelHeight = pixelHeight
             self.hz = hz
         }
+
+        public var isHiDPI: Bool { pixelWidth > width || pixelHeight > height }
+
+        /// Picks the best low-bandwidth (non-HiDPI preferred) mode near `targetWidth` for remote VNC sessions.
+        public static func recommendedRemoteMode(in options: [Mode], targetWidth: Int) -> Mode? {
+            guard !options.isEmpty else { return nil }
+            let standard = options.filter { !$0.isHiDPI }
+            let pool = standard.isEmpty ? options : standard
+
+            if let exact = pool.filter({ $0.pixelWidth == targetWidth }).max(by: { $0.hz < $1.hz }) {
+                return exact
+            }
+            let atOrBelow = pool.filter { $0.pixelWidth <= targetWidth }
+            if let bestBelow = atOrBelow.max(by: {
+                if $0.pixelWidth != $1.pixelWidth { return $0.pixelWidth < $1.pixelWidth }
+                return $0.hz < $1.hz
+            }) {
+                return bestBelow
+            }
+            return pool.min(by: {
+                if $0.pixelWidth != $1.pixelWidth { return $0.pixelWidth < $1.pixelWidth }
+                return $0.hz > $1.hz
+            })
+        }
     }
 
     public enum Action: Codable, Sendable {

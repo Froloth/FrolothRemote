@@ -125,6 +125,19 @@ public struct RelayInboxPolicy: Sendable {
     public func admits(_ envelope: ApprovalRelayEnvelope, now: Date = Date()) -> Bool {
         let request = envelope.request
         if let localDeviceID, request.requesterDeviceID == localDeviceID { return false }
+        if request.domain == RemoteInvitation.subject {
+            guard request.actionKind == .agentTool, request.keys.isEmpty,
+                  request.requiredAuthLevel == .strict, let summary = request.reason,
+                  let invite = RemoteInvitation(summary: summary, now: now),
+                  // The signed request covers the lease scope, not the reason string.
+                  // Recompute the scope from the exact URL, service and expiration.
+                  request.leaseScopeDigest == invite.authorization.leaseScopeDigest else { return false }
+            if let recipient = request.recipientID {
+                guard let localDeviceID, UUID(uuidString: recipient) == localDeviceID else { return false }
+            } else if invite.isStudioPairing {
+                return false
+            }
+        }
         return request.expiresAt > now && request.hasValidProxyAuthScope
     }
 }

@@ -87,12 +87,24 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
     private let ipcClient: DaemonIPCClient
     private let remoteRegistry: RemoteHostRegistry
     private let remoteProbe: RemoteHostProbe
+    private let invitationSupport: URL
+    private let outputLock = NSLock()
+    private static let waitingTools: Set<String> = ["request_remote_auth", "send_remote_pairing_invite"]
+    private let approvalLock = NSLock()
+    private var approval: (id: Data, cancellation: RemoteAuthCancellation)?
 
-    public init(
+    public convenience init(
         ipcClient: DaemonIPCClient = UnixSocketIPCClient(),
         remoteRegistry: RemoteHostRegistry = RemoteHostRegistry(),
         remoteProbe: @escaping RemoteHostProbe = RemoteProbeSupport.liveProbe
     ) {
+        self.init(ipcClient: ipcClient, remoteRegistry: remoteRegistry, remoteProbe: remoteProbe,
+                  invitationSupport: .applicationSupportDirectory)
+    }
+
+    init(ipcClient: DaemonIPCClient, remoteRegistry: RemoteHostRegistry = RemoteHostRegistry(),
+         remoteProbe: @escaping RemoteHostProbe = RemoteProbeSupport.liveProbe, invitationSupport: URL) {
+        self.invitationSupport = invitationSupport
         self.ipcClient = ipcClient
         self.remoteRegistry = remoteRegistry
         self.remoteProbe = remoteProbe
@@ -103,28 +115,73 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
         output: FileHandle = .standardOutput
     ) {
         var buffer = Data()
+        let jobs = DispatchGroup()
+        defer {
+            approvalLock.withLock { approval?.cancellation }?.cancel()
+            jobs.wait()
+        }
         while true {
             let chunk = input.availableData
             if chunk.isEmpty { break }
             buffer.append(chunk)
 
-            while let (messageData, contentLengthFramed) = extractNextMessage(from: &buffer) {
-                guard let jsonObj = try? JSONSerialization.jsonObject(with: messageData) as? [String: Any] else {
-                    continue
-                }
-                if let response = handleJSONRPCObject(jsonObj),
-                   let respData = try? JSONSerialization.data(withJSONObject: response, options: [.sortedKeys, .withoutEscapingSlashes]) {
-                    if contentLengthFramed {
-                        let header = "Content-Length: \(respData.count)\r\n\r\n"
-                        output.write(Data(header.utf8))
-                        output.write(respData)
-                    } else {
-                        output.write(respData)
-                        output.write(Data("\n".utf8))
+            while let (data, framed) = extractNextMessage(from: &buffer) {
+                guard let request = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { continue }
+                // The owner may take up to two minutes. Keep reading cancellation
+                // notifications and EOF while exactly one approval is outstanding.
+                if request["method"] as? String == "tools/call", let id = request["id"],
+                   let tool = (request["params"] as? [String: Any])?["name"] as? String,
+                   Self.waitingTools.contains(tool) {
+                    guard let token = reserveApproval(id) else {
+                        write(rpcError(id: id, code: -32000, message: "Remote approval busy or invalid request ID."),
+                              to: output, framed: framed)
+                        continue
                     }
+                    jobs.enter()
+                    // IPC blocks until approval or cancellation. The single reserved
+                    // request owns its thread and never occupies a shared worker.
+                    Thread.detachNewThread { [self] in
+                        defer { releaseApproval(token); jobs.leave() }
+                        guard !token.isCancelled,
+                              let call = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              let response = handle(call, reserved: token), !token.isCancelled else { return }
+                        write(response, to: output, framed: framed)
+                    }
+                } else if let response = handleJSONRPCObject(request) {
+                    write(response, to: output, framed: framed)
                 }
             }
         }
+    }
+
+    private func write(_ response: [String: Any], to output: FileHandle, framed: Bool) {
+        guard let payload = try? JSONSerialization.data(withJSONObject: response,
+                                                        options: [.sortedKeys, .withoutEscapingSlashes]) else { return }
+        var data = framed ? Data("Content-Length: \(payload.count)\r\n\r\n".utf8) : Data()
+        data.append(payload)
+        if !framed { data.append(10) }
+        outputLock.withLock { output.write(data) }
+    }
+
+    private func requestID(_ value: Any) -> Data? {
+        guard value is String || (value is NSNumber && CFGetTypeID(value as CFTypeRef) != CFBooleanGetTypeID()) else {
+            return nil
+        }
+        return try? JSONSerialization.data(withJSONObject: value, options: .fragmentsAllowed)
+    }
+
+    private func reserveApproval(_ id: Any) -> RemoteAuthCancellation? {
+        guard let key = requestID(id) else { return nil }
+        return approvalLock.withLock {
+            guard approval == nil else { return nil }
+            let token = RemoteAuthCancellation()
+            approval = (key, token)
+            return token
+        }
+    }
+
+    private func releaseApproval(_ token: RemoteAuthCancellation) {
+        approvalLock.withLock { if approval?.cancellation === token { approval = nil } }
     }
 
     private func extractNextMessage(from buffer: inout Data) -> (Data, Bool)? {
@@ -170,12 +227,20 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
     }
 
     public func handleJSONRPCObject(_ request: [String: Any]) -> [String: Any]? {
+        handle(request, reserved: nil)
+    }
+
+    private func handle(_ request: [String: Any], reserved: RemoteAuthCancellation?) -> [String: Any]? {
         let method = request["method"] as? String ?? ""
         let id = request["id"]
         let params = request["params"] as? [String: Any] ?? [:]
 
         // Notifications omit `id` and expect no reply.
         if id == nil {
+            if method == "notifications/cancelled", let value = params["requestId"], let key = requestID(value) {
+                let token = approvalLock.withLock { approval?.id == key ? approval?.cancellation : nil }
+                token?.cancel()
+            }
             return nil
         }
 
@@ -206,6 +271,13 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
                 return rpcError(id: id!, code: -32602, message: "Missing params.name for tools/call.")
             }
             let args = params["arguments"] as? [String: Any] ?? [:]
+            if Self.waitingTools.contains(toolName) {
+                guard let token = reserved ?? reserveApproval(id!) else {
+                    return rpcError(id: id!, code: -32000, message: "Remote approval busy or invalid request ID.")
+                }
+                defer { if reserved == nil { releaseApproval(token) } }
+                return handleToolCall(id: id!, name: toolName, arguments: args, cancellation: token)
+            }
             return handleToolCall(id: id!, name: toolName, arguments: args)
 
         default:
@@ -213,9 +285,10 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
         }
     }
 
-    private func handleToolCall(id: Any, name: String, arguments: [String: Any]) -> [String: Any] {
+    private func handleToolCall(id: Any, name: String, arguments: [String: Any],
+                                cancellation: RemoteAuthCancellation? = nil) -> [String: Any] {
         do {
-            let payload = try dispatchTool(name: name, arguments: arguments)
+            let payload = try dispatchTool(name: name, arguments: arguments, cancellation: cancellation)
             let data = try JSONSerialization.data(withJSONObject: payload, options: [.sortedKeys, .withoutEscapingSlashes])
             let text = String(decoding: data, as: UTF8.self)
             return rpcSuccess(
@@ -280,8 +353,44 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
         return response
     }
 
-    private func dispatchTool(name: String, arguments: [String: Any]) throws -> [String: Any] {
+    private func dispatchTool(name: String, arguments: [String: Any],
+                              cancellation: RemoteAuthCancellation?) throws -> [String: Any] {
         switch name {
+        case "send_remote_pairing_invite":
+            guard let cancellation, arguments.count == 1, let provider = arguments["provider"] as? String,
+                  provider.wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_-]{0,47}/) != nil else {
+                throw MCPToolFailure(code: "invalid_usage", message: "Expected one registered provider name.", nextAction: nil)
+            }
+            do {
+                try cancellation.check()
+                return try RemotePairingHandoff.send(provider: provider, client: ipcClient, cancellation: cancellation,
+                                                      support: invitationSupport)
+            } catch {
+                throw MCPToolFailure(code: "delivery_failed", message: "Could not send the pairing invitation.", nextAction: nil)
+            }
+        case "request_remote_auth":
+            do {
+                let fields: Set<String> = ["method", "service", "action", "challengeSHA256", "comparisonCode", "ttlSeconds"]
+                guard let cancellation, fields.isSuperset(of: arguments.keys),
+                      let method = arguments["method"] as? String, let service = arguments["service"] as? String,
+                      let action = arguments["action"] as? String, let digest = arguments["challengeSHA256"] as? String,
+                      arguments["comparisonCode"] == nil || arguments["comparisonCode"] is String
+                else { throw RemoteAuthBroker.Failure.invalid }
+                var ttl = 120
+                if let raw = arguments["ttlSeconds"] {
+                    guard let value = raw as? Int, CFGetTypeID(raw as CFTypeRef) != CFBooleanGetTypeID() else {
+                        throw RemoteAuthBroker.Failure.invalid
+                    }
+                    ttl = value
+                }
+                let intent = try RemoteAuthIntent(method: method, service: service, action: action,
+                                                  challengeSHA256: digest, comparisonCode: arguments["comparisonCode"] as? String,
+                                                  ttlSeconds: ttl)
+                return try RemoteAuthBroker.request(intent, client: ipcClient, cancellation: cancellation)
+            } catch {
+                let reason = error as? RemoteAuthBroker.Failure ?? .invalid
+                throw MCPToolFailure(code: reason.rawValue, message: reason.message, nextAction: nil)
+            }
         case "list_remote_hosts":
             // Local registry only: no daemon round-trip, no passwords (summaries carry `hasStoredCredential` only).
             let summaries: [RemoteHostSummary]
@@ -722,6 +831,31 @@ public final class ZeroPlaintextMCPServer: @unchecked Sendable {
 
     public static var toolDefinitions: [[String: Any]] {
         [
+        [
+            "name": "send_remote_pairing_invite",
+            "description": "Use only when the user explicitly asks RemoteSudo to send a pending pairing invitation to a paired device. The provider must be registered on this Mac. Delivery grants no access.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": ["provider": ["type": "string", "pattern": "^[A-Za-z0-9][A-Za-z0-9_-]{0,47}$"]],
+                "required": ["provider"],
+            ],
+        ],
+        [
+            "name": "request_remote_auth",
+            "description": "Wait for one paired iPhone or iPad approval and immediately consume it for this exact challenge. Supply only a fresh SHA-256 digest and non-secret labels. pair_qr requires a six-digit comparison code. Never send QR text, tokens, private URLs or credentials.",
+            "inputSchema": [
+                "type": "object", "additionalProperties": false,
+                "properties": [
+                    "method": ["type": "string", "enum": ["sign_in", "pair_qr", "confirm", "custom"]],
+                    "service": ["type": "string", "minLength": 1, "maxLength": 40],
+                    "action": ["type": "string", "minLength": 1, "maxLength": 64],
+                    "challengeSHA256": ["type": "string", "pattern": "^[0-9a-f]{64}$"],
+                    "comparisonCode": ["type": "string", "pattern": "^[0-9]{6}$"],
+                    "ttlSeconds": ["type": "integer", "minimum": 1, "maximum": 120, "default": 120],
+                ],
+                "required": ["method", "service", "action", "challengeSHA256"],
+            ],
+        ],
         [
             "name": "list_remote_hosts",
             "description": "List saved RemoteSudo host profiles (name, host, port, auth kind, trust requirement, Tailscale flag, stored-credential flag, last probe). Zero-plaintext: never returns passwords.",

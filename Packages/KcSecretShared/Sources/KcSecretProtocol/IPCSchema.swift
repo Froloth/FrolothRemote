@@ -44,6 +44,8 @@ public enum IPCMethod: String, Codable, Equatable, Sendable {
     case authorizeAction = "authorize_action"
     case consumeAction = "consume_action"
     case revokeAllLeases = "revoke_all_leases"
+    /// Lists paired approver devices (ID, name, public-key fingerprint) so an opted-in caller can pin one.
+    case listApproverDevices = "list_approver_devices"
     // Broker-executed privileged host permission gates (closed typed enum, .strict remote approval, zeroized sudo)
     case listHostGates = "list_host_gates"
     case requestHostGate = "request_host_gate"
@@ -666,6 +668,31 @@ public struct IPCAuthorizeActionRequest: Codable, Equatable, Sendable {
     public let risk: String
     public let allowRemoteUnlock: Bool
     public let preferRemoteUnlock: Bool
+    /// When set, only this paired device may answer, devices discovered while the request is open are ignored,
+    /// and the request must go to the remote channel. Absent on the wire for older callers.
+    public let requiredApproverDeviceID: UUID?
+    /// Design Studio pairing consent only: hex salt and hex SHA-256 commitment to the confirmation number the
+    /// requester shows. They stay on this Mac (never relayed); the approver types the number, it travels
+    /// E2EE-sealed to the daemon, and the daemon compares it here. Absent for every other caller.
+    public let confirmationSalt: String?
+    public let confirmationCommitment: String?
+
+    public var effectiveTTLSeconds: Int {
+        max(1, min(requestedTTLSeconds, kind == .macUIApp ? 1800 : 300))
+    }
+
+    public var effectiveMaxUses: Int {
+        risk == "strict" ? 1 : min(max(1, requestedMaxUses), 100)
+    }
+
+    /// This exact encoding is part of the signed approval digest on existing Macs.
+    public var leaseScopeDigest: String {
+        let target = subject.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let verb = operation.trimmingCharacters(in: .whitespacesAndNewlines)
+        let digest = parametersDigest.trimmingCharacters(in: .whitespacesAndNewlines)
+        let material = "\(kind.rawValue)|\(target)|\(verb)|\(digest)|ttl=\(effectiveTTLSeconds)|uses=\(effectiveMaxUses)|risk=\(risk)"
+        return SHA256.hash(data: Data(material.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
 
     public init(
         kind: IPCActionKind,
@@ -678,8 +705,14 @@ public struct IPCAuthorizeActionRequest: Codable, Equatable, Sendable {
         requestedMaxUses: Int,
         risk: String = "standard",
         allowRemoteUnlock: Bool = true,
-        preferRemoteUnlock: Bool = false
+        preferRemoteUnlock: Bool = false,
+        requiredApproverDeviceID: UUID? = nil,
+        confirmationSalt: String? = nil,
+        confirmationCommitment: String? = nil
     ) {
+        self.requiredApproverDeviceID = requiredApproverDeviceID
+        self.confirmationSalt = confirmationSalt
+        self.confirmationCommitment = confirmationCommitment
         self.kind = kind
         self.subject = subject
         self.operation = operation
@@ -704,6 +737,10 @@ public struct IPCActionAuthorizedResult: Codable, Equatable, Sendable {
     public let remainingUses: Int
     public let authMethod: String
     public let approvedByDevice: String?
+    /// Set when the request named a required approver: the device that signed and the SHA-256 (hex) of its
+    /// public key (X9.63), so the caller can compare both against the device it pinned.
+    public let approvedByDeviceID: UUID?
+    public let approvedByDeviceKeySHA256: String?
 
     public init(
         leaseId: UUID,
@@ -714,8 +751,12 @@ public struct IPCActionAuthorizedResult: Codable, Equatable, Sendable {
         expiresAt: Date,
         remainingUses: Int,
         authMethod: String,
-        approvedByDevice: String? = nil
+        approvedByDevice: String? = nil,
+        approvedByDeviceID: UUID? = nil,
+        approvedByDeviceKeySHA256: String? = nil
     ) {
+        self.approvedByDeviceID = approvedByDeviceID
+        self.approvedByDeviceKeySHA256 = approvedByDeviceKeySHA256
         self.leaseId = leaseId
         self.kind = kind
         self.subject = subject
@@ -725,6 +766,20 @@ public struct IPCActionAuthorizedResult: Codable, Equatable, Sendable {
         self.remainingUses = remainingUses
         self.authMethod = authMethod
         self.approvedByDevice = approvedByDevice
+    }
+}
+
+/// A paired approver device as `list_approver_devices` reports it. No key material beyond the public-key hash.
+public struct IPCApproverDevice: Codable, Equatable, Sendable {
+    public let deviceID: UUID
+    public let deviceName: String
+    /// Hex SHA-256 of the device's X9.63 public signing key.
+    public let keySHA256: String
+
+    public init(deviceID: UUID, deviceName: String, keySHA256: String) {
+        self.deviceID = deviceID
+        self.deviceName = deviceName
+        self.keySHA256 = keySHA256
     }
 }
 
@@ -1127,6 +1182,7 @@ public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
     public let revokeAllResult: IPCRevokeAllLeasesResult?
     public let hostGateListResult: IPCHostGateListResult?
     public let hostGateResult: IPCHostGateResult?
+    public let approverDevices: [IPCApproverDevice]?
     public let events: [ApprovalEventPayload]
 
     public init(
@@ -1150,8 +1206,10 @@ public struct IPCResponseEnvelope: Codable, Equatable, Sendable {
         revokeAllResult: IPCRevokeAllLeasesResult? = nil,
         hostGateListResult: IPCHostGateListResult? = nil,
         hostGateResult: IPCHostGateResult? = nil,
+        approverDevices: [IPCApproverDevice]? = nil,
         events: [ApprovalEventPayload] = []
     ) {
+        self.approverDevices = approverDevices
         self.id = id
         self.ok = ok
         self.exitCode = exitCode
@@ -1215,6 +1273,8 @@ public struct IPCPeerContext: Equatable, Sendable {
     /// True only when `SecCodeCheckValidity` satisfied the `anchor apple generic` requirement
     /// (Apple-issued certificate chain). Ad-hoc and self-signed binaries are never Apple-generic signed.
     public let isAppleGenericSigned: Bool
+    /// True only after an explicit Developer ID Application certificate check against the live peer.
+    public let isDeveloperIDApplication: Bool
     public let parentLineage: [ProcessLineageEntry]
 
     public init(
@@ -1229,6 +1289,7 @@ public struct IPCPeerContext: Equatable, Sendable {
         isAdHoc: Bool = false,
         isHardenedRuntime: Bool = false,
         isAppleGenericSigned: Bool = false,
+        isDeveloperIDApplication: Bool = false,
         parentLineage: [ProcessLineageEntry] = []
     ) {
         self.uid = uid
@@ -1242,6 +1303,7 @@ public struct IPCPeerContext: Equatable, Sendable {
         self.isAdHoc = isAdHoc
         self.isHardenedRuntime = isHardenedRuntime
         self.isAppleGenericSigned = isAppleGenericSigned
+        self.isDeveloperIDApplication = isDeveloperIDApplication
         self.parentLineage = parentLineage
     }
 

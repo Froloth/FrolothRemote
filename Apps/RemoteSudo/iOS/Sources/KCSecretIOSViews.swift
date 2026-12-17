@@ -135,7 +135,10 @@ struct LockScreenView: View {
                     }
                     .frame(maxWidth: .infinity, minHeight: IOSLayout.minTapTarget)
                 } else {
-                    RemoteSudoActionLabel(model.unlockError == nil ? "Face ID · 암호로 잠금 해제" : "다시 시도", systemImage: "faceid")
+                    RemoteSudoActionLabel(
+                        model.unlockError == nil ? model.biometricUnlockTitle : "다시 시도",
+                        systemImage: model.biometricUnlockSymbol
+                    )
                 }
             }
             .remoteSudoPrimaryAction()
@@ -152,12 +155,8 @@ struct LockScreenView: View {
         .padding(DesignTokens.Spacing.xl)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .remoteSudoCanvas()
-        .task(id: model.isSceneActive) {
-            guard model.isSceneActive,
-                  !model.hasPendingPushApprovalHandoff,
-                  model.unlockError == nil,
-                  model.core.status.current == nil else { return }
-            await model.unlock()
+        .onAppear {
+            model.requestAutoUnlockIfNeeded()
         }
     }
 }
@@ -854,6 +853,21 @@ struct ApprovalInboxView: View {
     let model: KCSecretIOSAppModel
     @State private var proxyAuthReason = ""
 
+    @ViewBuilder private func invitationButtons(_ entry: AcceptedInvitations.Entry) -> some View {
+        if entry.invitation.opensStudio {
+            Button { model.reopenInvitation(entry) } label: {
+                Label("Design Studio 열기", systemImage: "arrow.up.forward.app")
+            }
+            .buttonStyle(.borderedProminent)
+            .accessibilityIdentifier("invitation.reopen")
+        }
+        Button { model.copyInvitation(entry) } label: {
+            Label("주소 복사", systemImage: "doc.on.doc")
+        }
+        .buttonStyle(.bordered)
+        .accessibilityIdentifier("invitation.copy")
+    }
+
     var body: some View {
         NavigationStack {
             List {
@@ -868,6 +882,26 @@ struct ApprovalInboxView: View {
                     }
                 }
 
+                if !model.acceptedInvitations.entries.isEmpty {
+                    Section("받은 초대") {
+                        ForEach(model.acceptedInvitations.entries) { entry in
+                            VStack(alignment: .leading, spacing: 8) {
+                                Label(entry.invitation.service, systemImage: "link")
+                                    .font(.headline)
+                                Text("\(entry.invitation.expiresAt.formatted(date: .omitted, time: .standard))까지 유효")
+                                    .font(.caption).foregroundStyle(.secondary)
+                                ViewThatFits(in: .horizontal) {
+                                    HStack { invitationButtons(entry) }
+                                    VStack(alignment: .leading) { invitationButtons(entry) }
+                                }
+                            }
+                            .padding(.vertical, 4)
+                            .swipeActions {
+                                Button("삭제", role: .destructive) { model.dismissInvitation(entry) }
+                            }
+                        }
+                    }
+                }
                 proxyAuthSection
 
                 Section {
@@ -990,18 +1024,40 @@ private struct IncomingApprovalCard: View {
     private var presentation: ApprovalPresentation { item.presentation }
     private var request: ApprovalRequest { item.envelope.request }
     private var isBusy: Bool { item.submissionState == .submitting || item.submissionState == .waitingRelay }
+    private var invitation: RemoteInvitation? {
+        guard request.domain == RemoteInvitation.subject, request.actionKind == .agentTool,
+              request.requiredAuthLevel == .strict, request.keys.isEmpty,
+              let summary = request.reason else { return nil }
+        return RemoteInvitation(summary: summary)
+    }
 
     var body: some View {
         Group {
             if !expired {
                 VStack(alignment: .leading, spacing: 8) {
-                    Label(presentation.actionTitle, systemImage: presentation.systemImage)
-                        .font(DesignTokens.Typography.headline)
-                        .foregroundStyle(request.isPermanentLease ? .red : .primary)
-                    if !presentation.targetSummary.isEmpty {
+                    if let invitation {
+                        Label("\(invitation.service) 연결 초대", systemImage: "link")
+                            .font(DesignTokens.Typography.headline)
+                        Text(invitation.isStudioPairing
+                            ? "Design Studio에서 페어링을 요청한 뒤 이 기기로 돌아와 6자리 숫자를 확인하세요."
+                            : invitation.opensStudio ? "초대를 열어 연결을 요청하세요. 화면 조작은 별도 승인이 필요합니다."
+                            : "승인 후 받은 초대에서 주소를 복사해 해당 앱에 붙여넣으세요.")
+                            .font(DesignTokens.Typography.subheadline)
+                        Text("초대 만료 \(invitation.expiresAt.formatted(date: .omitted, time: .standard))")
+                            .font(DesignTokens.Typography.caption)
+                        DisclosureGroup("초대 주소 보기") {
+                            Text(verbatim: invitation.link)
+                                .font(.caption.monospaced()).textSelection(.enabled).privacySensitive()
+                        }
+                    } else {
+                        Label(presentation.actionTitle, systemImage: presentation.systemImage)
+                            .font(DesignTokens.Typography.headline)
+                            .foregroundStyle(request.isPermanentLease ? .red : .primary)
+                    }
+                    if invitation == nil && !presentation.targetSummary.isEmpty {
                         Text(presentation.targetSummary).font(DesignTokens.Typography.subheadline)
                     }
-                    if let reason = request.reason, !reason.isEmpty, reason != request.commandSummary {
+                    if invitation == nil, let reason = request.reason, !reason.isEmpty, reason != request.commandSummary {
                         Text(reason)
                             .font(DesignTokens.Typography.caption)
                             .foregroundStyle(DesignTokens.Colors.textSecondary)
@@ -1049,7 +1105,44 @@ private struct IncomingApprovalCard: View {
 
     @ViewBuilder
     private var actions: some View {
-        if request.requiresEphemeralSecretInput {
+        if request.domain == RemoteInvitation.subject {
+            if let invitation {
+                Button {
+                    guard Date() < request.expiresAt, Date() < invitation.expiresAt else { return }
+                    submit(.approve)
+                } label: {
+                    Label(invitation.opensStudio
+                        ? "승인하고 Design Studio 열기" : "초대 받기", systemImage: "arrow.up.forward.app")
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(blockReason != nil)
+            } else {
+                Text("초대가 만료되었거나 유효하지 않습니다.")
+            }
+        } else if request.isDesignStudioPairingConsent {
+            // Stage 3: the number is read off the requesting device's screen, never shown here.
+            Text("페어링을 요청한 기기의 Design Studio 화면에 나온 6자리 확인 숫자를 입력하세요. 숫자가 화면에 없거나 내가 요청하지 않았다면 거절하세요.")
+                .font(DesignTokens.Typography.caption)
+                .foregroundStyle(DesignTokens.Colors.textSecondary)
+            TextField("확인 숫자 6자리", text: $secretInput)
+                .keyboardType(.numberPad)
+                .textContentType(.none)
+                .autocorrectionDisabled()
+                .font(.title2.monospacedDigit())
+                .textFieldStyle(.roundedBorder)
+                .onChange(of: secretInput) { _, value in
+                    let digits = String(value.filter { $0.isASCII && $0.isNumber }.prefix(DesignStudioPairingConsent.confirmationDigits))
+                    if digits != value { secretInput = digits }
+                }
+                .disabled(blockReason != nil)
+            Button {
+                submit(.submitSecret, value: secretInput)
+            } label: {
+                Label("Face ID로 확인하고 1회 승인", systemImage: "faceid")
+            }
+            .buttonStyle(.borderedProminent)
+            .disabled(DesignStudioPairingConsent.normalize(secretInput) == nil || blockReason != nil)
+        } else if request.requiresEphemeralSecretInput {
             SecureField(
                 request.actionKind == .hostGate
                     ? "Mac 관리자 암호 (E2EE 1회 전달 · 저장 안 됨)"

@@ -49,14 +49,21 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
     public var allowWatchHighRiskApprovals: Bool
     public var allowRemoteSystemPasswordFallback: Bool
     public var standardSessionCacheSeconds: Int
+    /// Default OFF. See `RemoteSecuritySettings.allowDesignStudioPairingApprovals`.
+    public var allowDesignStudioPairingApprovals: Bool
+    public var designStudioApproverPin: DesignStudioApproverPin?
 
     public init(
         cloudKitSyncEnabled: Bool = true,
         allowRemoteIOSUnlock: Bool = true,
         allowWatchHighRiskApprovals: Bool = false,
         allowRemoteSystemPasswordFallback: Bool = false,
-        standardSessionCacheSeconds: Int = 300
+        standardSessionCacheSeconds: Int = 300,
+        allowDesignStudioPairingApprovals: Bool = false,
+        designStudioApproverPin: DesignStudioApproverPin? = nil
     ) {
+        self.allowDesignStudioPairingApprovals = allowDesignStudioPairingApprovals
+        self.designStudioApproverPin = designStudioApproverPin
         self.cloudKitSyncEnabled = cloudKitSyncEnabled
         self.allowRemoteIOSUnlock = allowRemoteIOSUnlock
         self.allowWatchHighRiskApprovals = allowWatchHighRiskApprovals
@@ -71,7 +78,9 @@ public struct DeviceSettings: Codable, Equatable, Sendable {
             allowRemoteIOSUnlock: try container.decodeIfPresent(Bool.self, forKey: .allowRemoteIOSUnlock) ?? true,
             allowWatchHighRiskApprovals: try container.decodeIfPresent(Bool.self, forKey: .allowWatchHighRiskApprovals) ?? false,
             allowRemoteSystemPasswordFallback: try container.decodeIfPresent(Bool.self, forKey: .allowRemoteSystemPasswordFallback) ?? false,
-            standardSessionCacheSeconds: try container.decodeIfPresent(Int.self, forKey: .standardSessionCacheSeconds) ?? 300
+            standardSessionCacheSeconds: try container.decodeIfPresent(Int.self, forKey: .standardSessionCacheSeconds) ?? 300,
+            allowDesignStudioPairingApprovals: (try? container.decodeIfPresent(Bool.self, forKey: .allowDesignStudioPairingApprovals)) ?? false,
+            designStudioApproverPin: try container.decodeIfPresent(DesignStudioApproverPin.self, forKey: .designStudioApproverPin)
         )
     }
 }

@@ -250,6 +250,11 @@ public enum RemoteSubcommand: Equatable, Sendable {
     case status(jsonOutput: Bool)
 }
 
+public enum SwiftailCLISubcommand: Equatable, Sendable {
+    case status
+    case login(hostname: String, authKey: String?, timeoutSeconds: Int, reset: Bool)
+}
+
 public enum CLICommand: Equatable, Sendable {
     case importClipboard(
         keyName: String,
@@ -300,6 +305,9 @@ public enum CLICommand: Equatable, Sendable {
         username: String? = nil
     )
     case auth(AuthAction)
+    case requestRemoteAuth(RemoteAuthIntent, jsonOutput: Bool)
+    case sendPairingInvite(provider: String, jsonOutput: Bool)
+    case pairQRFromStdin(service: String, action: String, comparisonCode: String, ttlSeconds: Int, jsonOutput: Bool)
     case run(
         envBindings: [EnvSecretBinding],
         fdBindings: [FDSecretBinding],
@@ -330,6 +338,7 @@ public enum CLICommand: Equatable, Sendable {
     case drop(DropSubcommand)
     case bridge(BridgeSubcommand)
     case remote(RemoteSubcommand)
+    case swiftail(SwiftailCLISubcommand)
     case webLogin(WebLoginCommand)
     case webRequest(WebRequestCommand)
     case status(keyName: String)
@@ -368,6 +377,8 @@ public enum CLIParseError: Error, Equatable, CustomStringConvertible {
     case invalidKeyValuePair(option: String, value: String)
     case conflictingOptions(String, String)
     case invalidGateAction(String)
+    case invalidApprovalRequest
+    case invalidPairingInvite
     case invalidRemoteAuth(String)
     case invalidRemoteTrust(String)
     case invalidRemoteEndpoint(String)
@@ -425,6 +436,10 @@ public enum CLIParseError: Error, Equatable, CustomStringConvertible {
             return "Options '\(lhs)' and '\(rhs)' cannot be used together."
         case let .invalidGateAction(raw):
             return "Invalid --action value '\(raw)'. Expected one of: xcode-mcp-approve, xcode-mcp-allow-folder."
+        case .invalidPairingInvite:
+            return "Expected 'remote-sudo auth invite --provider <NAME> [--json]'."
+        case .invalidApprovalRequest:
+            return "Invalid remote approval request. Run 'remote-sudo auth request --help' for usage."
         case let .invalidRemoteAuth(raw):
             return "Invalid --auth value '\(raw)'. Expected one of: ard, vnc, none."
         case let .invalidRemoteTrust(raw):
@@ -443,6 +458,8 @@ public enum CLIParser {
     (`remote-sudo` is the RemoteSudo binary; `kc-secret` stays fully compatible and exposes the same commands.)
 
     USAGE:
+      remote-sudo auth request --method <sign_in|pair_qr|confirm|custom> --service <NAME> --action <LABEL> (--challenge-sha256 <HEX> | --qr-stdin) [--comparison-code <6 DIGITS>] [--ttl <1...120>] [--json]
+      remote-sudo auth invite --provider <NAME> [--json]
       kc-secret auth init [--label <LABEL>] [--force]
       kc-secret auth status
       kc-secret auth reset
@@ -478,7 +495,12 @@ public enum CLIParser {
       kc-secret --help | -h
 
     SUBCOMMANDS:
-      auth              [Deprecated in v2] Configure or inspect legacy TOTP verification (TTY-only init).
+      auth request      Wait for one paired iPhone or iPad approval and consume it immediately. Default TTL is 120 seconds.
+                        Supply the lowercase SHA-256 of a fresh challenge. Keep secrets out of display labels.
+                        pair_qr requires a six-digit comparison code and can read raw text, PNG or JPEG via --qr-stdin.
+      auth invite       Only on explicit request, send a registered app's invitation to a paired device through RemoteSudo.
+                        Delivery grants no approval and returns no invitation payload.
+      auth init/status/reset  [Deprecated in v2] Configure or inspect legacy TOTP verification (TTY-only init).
       request           Prompt the human owner locally (interactive no-echo TTY or --gui native dialog).
       remote-request    Start a loopback one-time verified web handoff for remote/mobile browsers.
       set               Store a secret from interactive no-echo TTY or --gui native dialog (non-TTY piped stdin is blocked).
@@ -541,6 +563,8 @@ public enum CLIParser {
             return try parseBridge(rest)
         case "remote":
             return try parseRemote(rest)
+        case "swiftail":
+            return try parseSwiftail(rest)
         case "web-login":
             return try parseWebLogin(rest)
         case "web-request":
@@ -562,12 +586,65 @@ public enum CLIParser {
         }
     }
 
+    private static func parseRemoteAuth(_ args: [String]) throws -> CLICommand {
+        let options: Set<String> = ["--method", "--service", "--action", "--challenge-sha256", "--comparison-code", "--ttl"]
+        var values: [String: String] = [:]
+        var flags = Set<String>()
+        var i = 0
+        while i < args.count {
+            let arg = args[i]
+            i += 1
+            if arg == "--help" || arg == "-h" { return .help }
+            if arg == "--json" || arg == "--qr-stdin" {
+                guard flags.insert(arg).inserted else { throw CLIParseError.invalidApprovalRequest }
+                continue
+            }
+            let parts = arg.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false)
+            let name = String(parts[0])
+            guard options.contains(name), values[name] == nil else { throw CLIParseError.invalidApprovalRequest }
+            if parts.count == 2 {
+                values[name] = String(parts[1])
+            } else {
+                guard i < args.count, !args[i].hasPrefix("--") else { throw CLIParseError.missingOptionValue(name) }
+                values[name] = args[i]
+                i += 1
+            }
+        }
+        guard let method = values["--method"], let service = values["--service"], let action = values["--action"],
+              let ttl = Int(values["--ttl"] ?? "120"), (1...120).contains(ttl) else {
+            throw CLIParseError.invalidApprovalRequest
+        }
+        let json = flags.contains("--json")
+        let code = values["--comparison-code"]
+        if flags.contains("--qr-stdin") {
+            guard method == "pair_qr", values["--challenge-sha256"] == nil, let code,
+                  code.utf8.count == 6, code.utf8.allSatisfy({ (48...57).contains($0) }) else {
+                throw CLIParseError.invalidApprovalRequest
+            }
+            return .pairQRFromStdin(service: service, action: action, comparisonCode: code, ttlSeconds: ttl, jsonOutput: json)
+        }
+        guard let digest = values["--challenge-sha256"],
+              let intent = try? RemoteAuthIntent(method: method, service: service, action: action,
+                                                 challengeSHA256: digest, comparisonCode: code, ttlSeconds: ttl)
+        else { throw CLIParseError.invalidApprovalRequest }
+        return .requestRemoteAuth(intent, jsonOutput: json)
+    }
+
     private static func parseAuth(_ args: [String]) throws -> CLICommand {
         guard let action = args.first else {
             throw CLIParseError.missingSubcommand
         }
         let rest = Array(args.dropFirst())
         switch action {
+        case "request":
+            return try parseRemoteAuth(rest)
+        case "invite":
+            if rest == ["--help"] || rest == ["-h"] { return .help }
+            let fields = rest.filter { $0 != "--json" }
+            guard fields.count == 2, fields[0] == "--provider", rest.count <= 3,
+                  fields[1].wholeMatch(of: /[A-Za-z0-9][A-Za-z0-9_-]{0,47}/) != nil
+            else { throw CLIParseError.invalidPairingInvite }
+            return .sendPairingInvite(provider: fields[1], jsonOutput: rest.contains("--json"))
         case "--help", "-h":
             return .help
         case "status":
@@ -1361,6 +1438,46 @@ public enum CLIParser {
     private static func isRemotePasswordFlag(_ arg: String) -> Bool {
         let name = arg.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? arg
         return ["--password", "--passwd", "--pass", "--secret"].contains(name)
+    }
+
+    private static func parseSwiftail(_ args: [String]) throws -> CLICommand {
+        guard let action = args.first else { return .swiftail(.status) }
+        switch action {
+        case "status":
+            return .swiftail(.status)
+        case "login":
+            var hostname = "remotesudo-mac"
+            var authKey: String?
+            var timeoutSeconds = 300
+            var reset = false
+            var idx = 1
+            while idx < args.count {
+                switch args[idx] {
+                case "--hostname":
+                    guard idx + 1 < args.count else { throw CLIParseError.missingOptionValue("--hostname") }
+                    hostname = args[idx + 1]
+                    idx += 2
+                case "--auth-key":
+                    guard idx + 1 < args.count else { throw CLIParseError.missingOptionValue("--auth-key") }
+                    authKey = args[idx + 1]
+                    idx += 2
+                case "--timeout":
+                    guard idx + 1 < args.count, let parsed = Int(args[idx + 1]) else {
+                        throw CLIParseError.missingOptionValue("--timeout")
+                    }
+                    timeoutSeconds = parsed
+                    idx += 2
+                case "--reset":
+                    reset = true
+                    idx += 1
+                default:
+                    throw CLIParseError.unknownOption(args[idx])
+                }
+            }
+            return .swiftail(.login(hostname: hostname, authKey: authKey, timeoutSeconds: timeoutSeconds, reset: reset))
+        default:
+            throw CLIParseError.unknownSubcommand("swiftail \(action)")
+        }
     }
 
     private static func parseRemote(_ args: [String]) throws -> CLICommand {

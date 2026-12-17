@@ -347,6 +347,43 @@ struct ActionAuthorizationCollaborationTests {
 
     // MARK: - Daemon peer pinning
 
+    @Test("BrowserHub may only authorize and consume a strict single-use human handoff",
+          arguments: ["dev.oozoofrog.browserctl", "dev.oozoofrog.BrowserHub"])
+    func browserHubHandoff(identifier: String) throws {
+        let approver = Approver()
+        let daemon = makeDaemon(approver: approver)
+        let peer = Self.pinnedPeer(signingIdentifier: identifier)
+        func authorize(_ kind: IPCActionKind = .agentTool, subject: String = "browserhub",
+                       operation: String = "human_handoff", uses: Int = 1, risk: String = "strict") -> IPCRequestEnvelope {
+            authorizeRequest(kind: kind, subject: subject, operation: operation, uses: uses, risk: risk)
+        }
+        let issued = try #require(daemon.handle(authorize(), peer: peer).actionAuthorized)
+        #expect(issued.remainingUses == 1)
+        #expect(approver.recorded.first?.requiredAuthLevel == .strict)
+        let consume = consumeRequest(issued.leaseId, kind: .agentTool, subject: "browserhub", operation: "human_handoff")
+        for invalid in [
+            Self.pinnedPeer(signingIdentifier: identifier, isAdHoc: true),
+            Self.pinnedPeer(signingIdentifier: identifier, teamIdentifier: "OTHERTEAM1"),
+            Self.pinnedPeer(signingIdentifier: identifier, isAppleGenericSigned: false),
+        ] {
+            #expect(daemon.handle(authorize(), peer: invalid).error?.error == .leaseDenied)
+            #expect(daemon.handle(consume, peer: invalid).error?.error == .leaseDenied)
+        }
+        for request in [
+            authorize(.macUIApp), authorize(subject: "xcode"), authorize(operation: "secret_get"),
+            authorize(risk: "standard"), authorize(uses: 2),
+            consumeRequest(issued.leaseId, kind: .agentTool, subject: "BrowserHub", operation: "human_handoff"),
+            consumeRequest(issued.leaseId, kind: .agentTool, subject: "browserhub", operation: "secret_get"),
+            IPCRequestEnvelope(method: .listKeys), IPCRequestEnvelope(method: .runWithBroker),
+            IPCRequestEnvelope(method: .revokeAllLeases),
+        ] {
+            #expect(daemon.handle(request, peer: peer).error?.error == .leaseDenied)
+        }
+        #expect(approver.recorded.count == 1)
+        #expect(daemon.handle(consume, peer: peer).actionConsumed?.remainingUses == 0)
+        #expect(daemon.handle(consume, peer: peer).error?.error == .leaseExhausted)
+    }
+
     @Test("Peer policy rejects ad-hoc, wrong team and unknown identifiers on all three methods before any approval")
     func peerPolicyRejects() {
         let approver = Approver()

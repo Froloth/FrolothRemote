@@ -310,7 +310,7 @@ struct RemoteHostEditorSheet: View {
         probeState = .running
         probeTask?.cancel()
         probeTask = Task {
-            let state = await RemoteHostListModel.runProbe(host: host, port: port)
+            let state = await model.runProbe(host: host, port: port)
             guard !Task.isCancelled else { return }
             probeState = state
             if let existing = existingProfile, case let .succeeded(result) = state,

@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import KcSecretDomain
+import OSLog
 import Observation
 import RFBKit
 import UIKit
@@ -23,6 +24,35 @@ enum VNCInputMode: String, CaseIterable, Identifiable, Sendable {
         switch self {
         case .trackpad: return "hand.draw"
         case .directTouch: return "hand.point.up.left"
+        }
+    }
+}
+
+/// Color depth / bandwidth preset for remote screen sessions.
+enum VNCColorQuality: String, CaseIterable, Identifiable, Sendable {
+    case fast16Bit
+    case sharp32Bit
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .fast16Bit: return "고속 (16비트)"
+        case .sharp32Bit: return "선명 (32비트)"
+        }
+    }
+
+    var shortTag: String {
+        switch self {
+        case .fast16Bit: return "16b"
+        case .sharp32Bit: return "32b"
+        }
+    }
+
+    var pixelFormat: RFBPixelFormat {
+        switch self {
+        case .fast16Bit: return .rgb565
+        case .sharp32Bit: return .bgra32
         }
     }
 }
@@ -77,6 +107,8 @@ extension RemoteHostProfile {
 final class VNCSessionController {
     static let tailscaleRequiredMessage =
         "Tailscale 주소만 허용하도록 설정되어 연결을 막았습니다. 편집에서 Tailscale 주소로 바꾸거나 ‘Tailscale 주소만 허용’을 끄세요."
+    private static let colorQualityDefaultsKey = "remotesudo.vnc.colorQuality"
+    private static let perfLog = Logger(subsystem: "dev.oozoofrog.RemoteSudo", category: "VNCPerf")
 
     let profile: RemoteHostProfile
     let renderer = VNCMetalRenderer()
@@ -84,9 +116,14 @@ final class VNCSessionController {
     private(set) var connectionState: RFBConnectionState = .disconnected
     private(set) var remoteSize: CGSize = .zero
     private(set) var lastClipboardNotice: String?
+    @ObservationIgnored private var connectStartedAt: ContinuousClock.Instant?
     @ObservationIgnored private var statisticsStart = ContinuousClock.now
     @ObservationIgnored private var previousDrawCount = 0
+    @ObservationIgnored private var previousRxBytes = 0
+    private(set) var connectElapsedMs: Int?
+    private(set) var firstFrameElapsedMs: Int?
     private(set) var drawsPerSecond = 0
+    private(set) var rxKilobytesPerSecond = 0
     @ObservationIgnored private(set) var framesReceived: Int = 0
     @ObservationIgnored private(set) var rectsReceived: Int = 0
     private(set) var renderedDraws: Int = 0
@@ -95,6 +132,7 @@ final class VNCSessionController {
     private(set) var serverPixelFormatSummary: String = ""
 
     var inputMode: VNCInputMode = .trackpad
+    private(set) var colorQuality: VNCColorQuality
     var stickyModifiers: StickyModifiers = []
     /// Virtual cursor position in remote framebuffer pixels (used in Trackpad Mode).
     var cursorPosition: CGPoint = .zero
@@ -111,15 +149,35 @@ final class VNCSessionController {
     private var activeButtons: RFBPointerButtonMask = []
     private let passwordProvider: @MainActor (RemoteHostProfile) async throws -> String
     private let onConnected: @MainActor (UUID) -> Void
+    private let transportFactory: @Sendable (String, UInt16, TimeInterval) -> any RFBTransport
 
     init(
         profile: RemoteHostProfile,
         passwordProvider: @escaping @MainActor (RemoteHostProfile) async throws -> String,
-        onConnected: @escaping @MainActor (UUID) -> Void
+        onConnected: @escaping @MainActor (UUID) -> Void,
+        transportFactory: @escaping @Sendable (String, UInt16, TimeInterval) -> any RFBTransport = { host, port, timeout in
+            NWConnectionTransport(host: host, port: port, connectTimeoutSeconds: timeout)
+        }
     ) {
         self.profile = profile
         self.passwordProvider = passwordProvider
         self.onConnected = onConnected
+        self.transportFactory = transportFactory
+        if let saved = UserDefaults.standard.string(forKey: Self.colorQualityDefaultsKey),
+           let parsed = VNCColorQuality(rawValue: saved) {
+            self.colorQuality = parsed
+        } else {
+            self.colorQuality = .fast16Bit
+        }
+    }
+
+    func setColorQuality(_ quality: VNCColorQuality) {
+        guard colorQuality != quality else { return }
+        colorQuality = quality
+        UserDefaults.standard.set(quality.rawValue, forKey: Self.colorQualityDefaultsKey)
+        if isConnected {
+            connect()
+        }
     }
 
     var isConnected: Bool {
@@ -128,14 +186,15 @@ final class VNCSessionController {
     }
 
     var debugTelemetrySummary: String? {
-        #if DEBUG
         guard isConnected else { return nil }
-        let pso = renderer.hasPipeline ? "PSO:OK" : "PSO:NIL"
-        let px = hasNonBlackPixels ? "PX" : "BLK"
-        return "그리기 \(drawsPerSecond)/s · F\(framesReceived)/R\(rectsReceived)/D\(renderedDraws) \(px) \(pso) \(serverPixelFormatSummary) | \(rfbDebugLine)"
+        let conn = connectElapsedMs.map { "연결 \($0)ms" } ?? "연결 —"
+        let first = firstFrameElapsedMs.map { "첫화면 \($0)ms" } ?? "첫화면 대기"
+        #if DEBUG
+        let buildTag = "DBG"
         #else
-        return nil
+        let buildTag = "REL"
         #endif
+        return "[\(buildTag)] \(conn) · \(first) · \(drawsPerSecond) fps · \(rxKilobytesPerSecond) KB/s · \(colorQuality.shortTag) · F\(framesReceived)/R\(rectsReceived) | \(rfbDebugLine)"
     }
 
     var statusLabel: String {
@@ -195,15 +254,21 @@ final class VNCSessionController {
     }
 
     private func run(profile: RemoteHostProfile, password: String) async {
+        connectStartedAt = .now
+        connectElapsedMs = nil
+        firstFrameElapsedMs = nil
+        previousRxBytes = 0
+        rxKilobytesPerSecond = 0
         let config = RFBClientConfiguration(
             authMethod: profile.makeRFBAuthMethod(password: password),
             sharedSession: true,
-            preferredPixelFormat: .bgra32,
-            encodings: [.zlib, .copyRect, .raw, .desktopSize],
+            preferredPixelFormat: colorQuality.pixelFormat,
+            encodings: [.zrle, .zlib, .copyRect, .raw, .desktopSize],
             trustPolicy: profile.trustRequirement.rfbTrustPolicy
         )
 
-        let newClient = RFBClient(host: profile.host, port: profile.port, configuration: config)
+        let transport = transportFactory(profile.host, profile.port, 15)
+        let newClient = RFBClient(transport: transport, configuration: config)
         client = newClient
 
         let stream = await newClient.events()
@@ -279,7 +344,12 @@ final class VNCSessionController {
         rectsReceived = 0
         renderedDraws = 0
         drawsPerSecond = 0
+        rxKilobytesPerSecond = 0
         previousDrawCount = 0
+        previousRxBytes = 0
+        connectStartedAt = nil
+        connectElapsedMs = nil
+        firstFrameElapsedMs = nil
         statisticsStart = .now
         hasNonBlackPixels = false
         rfbDebugLine = ""
@@ -477,17 +547,15 @@ final class VNCSessionController {
     private func monitorFirstFrame(_ client: RFBClient) {
         displayTask?.cancel()
         displayTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(3))
-            guard !Task.isCancelled, self?.client === client else { return }
-            // A full update after macOS starts capturing can replace a blank initial frame.
-            // Keep compression for a responsive server (a single raw 4K frame costs 32 MiB).
-            if self?.framesReceived == 0 {
-                try? await client.setEncodings([.raw, .copyRect, .desktopSize])
+            // If ZRLE stalls with zero frames after 4s, switch to compressed Zlib (never uncompressed Raw).
+            try? await Task.sleep(for: .seconds(4))
+            guard !Task.isCancelled, let self, self.client === client, self.isConnected else { return }
+            if self.framesReceived == 0 {
+                try? await client.setEncodings([.zlib, .copyRect, .raw, .desktopSize])
+                try? await client.requestFramebufferUpdate(incremental: false)
             }
-            guard !Task.isCancelled else { return }
-            try? await client.requestFramebufferUpdate(incremental: false)
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled, let self, self.client === client, self.isConnected,
+            try? await Task.sleep(for: .seconds(6))
+            guard !Task.isCancelled, self.client === client, self.isConnected,
                   !self.hasNonBlackPixels else { return }
             self.showDisplayHelp = true
         }
@@ -498,6 +566,11 @@ final class VNCSessionController {
         case .stateChanged(let newState):
             connectionState = newState
             if case .connected(let info) = newState {
+                if let started = connectStartedAt {
+                    let ms = Int((ContinuousClock.now - started) / .milliseconds(1))
+                    connectElapsedMs = ms
+                    Self.perfLog.notice("VNC connected in \(ms, privacy: .public)ms (\(info.width, privacy: .public)x\(info.height, privacy: .public), \(self.colorQuality.shortTag, privacy: .public))")
+                }
                 let pf = info.serverPixelFormat
                 serverPixelFormatSummary = "pf:\(pf.bitsPerPixel)b/\(pf.depth)d/\(pf.isBigEndian ? "BE" : "LE")/r\(pf.redShift)g\(pf.greenShift)b\(pf.blueShift)"
                 onConnected(profile.id)
@@ -519,12 +592,21 @@ final class VNCSessionController {
             if !hasNonBlackPixels {
                 hasNonBlackPixels = client.framebuffer.hasNonBlackSample()
                 if hasNonBlackPixels {
+                    if let started = connectStartedAt, firstFrameElapsedMs == nil {
+                        let ms = Int((ContinuousClock.now - started) / .milliseconds(1))
+                        firstFrameElapsedMs = ms
+                        Task { [weak self] in
+                            let rx = await client.totalBytesRead()
+                            let snap = await client.debugSnapshot()
+                            guard let self, self.client === client else { return }
+                            Self.perfLog.notice("VNC first frame in \(ms, privacy: .public)ms (rx=\(rx, privacy: .public)B, \(self.colorQuality.shortTag, privacy: .public), \(snap, privacy: .public))")
+                        }
+                    }
                     displayTask?.cancel()
                     showDisplayHelp = false
                 }
             }
             renderer.uploadDirtyRects(rects, from: client.framebuffer)
-            #if DEBUG
             let elapsed = ContinuousClock.now - statisticsStart
             if elapsed >= .seconds(1) {
                 let seconds = Double(elapsed.components.seconds) + Double(elapsed.components.attoseconds) / 1e18
@@ -533,12 +615,15 @@ final class VNCSessionController {
                 previousDrawCount = renderedDraws
                 statisticsStart = .now
                 Task { [weak self] in
+                    let rx = await client.totalBytesRead()
                     let snapshot = await client.debugSnapshot()
                     guard let self, self.client === client else { return }
+                    let delta = max(0, rx - self.previousRxBytes)
+                    self.previousRxBytes = rx
+                    self.rxKilobytesPerSecond = Int((Double(delta) / 1024.0 / seconds).rounded())
                     self.rfbDebugLine = snapshot
                 }
             }
-            #endif
 
         case .clipboardUpdated(let text):
             UIPasteboard.general.string = text

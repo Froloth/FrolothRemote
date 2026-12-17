@@ -7,12 +7,13 @@ import KcSecretDomain
 /// availability without shelling out or prompting for privileges.
 public enum MacRemoteEndpointInspector {
     public static func inspect(
+        swiftailIPs: [String] = [],
         swiftailFQDN: String? = nil,
         rfbPort: UInt16 = RemoteHostProfile.defaultPort,
         now: Date = Date()
     ) -> RemoteEndpointMetadata {
         let port = rfbPort == 0 ? RemoteHostProfile.defaultPort : rfbPort
-        let tailscaleIPs = discoverTailscaleIPs()
+        let tailscaleIPs = mergeTailscaleIPs(swiftailIPs: swiftailIPs, systemIPs: discoverTailscaleIPs())
         let rawHostName = ProcessInfo.processInfo.hostName.trimmingCharacters(in: .whitespacesAndNewlines)
         let localHostName: String? = rawHostName.isEmpty ? nil : rawHostName
         let magicDNS = swiftailFQDN?.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -28,6 +29,39 @@ public enum MacRemoteEndpointInspector {
             screenSharingEnabled: isLocalRFBPortListening(port: port),
             updatedAt: now
         )
+    }
+
+    /// Prioritizes in-process Swiftail addresses ahead of OS `Tailscale.app` interface addresses so
+    /// paired iOS/iPadOS devices automatically dial the Mac's built-in Swiftail forwarder even when
+    /// system Tailscale is stopped.
+    public static func mergeTailscaleIPs(swiftailIPs: [String], systemIPs: [String]) -> [String] {
+        var ipv4: [String] = []
+        var ipv6: [String] = []
+        var seen: Set<String> = []
+
+        func appendValidated(_ rawList: [String]) {
+            var v4Bucket: [String] = []
+            var v6Bucket: [String] = []
+            for raw in rawList {
+                let ip = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                guard !ip.isEmpty, RemoteHostAddressClassifier.isTailscaleHost(ip), seen.insert(ip).inserted else {
+                    continue
+                }
+                var v4 = in_addr()
+                var v6 = in6_addr()
+                if inet_pton(AF_INET, ip, &v4) == 1 {
+                    v4Bucket.append(ip)
+                } else if inet_pton(AF_INET6, ip, &v6) == 1 {
+                    v6Bucket.append(ip)
+                }
+            }
+            ipv4.append(contentsOf: v4Bucket.sorted())
+            ipv6.append(contentsOf: v6Bucket.sorted())
+        }
+
+        appendValidated(swiftailIPs)
+        appendValidated(systemIPs)
+        return ipv4 + ipv6
     }
 
     public static func discoverTailscaleIPs() -> [String] {

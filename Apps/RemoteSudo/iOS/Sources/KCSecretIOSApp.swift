@@ -313,6 +313,12 @@ final class KCSecretIOSAppModel {
     var selectedMacID: UUID?
     /// Presents the `+ Mac 연결` QR · SAS panel (sheet on compact, popover on regular width).
     var isPresentingMacConnect = false
+    /// Presents the native Passkey (FIDO2) registration and domain configuration sheet.
+    var isPresentingFIDOSettings = false
+    private(set) var fidoPasskeyProfile: StoredFIDOPasskeyProfile?
+    private(set) var fidoRelyingPartyID: String?
+    private let fidoAuthenticator = IOSPasskeyFIDOAuthenticator()
+    private let vaultStore: EncryptedVaultStore
     let remoteHosts: RemoteHostListModel
     /// Paired Macs from the last CloudKit discovery (cached so the hub fills in before sync finishes).
     private(set) var pairedMacDevices: [DeviceKeyDescriptor] = []
@@ -338,6 +344,9 @@ final class KCSecretIOSAppModel {
     var apnsRegistrationStatus = "등록 대기 중"
     private(set) var pendingApprovalPromptFromPush = false
     private(set) var isSceneActive = false
+    private(set) var acceptedInvitations = AcceptedInvitations()
+    @ObservationIgnored private var expirationTask: Task<Void, Never>?
+    @ObservationIgnored private var inBackground = false
     private(set) var isProcessingPushApproval = false
 
     private let sharedIdentityStore: SharedDeviceIdentityStore
@@ -345,6 +354,32 @@ final class KCSecretIOSAppModel {
     private var activePushHandoffID: UUID?
     private var lastHandledPushHandoffID: UUID?
     private var queuedPushOpen = false
+    @ObservationIgnored private var unlockTask: Task<Void, Never>?
+    @ObservationIgnored private var unlockTaskID: UUID?
+    @ObservationIgnored private var autoUnlockGate = ForegroundAutoUnlockGate()
+    @ObservationIgnored private var needsPushPermissionPromptAfterUnlock = false
+
+    var biometricUnlockTitle: String {
+        let context = LAContext()
+        var error: NSError?
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        switch context.biometryType {
+        case .touchID: return "Touch ID · 암호로 잠금 해제"
+        case .opticID: return "Optic ID · 암호로 잠금 해제"
+        default: return "Face ID · 암호로 잠금 해제"
+        }
+    }
+
+    var biometricUnlockSymbol: String {
+        let context = LAContext()
+        var error: NSError?
+        _ = context.canEvaluatePolicy(.deviceOwnerAuthenticationWithBiometrics, error: &error)
+        switch context.biometryType {
+        case .touchID: return "touchid"
+        case .opticID: return "opticid"
+        default: return "faceid"
+        }
+    }
 
     var hasPendingPushApprovalHandoff: Bool {
         isProcessingPushApproval || queuedPushHandoff != nil
@@ -361,8 +396,10 @@ final class KCSecretIOSAppModel {
             try DisplayControl.Packet(request, signer: signer)
         }.value
         try Task.checkCancellation()
-        return try await packet.send(host: profile.host, request: request, macKey: mac.publicKeyX963)
+        return try await swiftail.sendDisplayControlPacket(packet, host: profile.host, request: request, macKey: mac.publicKeyX963)
     }
+
+    let swiftail: IOSSwiftailManager
 
     private let deviceKeyProvider: SecureEnclaveDeviceKeyProvider
     private let cloudKitRelay: CloudKitPrivateDatabaseTransport
@@ -405,8 +442,10 @@ final class KCSecretIOSAppModel {
         self.authenticator = authenticator
         self.cloudKitRelay = relay
         self.companion = companion
+        let vault = EncryptedVaultStore(keyringStore: keyring)
+        self.vaultStore = vault
         let core = AppCore(
-            vault: EncryptedVaultStore(keyringStore: keyring),
+            vault: vault,
             identity: DeviceIdentity(id: id, name: name, deviceClass: deviceClass, signer: signer),
             authenticator: authenticator,
             approvalAuthenticator: approvalAuthenticator,
@@ -416,7 +455,23 @@ final class KCSecretIOSAppModel {
             companion: companion
         )
         self.core = core
-        self.remoteHosts = RemoteHostListModel(vault: core.vault)
+        self.fidoPasskeyProfile = sharedStore.loadFIDOPasskeyProfile()
+        self.fidoRelyingPartyID = sharedStore.loadFIDORelyingPartyID()
+        let swiftailManager = IOSSwiftailManager(deviceID: id, defaults: defaults)
+        self.swiftail = swiftailManager
+        let hostsModel = RemoteHostListModel(
+            vault: core.vault,
+            transportFactory: { host, port, timeout in
+                swiftailManager.makeTransport(host: host, port: port, connectTimeoutSeconds: timeout)
+            }
+        )
+        self.remoteHosts = hostsModel
+        swiftailManager.onBecameReady = { [weak hostsModel] in
+            guard let hostsModel else { return }
+            for profile in hostsModel.profiles where !(profile.requireTailscalePeer && !profile.isTailscaleHost) {
+                hostsModel.startProbe(profile)
+            }
+        }
         companionListener = Task { await core.listenToCompanion() }
 
         if let savedMac = defaults.string(forKey: DefaultsKey.pairedMacName), !savedMac.isEmpty {
@@ -599,9 +654,13 @@ final class KCSecretIOSAppModel {
     }
 
     func start() async {
+        swiftail.startIfEnabled()
         remoteHosts.reload()
         reconcilePairedMacs(pairedMacDevices)
-        configurePushNotifications(promptUser: true, reregisterSubscriptions: false)
+        // Never present the iOS notification permission alert on top of the biometric unlock prompt.
+        // Check status silently at launch and defer prompting until after the vault unlocks.
+        needsPushPermissionPromptAfterUnlock = true
+        configurePushNotifications(promptUser: false, reregisterSubscriptions: false)
         if let stored = sharedIdentityStore.consumePendingPushHandoff() {
             enqueuePushHandoff(stored)
         } else if KCSecretIOSAppDelegate.consumePendingOpenApprovalsFromPush() {
@@ -617,20 +676,66 @@ final class KCSecretIOSAppModel {
         }
     }
 
+    func requestAutoUnlockIfNeeded() {
+        let shouldStart = autoUnlockGate.consumeAutoUnlockAttempt(
+            isSceneActive: isSceneActive,
+            isLocked: core.vault.lockState == .locked,
+            isUnlockInFlight: unlockTask != nil,
+            hasPendingPushWork: hasPendingPushApprovalHandoff || queuedPushOpen,
+            hasBlockingErrorOrBanner: unlockError != nil || core.status.current != nil
+        )
+        guard shouldStart else { return }
+        startUnlockTask()
+    }
+
     func unlock() async {
-        guard core.vault.lockState == .locked else { return }
+        autoUnlockGate.markManualAttemptOrLock()
+        startUnlockTask()
+        await unlockTask?.value
+    }
+
+    private func startUnlockTask() {
+        guard unlockTask == nil, core.vault.lockState == .locked else { return }
+        let runID = UUID()
+        unlockTaskID = runID
         unlockError = nil
-        do {
-            try await core.vault.unlock(reason: "RemoteSudo 보관함 잠금 해제")
-            if core.vault.isUnlocked { pendingApprovalPromptFromPush = false }
-        } catch is CancellationError {
-            return
-        } catch {
-            unlockError = error.localizedDescription
+        unlockTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                if self.unlockTaskID == runID {
+                    self.unlockTask = nil
+                    self.unlockTaskID = nil
+                }
+            }
+            do {
+                try await self.core.vault.unlock(reason: "RemoteSudo 보관함 잠금 해제")
+                guard !Task.isCancelled, self.unlockTaskID == runID else { return }
+                if self.core.vault.isUnlocked {
+                    self.pendingApprovalPromptFromPush = false
+                    if self.needsPushPermissionPromptAfterUnlock {
+                        self.needsPushPermissionPromptAfterUnlock = false
+                        self.configurePushNotifications(promptUser: true, reregisterSubscriptions: false)
+                    }
+                }
+            } catch is CancellationError {
+                return
+            } catch let laError as LAError where laError.code == .userCancel || laError.code == .appCancel || laError.code == .systemCancel {
+                guard !Task.isCancelled, self.unlockTaskID == runID else { return }
+                self.unlockError = "잠금 해제가 취소되었습니다. 아래 버튼으로 다시 시도하세요."
+            } catch {
+                guard !Task.isCancelled, self.unlockTaskID == runID else { return }
+                self.unlockError = error.localizedDescription
+            }
         }
     }
 
     func lock() {
+        unlockTaskID = nil
+        unlockTask?.cancel()
+        unlockTask = nil
+        autoUnlockGate.markManualAttemptOrLock()
+        acceptedInvitations = AcceptedInvitations()
+        expirationTask?.cancel()
         core.vault.lock()
         core.status.dismiss()
         unlockError = nil
@@ -693,9 +798,75 @@ final class KCSecretIOSAppModel {
               current.envelope.request == item.envelope.request,
               current.envelope.challengeNonce == item.envelope.challengeNonce else { return false }
         defer { authBox.invalidate() }
-        await core.inbox.respond(id: item.id, action: action, secret: secret)
+        let generation = core.vault.lockGeneration
+        let committed = await core.inbox.respond(id: item.id, action: action, secret: secret)
+        if core.vault.isUnlocked, core.vault.lockGeneration == generation {
+            handleInvitation(item, action: action, committed: committed)
+        }
         sendWatchSnapshot()
-        return !core.inbox.items.contains { $0.id == item.id }
+        let settled = !core.inbox.items.contains { $0.id == item.id }
+        if settled {
+            await KCSecretIOSAppDelegate.removeDeliveredNotifications(
+                for: item.id,
+                remainingPendingCount: core.inbox.items.count
+            )
+        }
+        return committed
+    }
+
+    private func handleInvitation(_ item: InboxItem, action: RemoteApprovalAction, committed: Bool) {
+        guard committed, action == .approve, item.envelope.request.domain == RemoteInvitation.subject else { return }
+        acceptedInvitations.record(item.envelope, localDeviceID: deviceID, action: action, committed: committed)
+        expireInvitations()
+        if inBackground {
+            acceptedInvitations.cancelAutomaticOpen()
+        } else {
+            openAcceptedInvitationIfReady()
+        }
+    }
+
+    private func expireInvitations() {
+        acceptedInvitations.prune()
+        expirationTask?.cancel()
+        guard let expiry = acceptedInvitations.entries.map({ $0.invitation.expiresAt }).min() else { return }
+        expirationTask = Task { @MainActor [weak self] in
+            do { try await Task.sleep(for: .seconds(max(0, expiry.timeIntervalSinceNow))) }
+            catch { return }
+            self?.expireInvitations()
+        }
+    }
+
+    private func openAcceptedInvitationIfReady() {
+        guard let entry = acceptedInvitations.takeAutomaticOpen(isActive: isSceneActive) else { return }
+        launchInvitation(entry)
+    }
+
+    private func launchInvitation(_ entry: AcceptedInvitations.Entry) {
+        guard isSceneActive, acceptedInvitations.entries.contains(entry), entry.invitation.opensStudio,
+              entry.invitation.expiresAt > Date(), let url = URL(string: entry.invitation.link) else { return }
+        UIApplication.shared.open(url, options: [:]) { [weak self] opened in
+            if !opened {
+                self?.core.status.post(.error, "앱을 열 수 없습니다. 받은 초대에서 주소를 복사해 연결하세요.")
+            }
+        }
+    }
+
+    func reopenInvitation(_ entry: AcceptedInvitations.Entry) {
+        guard core.vault.isUnlocked else { return }
+        launchInvitation(entry)
+    }
+
+    func copyInvitation(_ entry: AcceptedInvitations.Entry) {
+        guard core.vault.isUnlocked, acceptedInvitations.entries.contains(entry), entry.invitation.expiresAt > Date()
+        else { return }
+        UIPasteboard.general.setItems([[UTType.utf8PlainText.identifier: entry.invitation.link]],
+            options: [.localOnly: true, .expirationDate: entry.invitation.expiresAt])
+        core.status.post(.success, "초대 주소를 이 기기에 복사했습니다. 초대가 만료되면 복사한 주소도 지워집니다.")
+    }
+
+    func dismissInvitation(_ entry: AcceptedInvitations.Entry) {
+        acceptedInvitations.remove(entry.id)
+        expireInvitations()
     }
 
     func requestProxyAuthFromOtherDevice(reason: String) async {
@@ -716,9 +887,14 @@ final class KCSecretIOSAppModel {
 
     func handleIncomingURL(_ url: URL) {
         guard let scheme = url.scheme?.lowercased(), PairingInviteCodec.supportedSchemes.contains(scheme) else { return }
-        if let handoff = PushApprovalHandoff(url: url) {
-            sharedIdentityStore.clearPendingPushHandoff()
-            enqueuePushHandoff(handoff)
+        if let route = PushApprovalHandoff(url: url) {
+            // A custom URL is a wake-up hint. Only act on the extension's saved selection.
+            if let stored = sharedIdentityStore.consumePendingPushHandoff(),
+               route.requestID == stored.requestID, route.action == stored.action {
+                enqueuePushHandoff(stored)
+            } else if !hasPendingPushApprovalHandoff, lastHandledPushHandoffID != route.requestID {
+                handleNotificationTap()
+            }
             return
         }
         let host = url.host?.lowercased() ?? ""
@@ -1029,9 +1205,24 @@ final class KCSecretIOSAppModel {
         }
     }
 
-    func updateScenePhase(isActive: Bool) {
+    func updateScenePhase(_ phase: ScenePhase) {
+        let isActive = (phase == .active)
         isSceneActive = isActive
+        if phase == .background {
+            inBackground = true
+            acceptedInvitations.cancelAutomaticOpen()
+            // Only cancel and re-arm automatic biometric unlock after a true background round-trip,
+            // never on transient `.inactive` overlays (Face ID, Touch ID, permission alerts).
+            unlockTaskID = nil
+            unlockTask?.cancel()
+            unlockTask = nil
+            autoUnlockGate.didEnterBackground()
+            return
+        }
         guard isActive else { return }
+        inBackground = false
+        expireInvitations()
+        openAcceptedInvitationIfReady()
         if core.sync.lastCompletedAt.map({ Date().timeIntervalSince($0) >= 3 }) ?? true {
             Task { await sync(.foreground) }
         }
@@ -1043,6 +1234,7 @@ final class KCSecretIOSAppModel {
             drainPendingPushWork()
         } else {
             Task { await refreshApprovals() }
+            requestAutoUnlockIfNeeded()
         }
     }
 
@@ -1092,6 +1284,189 @@ final class KCSecretIOSAppModel {
         }
     }
 
+    func registerFIDOPasskey(rpID rawRPID: String) async throws {
+        guard let rpID = IOSPasskeyFIDOAuthenticator.normalizeRelyingPartyID(rawRPID) else {
+            throw IOSPasskeyFIDOError.invalidRelyingPartyID
+        }
+        var challengeBytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, challengeBytes.count, &challengeBytes)
+        let challenge = Data(challengeBytes)
+        let expectedChallenge = WebAuthnVerifier.base64URLEncode(challenge)
+        let expectedOrigin = "https://\(rpID)"
+
+        let passkeyDeviceID = fidoPasskeyProfile?.passkeyDeviceID ?? UUID()
+        let outcome = try await fidoAuthenticator.registerPasskey(
+            rpID: rpID,
+            challenge: challenge,
+            userName: "\(deviceName) (RemoteSudo)",
+            userID: Data(passkeyDeviceID.uuidString.utf8)
+        )
+        let descriptor = try WebAuthnVerifier.verifyRegistration(
+            attestationObject: outcome.rawAttestationObject,
+            clientDataJSON: outcome.rawClientDataJSON,
+            expectedChallenge: expectedChallenge,
+            expectedOrigin: expectedOrigin,
+            expectedRPID: rpID,
+            requireUserVerification: true,
+            label: "\(deviceName) 패스키"
+        )
+        let p256Key = try WebAuthnVerifier.extractP256PublicKey(fromCOSE: descriptor.publicKeyCOSE)
+        let profile = StoredFIDOPasskeyProfile(
+            passkeyDeviceID: passkeyDeviceID,
+            rpID: rpID,
+            credential: descriptor
+        )
+        _ = sharedIdentityStore.saveFIDORelyingPartyID(rpID)
+        _ = sharedIdentityStore.saveFIDOPasskeyProfile(profile)
+        fidoRelyingPartyID = rpID
+        fidoPasskeyProfile = profile
+
+        if cloudKitSyncEnabled {
+            let deviceDescriptor = DeviceKeyDescriptor(
+                deviceID: passkeyDeviceID,
+                deviceName: "\(deviceName) (패스키)",
+                publicKeyX963: p256Key.x963Representation
+            )
+            let relay = cloudKitRelay
+            try await Task.detached(priority: .userInitiated) {
+                try relay.publishTrustedDevice(deviceDescriptor)
+            }.value
+        }
+    }
+
+    func testFIDOPasskey() async throws {
+        guard var profile = fidoPasskeyProfile else {
+            throw IOSPasskeyFIDOError.passkeyNotRegistered
+        }
+        var challengeBytes = [UInt8](repeating: 0, count: 32)
+        _ = SecRandomCopyBytes(kSecRandomDefault, challengeBytes.count, &challengeBytes)
+        let challenge = Data(challengeBytes)
+        let outcome = try await fidoAuthenticator.assertPasskey(
+            rpID: profile.rpID,
+            challenge: challenge,
+            allowedCredentialIDs: [profile.credential.credentialID]
+        )
+        let nextSignCount = try WebAuthnVerifier.verifyAssertion(
+            credential: profile.credential,
+            authenticatorData: outcome.rawAuthenticatorData,
+            clientDataJSON: outcome.rawClientDataJSON,
+            signature: outcome.signature,
+            expectedChallenge: WebAuthnVerifier.base64URLEncode(challenge),
+            expectedOrigin: "https://\(profile.rpID)",
+            expectedRPID: profile.rpID,
+            requireUserVerification: true
+        )
+        profile.credential = PasskeyCredentialDescriptor(
+            credentialID: profile.credential.credentialID,
+            rpID: profile.credential.rpID,
+            publicKeyCOSE: profile.credential.publicKeyCOSE,
+            signCount: nextSignCount,
+            label: profile.credential.label,
+            createdAt: profile.credential.createdAt
+        )
+        _ = sharedIdentityStore.saveFIDOPasskeyProfile(profile)
+        fidoPasskeyProfile = profile
+    }
+
+    func removeFIDOPasskey() async {
+        let oldDeviceID = fidoPasskeyProfile?.passkeyDeviceID
+        _ = sharedIdentityStore.clearFIDOPasskeyProfile()
+        fidoPasskeyProfile = nil
+        if let oldDeviceID, cloudKitSyncEnabled {
+            let relay = cloudKitRelay
+            _ = try? await Task.detached(priority: .utility) {
+                try relay.deleteTrustedDevice(deviceID: oldDeviceID)
+            }.value
+        }
+    }
+
+    private func approveWithFIDOPasskey(item: InboxItem, action: RemoteApprovalAction) async throws -> ResponderCommit {
+        guard var profile = fidoPasskeyProfile ?? sharedIdentityStore.loadFIDOPasskeyProfile() else {
+            throw IOSPasskeyFIDOError.passkeyNotRegistered
+        }
+        let request = item.envelope.request
+        let digest = CanonicalRequestDigest.compute(for: request, challengeNonce: item.envelope.challengeNonce)
+        let boxes = try ApprovalResponder.sealRequestedDEKs(
+            from: vaultStore,
+            for: request,
+            action: action,
+            requestDigest: digest,
+            responderDeviceID: profile.passkeyDeviceID
+        )
+
+        let challenge = SignedRemoteApprovalResponse.webAuthnChallenge(
+            requestID: request.id,
+            deviceID: profile.passkeyDeviceID,
+            requestDigest: digest,
+            action: action,
+            challengeNonce: item.envelope.challengeNonce,
+            encryptedSecret: nil,
+            unwrappedDEKs: boxes
+        )
+        let outcome = try await fidoAuthenticator.assertPasskey(
+            rpID: profile.rpID,
+            challenge: challenge,
+            allowedCredentialIDs: [profile.credential.credentialID]
+        )
+        let nextSignCount = try WebAuthnVerifier.verifyAssertion(
+            credential: profile.credential,
+            authenticatorData: outcome.rawAuthenticatorData,
+            clientDataJSON: outcome.rawClientDataJSON,
+            signature: outcome.signature,
+            expectedChallenge: WebAuthnVerifier.base64URLEncode(challenge),
+            expectedOrigin: "https://\(profile.rpID)",
+            expectedRPID: profile.rpID,
+            requireUserVerification: true
+        )
+        profile.credential = PasskeyCredentialDescriptor(
+            credentialID: profile.credential.credentialID,
+            rpID: profile.credential.rpID,
+            publicKeyCOSE: profile.credential.publicKeyCOSE,
+            signCount: nextSignCount,
+            label: profile.credential.label,
+            createdAt: profile.credential.createdAt
+        )
+        _ = sharedIdentityStore.saveFIDOPasskeyProfile(profile)
+        fidoPasskeyProfile = profile
+
+        let assertion = WebAuthnApprovalAssertion(
+            credentialID: outcome.credentialID,
+            rpID: profile.rpID,
+            authenticatorData: outcome.rawAuthenticatorData,
+            clientDataJSON: outcome.rawClientDataJSON,
+            signatureDER: outcome.signature
+        )
+        let response = SignedRemoteApprovalResponse.createWebAuthnSigned(
+            requestID: request.id,
+            deviceID: profile.passkeyDeviceID,
+            requestDigest: digest,
+            action: action,
+            challengeNonce: item.envelope.challengeNonce,
+            encryptedSecret: nil,
+            unwrappedDEKs: boxes,
+            assertion: assertion
+        )
+        let encoder = JSONEncoder()
+        encoder.dateEncodingStrategy = .iso8601
+        let responseData = try encoder.encode(response)
+        let relay = cloudKitRelay
+        let reqID = request.id
+        try Task.checkCancellation()
+        guard request.expiresAt > Date(),
+              core.inbox.items.contains(where: { $0.envelope == item.envelope }) else {
+            throw CancellationError()
+        }
+        let result = try await Task.detached(priority: .userInitiated) {
+            let commit = try ApprovalResponder.commitSignedResponse(responseData, requestID: reqID, via: relay)
+            if commit == .committed {
+                try? relay.dismissApprovalRequest(requestID: reqID)
+            }
+            return commit
+        }.value
+        _ = await refreshApprovals(retryIfEmpty: false, fromPush: true)
+        return result
+    }
+
     private func executePushHandoff(_ handoff: PushApprovalHandoff) async {
         guard !isProcessingPushApproval else { return }
         isProcessingPushApproval = true
@@ -1111,28 +1486,65 @@ final class KCSecretIOSAppModel {
 
         _ = await refreshApprovals(retryIfEmpty: true, fromPush: true)
         guard let item = core.inbox.items.first(where: { $0.id == handoff.requestID }) else {
-            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+            await KCSecretIOSAppDelegate.removeDeliveredNotifications(
+                for: handoff.requestID,
+                remainingPendingCount: core.inbox.items.count
+            )
             pendingApprovalPromptFromPush = false
             return
         }
 
-        let requiresAppUI = handoff.action == .openApp
+        let requiresAppUI = !isSceneActive || !handoff.matches(item.envelope)
+            || handoff.action == .openApp
+            || (item.envelope.request.domain == RemoteInvitation.subject && handoff.action == .approveFIDO)
             || item.envelope.request.requiresEphemeralSecretInput
             || item.presentation.blockReason(deviceClass: approvalDeviceClass, settings: core.settings) != nil
         guard !requiresAppUI, let remoteAction = handoff.action.remoteAction else {
-            await unlock()
+            if isSceneActive { await unlock() }
+            return
+        }
+
+        if handoff.action == .approveFIDO {
+            do {
+                let result = try await approveWithFIDOPasskey(item: item, action: remoteAction)
+                sendWatchSnapshot()
+                lastHandledPushHandoffID = handoff.requestID
+                await KCSecretIOSAppDelegate.removeDeliveredNotifications(
+                    for: handoff.requestID,
+                    remainingPendingCount: core.inbox.items.count
+                )
+                pendingApprovalPromptFromPush = false
+                switch result {
+                case .committed:
+                    core.status.post(.success, "패스키(FIDO)로 승인을 완료했습니다.")
+                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                case .alreadyAnswered:
+                    core.status.post(.info, "다른 기기에서 먼저 응답했습니다.")
+                }
+            } catch is CancellationError {
+                core.status.post(.info, "요청이 종료되었거나 승인이 취소되었습니다.")
+            } catch {
+                core.status.post(.error, error.localizedDescription)
+                UINotificationFeedbackGenerator().notificationOccurred(.error)
+            }
             return
         }
 
         defer { authBox.invalidate() }
-        await core.inbox.respond(id: item.id, action: remoteAction, secret: nil)
+        let committed = await core.inbox.respond(id: item.id, action: remoteAction, secret: nil)
+        handleInvitation(item, action: remoteAction, committed: committed)
         sendWatchSnapshot()
 
         if !core.inbox.items.contains(where: { $0.id == item.id }) {
             lastHandledPushHandoffID = handoff.requestID
-            UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+            await KCSecretIOSAppDelegate.removeDeliveredNotifications(
+                for: handoff.requestID,
+                remainingPendingCount: core.inbox.items.count
+            )
             pendingApprovalPromptFromPush = false
-            UINotificationFeedbackGenerator().notificationOccurred(remoteAction == .deny ? .warning : .success)
+            if committed {
+                UINotificationFeedbackGenerator().notificationOccurred(remoteAction == .deny ? .warning : .success)
+            }
         } else {
             let updated = core.inbox.items.first(where: { $0.id == item.id }) ?? item
             if case .failed(let reason) = updated.submissionState {
@@ -1186,15 +1598,41 @@ final class KCSecretIOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotif
         KCSecretIOSAppModel.shared?.apnsRegistrationStatus = status
     }
 
+    static func removeDeliveredNotifications(for requestID: UUID?, remainingPendingCount: Int) async {
+        let center = UNUserNotificationCenter.current()
+        if remainingPendingCount == 0 {
+            center.removeAllDeliveredNotifications()
+            return
+        }
+        guard let requestID else { return }
+        let delivered = await center.deliveredNotifications()
+        let matchingIDs = delivered.compactMap { notification -> String? in
+            CloudKitPushMetadata.matchesDeliveredNotification(
+                requestIdentifier: notification.request.identifier,
+                threadIdentifier: notification.request.content.threadIdentifier,
+                userInfo: notification.request.content.userInfo,
+                targetRequestID: requestID
+            ) ? notification.request.identifier : nil
+        }
+        if !matchingIDs.isEmpty {
+            center.removeDeliveredNotifications(withIdentifiers: matchingIDs)
+        }
+    }
+
     func application(
         _ application: UIApplication,
         didReceiveRemoteNotification userInfo: [AnyHashable: Any]
     ) async -> UIBackgroundFetchResult {
-        let kind = CloudKitNotificationRouter.classify(userInfo: userInfo)
-        let isDismissal = kind == .approvalRelayChanged
-            && CKNotification(fromRemoteNotificationDictionary: userInfo)?.subscriptionID == "kc-secret-approval-dismiss-silent-v4"
+        let metadata = CloudKitNotificationRouter.parse(userInfo: userInfo)
+        let kind = metadata.kind
+        let isDismissal = metadata.isDismissal
         guard let model = KCSecretIOSAppModel.shared else {
-            if isDismissal { UNUserNotificationCenter.current().removeAllDeliveredNotifications() }
+            if isDismissal {
+                await Self.removeDeliveredNotifications(
+                    for: metadata.requestID,
+                    remainingPendingCount: metadata.requestID == nil ? 0 : 1
+                )
+            }
             return .noData
         }
         switch kind {
@@ -1203,7 +1641,10 @@ final class KCSecretIOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotif
         case .approvalRelayChanged:
             let result = await model.refreshApprovals(retryIfEmpty: !isDismissal)
             if isDismissal || (result != .failed && model.core.inbox.items.isEmpty) {
-                UNUserNotificationCenter.current().removeAllDeliveredNotifications()
+                await Self.removeDeliveredNotifications(
+                    for: metadata.requestID,
+                    remainingPendingCount: model.core.inbox.items.count
+                )
             }
             return result
         case .unknown:
@@ -1229,6 +1670,7 @@ final class KCSecretIOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotif
         withCompletionHandler completionHandler: @escaping () -> Void
     ) {
         let actionID = PushApprovalActionID(rawValue: response.actionIdentifier)
+        let metadata = CloudKitNotificationRouter.parse(userInfo: response.notification.request.content.userInfo)
         nonisolated(unsafe) let finish = completionHandler
         Task { @MainActor in
             defer { finish() }
@@ -1244,7 +1686,12 @@ final class KCSecretIOSAppDelegate: NSObject, UIApplicationDelegate, UNUserNotif
                 content.title = "RemoteSudo에서 승인 필요"
                 content.body = "백그라운드에서 Face ID를 실행할 수 없습니다. 눌러서 앱에서 승인을 완료하세요."
                 content.sound = .default
+                content.interruptionLevel = .timeSensitive
                 content.categoryIdentifier = PushApprovalNotification.categoryID
+                if let requestID = metadata.requestID {
+                    content.threadIdentifier = CloudKitPushMetadata.threadIdentifier(for: requestID)
+                    content.userInfo[CloudKitPushMetadata.userInfoRequestIDKey] = requestID.uuidString
+                }
                 let req = UNNotificationRequest(
                     identifier: "remote-sudo-bg-fallback-\(UUID().uuidString)",
                     content: content,
@@ -1268,7 +1715,7 @@ struct KCSecretIOSApp: App {
                 .task { await model.start() }
                 .onOpenURL { model.handleIncomingURL($0) }
                 .onChange(of: scenePhase, initial: true) { _, phase in
-                    model.updateScenePhase(isActive: phase == .active)
+                    model.updateScenePhase(phase)
                 }
                 .onChange(of: model.core.sync.lastCompletedAt) { _, _ in
                     model.reconcileFromLastSync()

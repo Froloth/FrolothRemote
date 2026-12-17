@@ -90,6 +90,22 @@ public actor RFBBufferedStream {
         Int32(bitPattern: try await readUInt32())
     }
 
+    /// Reads an entire 12-byte RFB FramebufferUpdate rectangle header in a single actor hop.
+    public func readRectHeader() async throws -> (x: Int, y: Int, width: Int, height: Int, encodingRaw: Int32) {
+        try await fill(12)
+        let i = readOffset
+        let x = Int((UInt16(buffer[i]) << 8) | UInt16(buffer[i + 1]))
+        let y = Int((UInt16(buffer[i + 2]) << 8) | UInt16(buffer[i + 3]))
+        let width = Int((UInt16(buffer[i + 4]) << 8) | UInt16(buffer[i + 5]))
+        let height = Int((UInt16(buffer[i + 6]) << 8) | UInt16(buffer[i + 7]))
+        let encU32 = (UInt32(buffer[i + 8]) << 24)
+            | (UInt32(buffer[i + 9]) << 16)
+            | (UInt32(buffer[i + 10]) << 8)
+            | UInt32(buffer[i + 11])
+        consume(12)
+        return (x, y, width, height, Int32(bitPattern: encU32))
+    }
+
     public func readRFBString() async throws -> String {
         let length = Int(try await readUInt32())
         guard length >= 0, length <= 16 * 1024 * 1024 else {
@@ -108,7 +124,7 @@ public actor RFBBufferedStream {
                 throw RFBError.connectionClosed
             }
             compactIfNeeded()
-            let chunkSize = max(65_536, count - (buffer.count - readOffset))
+            let chunkSize = max(262_144, count - (buffer.count - readOffset))
             let chunk = try await transport.readChunk(maxBytes: chunkSize)
             if chunk.isEmpty {
                 throw RFBError.unexpectedEOF
@@ -124,7 +140,7 @@ public actor RFBBufferedStream {
         if readOffset == buffer.count {
             buffer.removeAll(keepingCapacity: true)
             readOffset = 0
-        } else if readOffset > 65_536 {
+        } else if readOffset > 262_144 {
             compactIfNeeded()
         }
     }
@@ -144,7 +160,7 @@ public actor RFBBufferedStream {
                 throw RFBError.connectionClosed
             }
             let needed = count - result.count
-            let chunk = try await transport.readChunk(maxBytes: max(65_536, needed))
+            let chunk = try await transport.readChunk(maxBytes: max(262_144, needed))
             if chunk.isEmpty {
                 throw RFBError.unexpectedEOF
             }

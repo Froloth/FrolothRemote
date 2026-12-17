@@ -95,6 +95,7 @@ final class KCSecretMacAppModel: ObservableObject {
             _ = try await listener.start(port: DisplayControl.port)
             guard displayListener === listener else { return }
             displayControlEnabled = true
+            swiftailProvider.setDisplayControlForwarding(enabled: true)
         } catch {
             stopDisplayControl()
             setBanner(.error, "해상도 변경 요청을 받을 수 없습니다. 포트 \(DisplayControl.port)을 확인하세요.")
@@ -114,11 +115,14 @@ final class KCSecretMacAppModel: ObservableObject {
 
     private func stopDisplayControl() {
         displayControlEnabled = false
+        swiftailProvider.setDisplayControlForwarding(enabled: false)
         displayListener?.stop()
         displayListener = nil
         displayControl.stop()
     }
 
+    private var pendingOpenSwiftailLogin = false
+    private var waitingForSwiftailURLDifferentFrom: URL?
     private var pairingListener: PairingKeyListener?
     private var pairingExpiryTask: Task<Void, Never>?
     private let localHostName: String
@@ -158,7 +162,9 @@ final class KCSecretMacAppModel: ObservableObject {
         let migratingStore = MigratingSecretStore.withDefaultLegacyFallback(primary: vault)
         let auditLog = AuditLogStore()
         let localAuth = SystemLocalAuthenticator()
-        let swiftail = SwiftailTransportProvider()
+        let swiftail = SwiftailTransportProvider(
+            configuration: SwiftailTransportConfiguration(hostname: "remotesudo-mac")
+        )
         let deviceStore = DeviceKeyStore()
         let bridgeStore = LoginKeychainBridgeStore(
             allowlistFileURL: LoginKeychainBridgeStore.defaultAllowlistURL(),
@@ -302,6 +308,25 @@ final class KCSecretMacAppModel: ObservableObject {
             },
             onLeaseDidMutate: {
                 Task { @MainActor in modelBox.object?.refreshLeases() }
+            },
+            enableStudioPairing: { pin in
+                // Socket requests run on a worker. Return success only after the normal settings store has the pin.
+                DispatchQueue.main.sync {
+                    guard let model = modelBox.object else { return false }
+                    let previous = model.core.settings
+                    guard previous.allowRemoteIOSUnlock,
+                          previous.designStudioApproverPin == nil || previous.designStudioApproverPin == pin else { return false }
+                    var next = previous
+                    next.allowDesignStudioPairingApprovals = true
+                    next.designStudioApproverPin = pin
+                    model.applySettings(next)
+                    guard settingsStore.load() == next else {
+                        model.applySettings(previous)
+                        return false
+                    }
+                    model.setBanner(.success, "Design Studio 페어링 요청은 방금 승인한 기기에서만 확인할 수 있습니다.")
+                    return true
+                }
             }
         )
         self.daemonService = daemon
@@ -327,7 +352,21 @@ final class KCSecretMacAppModel: ObservableObject {
                 guard let self else { return }
                 let previous = self.swiftailSnapshot
                 self.swiftailSnapshot = snapshot
-                if previous.state != snapshot.state || previous.fqdn != snapshot.fqdn {
+                if snapshot.state == .needsLogin, let url = snapshot.loginURL {
+                    if self.pendingOpenSwiftailLogin, url != self.waitingForSwiftailURLDifferentFrom {
+                        self.pendingOpenSwiftailLogin = false
+                        self.waitingForSwiftailURLDifferentFrom = nil
+                        NSWorkspace.shared.open(url)
+                    }
+                } else if snapshot.state != .starting {
+                    self.pendingOpenSwiftailLogin = false
+                    self.waitingForSwiftailURLDifferentFrom = nil
+                }
+                if previous.state != snapshot.state
+                    || previous.fqdn != snapshot.fqdn
+                    || previous.addresses != snapshot.addresses
+                    || previous.tailnetLockSigningCommand != snapshot.tailnetLockSigningCommand
+                {
                     await self.refreshLocalRemoteEndpoint()
                 }
             }
@@ -337,6 +376,13 @@ final class KCSecretMacAppModel: ObservableObject {
 
         startIPCServer()
         refresh()
+        // Auto-start Swiftail only after this Mac has completed Tailscale registration once;
+        // otherwise wait until the user clicks "Swiftail 로그인" so the AuthURL is always fresh.
+        if swiftail.hasRegisteredIdentity,
+           UserDefaults.standard.object(forKey: "remotesudo.mac.swiftail.autoStart") as? Bool ?? true
+        {
+            try? swiftail.start()
+        }
         Task { [weak self] in await self?.refreshLocalRemoteEndpoint() }
         observeCore()
         if loadedSettings.cloudKitSyncEnabled {
@@ -823,6 +869,39 @@ final class KCSecretMacAppModel: ObservableObject {
 
     // MARK: - Settings (core.settings is the single source)
 
+    /// The local toggle still requires this Mac's Touch ID or login password. Turning off also clears any remote pin.
+    var designStudioPairingApprovalsBinding: Binding<Bool> {
+        Binding(
+            get: { self.core.settings.allowDesignStudioPairingApprovals },
+            set: { newValue in
+                guard newValue else {
+                    var next = self.core.settings
+                    next.allowDesignStudioPairingApprovals = false
+                    next.designStudioApproverPin = nil
+                    self.applySettings(next)
+                    self.setBanner(.info, "Design Studio 페어링 승인 요청을 받지 않습니다.")
+                    return
+                }
+                let authenticator = self.daemonService.localAuthenticator
+                Task.detached {
+                    let passed = (try? authenticator.authenticate(
+                        reason: "Design Studio 페어링 승인 요청을 받으려면 인증하세요."
+                    )) != nil
+                    await MainActor.run {
+                        guard passed else {
+                            self.setBanner(.error, "인증하지 않아 Design Studio 페어링 승인 요청을 켜지 않았습니다.")
+                            return
+                        }
+                        var next = self.core.settings
+                        next.allowDesignStudioPairingApprovals = true
+                        self.applySettings(next)
+                        self.setBanner(.success, "Design Studio 페어링 승인 요청을 받습니다. Design Studio에서 고른 iPhone 한 대만 승인할 수 있습니다.")
+                    }
+                }
+            }
+        )
+    }
+
     func settingBinding(_ keyPath: WritableKeyPath<DeviceSettings, Bool>) -> Binding<Bool> {
         Binding(
             get: { self.core.settings[keyPath: keyPath] },
@@ -1053,9 +1132,10 @@ final class KCSecretMacAppModel: ObservableObject {
         isRefreshingLocalRemoteEndpoint = true
         defer { isRefreshingLocalRemoteEndpoint = false }
 
+        let swiftailIPs = swiftailSnapshot.addresses
         let fqdn = swiftailSnapshot.fqdn
         let inspected = await Task.detached(priority: .utility) {
-            MacRemoteEndpointInspector.inspect(swiftailFQDN: fqdn)
+            MacRemoteEndpointInspector.inspect(swiftailIPs: swiftailIPs, swiftailFQDN: fqdn)
         }.value
 
         let previous = remoteEndpointCache.current
@@ -1089,17 +1169,83 @@ final class KCSecretMacAppModel: ObservableObject {
 
     // MARK: - Swiftail / manual pairing
 
-    func toggleSwiftail() {
+    var hasRegisteredSwiftailIdentity: Bool {
+        swiftailProvider.hasRegisteredIdentity
+    }
+
+    func beginSwiftailLogin(forceRefresh: Bool = false) {
+        UserDefaults.standard.set(true, forKey: "remotesudo.mac.swiftail.autoStart")
         if swiftailSnapshot.state == .stopped || swiftailSnapshot.state == .failed {
+            pendingOpenSwiftailLogin = true
+            waitingForSwiftailURLDifferentFrom = nil
             do {
                 try swiftailProvider.start()
-                setBanner(.info, "원격 연결을 시작하고 있습니다...")
+                setBanner(.info, "새 Swiftail 로그인 링크를 요청하는 중입니다…")
             } catch {
-                setBanner(.error, "원격 연결을 시작하지 못했습니다: \(error.localizedDescription)")
+                pendingOpenSwiftailLogin = false
+                setBanner(.error, "내장 Swiftail을 시작하지 못했습니다: \(error.localizedDescription)")
+            }
+            return
+        }
+        if swiftailSnapshot.state == .needsLogin, let url = swiftailSnapshot.loginURL {
+            if forceRefresh || swiftailSnapshot.isLoginURLStale() {
+                pendingOpenSwiftailLogin = true
+                waitingForSwiftailURLDifferentFrom = url
+                swiftailProvider.requestFreshLogin()
+                setBanner(.info, "새 Swiftail 로그인 링크를 받아 브라우저를 여는 중입니다…")
+            } else {
+                pendingOpenSwiftailLogin = false
+                waitingForSwiftailURLDifferentFrom = nil
+                NSWorkspace.shared.open(url)
+            }
+            return
+        }
+        pendingOpenSwiftailLogin = true
+        waitingForSwiftailURLDifferentFrom = nil
+    }
+
+    func resetSwiftailAndLogin() {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.swiftailProvider.resetIdentity()
+                self.pendingOpenSwiftailLogin = true
+                self.waitingForSwiftailURLDifferentFrom = nil
+                try self.swiftailProvider.start()
+                self.setBanner(.info, "Swiftail 기기 등록 정보를 초기화하고 새 로그인 링크를 요청합니다…")
+            } catch {
+                self.pendingOpenSwiftailLogin = false
+                self.setBanner(.error, "Swiftail 기기 정보를 초기화하지 못했습니다: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func toggleSwiftail() {
+        if swiftailSnapshot.state == .stopped || swiftailSnapshot.state == .failed {
+            UserDefaults.standard.set(true, forKey: "remotesudo.mac.swiftail.autoStart")
+            do {
+                try swiftailProvider.start()
+                setBanner(.info, "내장 Swiftail 원격 네트워크를 시작하고 있습니다...")
+            } catch {
+                setBanner(.error, "내장 Swiftail을 시작하지 못했습니다: \(error.localizedDescription)")
             }
         } else {
+            UserDefaults.standard.set(false, forKey: "remotesudo.mac.swiftail.autoStart")
             swiftailProvider.stop()
-            setBanner(.info, "원격 연결을 중지했습니다.")
+            setBanner(.info, "내장 Swiftail 원격 네트워크를 중지했습니다.")
+        }
+    }
+
+    func resetSwiftailTailnetLock() {
+        Task { [weak self] in
+            guard let self else { return }
+            do {
+                try await self.swiftailProvider.resetTailnetLockState()
+                try self.swiftailProvider.start()
+                self.setBanner(.info, "Tailnet Lock 상태를 초기화하고 Swiftail을 다시 시작했습니다.")
+            } catch {
+                self.setBanner(.error, "Tailnet Lock 상태를 초기화하지 못했습니다: \(error.localizedDescription)")
+            }
         }
     }
 

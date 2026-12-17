@@ -146,7 +146,10 @@ struct MenuBarPopoverView: View {
     private var remoteControlPill: (title: String, icon: String, tone: RemoteSudoStatusTone) {
         guard let endpoint = model.localRemoteEndpoint else { return ("확인 중", "hourglass", .neutral) }
         if endpoint.screenSharingEnabled == false { return ("화면 공유 꺼짐", "exclamationmark.triangle.fill", .warning) }
-        if endpoint.tailscaleIPs.isEmpty && endpoint.magicDNSName == nil { return ("Tailscale 대기", "network.slash", .warning) }
+        if model.swiftailSnapshot.state == .needsLogin { return ("Swiftail 로그인", "person.badge.key", .warning) }
+        if model.swiftailSnapshot.isTailnetLockBlocked { return ("서명 필요", "lock.shield", .warning) }
+        if endpoint.tailscaleIPs.isEmpty && endpoint.magicDNSName == nil { return ("Swiftail 대기", "network.slash", .warning) }
+        if model.swiftailSnapshot.state == .running { return ("Swiftail 활성", "checkmark.seal.fill", .success) }
         return ("화면 공유 활성", "checkmark.seal.fill", .success)
     }
 
@@ -174,6 +177,24 @@ struct MenuBarPopoverView: View {
                 Button("시스템 설정 열기") { model.openScreenSharingSettings() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
+            } else if model.swiftailSnapshot.state == .needsLogin {
+                Button("재로그인") { model.beginSwiftailLogin(forceRefresh: true) }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            } else if model.swiftailSnapshot.state == .failed || model.swiftailSnapshot.state == .needsMachineAuth {
+                Button("재등록") { model.resetSwiftailAndLogin() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            } else if model.swiftailSnapshot.state == .stopped && !model.hasRegisteredSwiftailIdentity {
+                Button("로그인") { model.beginSwiftailLogin() }
+                    .buttonStyle(.borderedProminent)
+                    .controlSize(.small)
+            } else if let signCmd = model.swiftailSnapshot.tailnetLockSigningCommand {
+                Button("서명 복사") {
+                    model.copyEndpointValue(signCmd, label: "Tailnet Lock 서명 명령")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             } else {
                 Button {
                     openWindowTab(MacWindowSection.devicesAndSettings.rawValue)

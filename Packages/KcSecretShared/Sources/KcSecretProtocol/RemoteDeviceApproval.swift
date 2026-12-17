@@ -11,7 +11,33 @@ public enum RemoteApprovalAction: String, Codable, Equatable, Sendable {
     case submitSecret = "submit_secret"
 }
 
-/// Cryptographically signed response produced by a paired Apple device's P-256 hardware key.
+/// WebAuthn / FIDO2 assertion proof attached to a `.webPasskey` remote approval response.
+/// The WebAuthn challenge is `Base64URL(SHA256(SignedRemoteApprovalResponse.canonicalTranscript(...)))`,
+/// binding the hardware passkey / security key signature to the full WYSIWYS approval payload.
+public struct WebAuthnApprovalAssertion: Codable, Equatable, Sendable {
+    public let credentialID: Data
+    public let rpID: String
+    public let authenticatorData: Data
+    public let clientDataJSON: Data
+    public let signatureDER: Data
+
+    public init(
+        credentialID: Data,
+        rpID: String,
+        authenticatorData: Data,
+        clientDataJSON: Data,
+        signatureDER: Data
+    ) {
+        self.credentialID = credentialID
+        self.rpID = rpID
+        self.authenticatorData = authenticatorData
+        self.clientDataJSON = clientDataJSON
+        self.signatureDER = signatureDER
+    }
+}
+
+/// Cryptographically signed response produced by a paired Apple device's P-256 hardware key
+/// or a registered FIDO2 / WebAuthn passkey.
 public struct SignedRemoteApprovalResponse: Codable, Equatable, Sendable {
     public let requestID: UUID
     public let deviceID: UUID
@@ -23,6 +49,7 @@ public struct SignedRemoteApprovalResponse: Codable, Equatable, Sendable {
     public let unwrappedDEKs: [HPKEDEKBox]?
     public let issuedAt: Date
     public let signatureDER: Data
+    public let webAuthnAssertion: WebAuthnApprovalAssertion?
 
     enum CodingKeys: String, CodingKey {
         case requestID
@@ -35,6 +62,7 @@ public struct SignedRemoteApprovalResponse: Codable, Equatable, Sendable {
         case unwrappedDEKs
         case issuedAt
         case signatureDER
+        case webAuthnAssertion
     }
 
     public init(
@@ -47,7 +75,8 @@ public struct SignedRemoteApprovalResponse: Codable, Equatable, Sendable {
         encryptedSecret: E2EESealedBox? = nil,
         unwrappedDEKs: [HPKEDEKBox]? = nil,
         issuedAt: Date = Date(),
-        signatureDER: Data
+        signatureDER: Data,
+        webAuthnAssertion: WebAuthnApprovalAssertion? = nil
     ) {
         self.requestID = requestID
         self.deviceID = deviceID
@@ -59,6 +88,7 @@ public struct SignedRemoteApprovalResponse: Codable, Equatable, Sendable {
         self.unwrappedDEKs = unwrappedDEKs
         self.issuedAt = issuedAt
         self.signatureDER = signatureDER
+        self.webAuthnAssertion = webAuthnAssertion
     }
 
     public init(from decoder: Decoder) throws {
@@ -73,6 +103,7 @@ public struct SignedRemoteApprovalResponse: Codable, Equatable, Sendable {
         self.unwrappedDEKs = try c.decodeIfPresent([HPKEDEKBox].self, forKey: .unwrappedDEKs)
         self.issuedAt = try c.decode(Date.self, forKey: .issuedAt)
         self.signatureDER = try c.decode(Data.self, forKey: .signatureDER)
+        self.webAuthnAssertion = try c.decodeIfPresent(WebAuthnApprovalAssertion.self, forKey: .webAuthnAssertion)
     }
 
     /// Canonical signing transcript binding full WYSIWYS `requestDigest`, device identity, class,
@@ -112,6 +143,54 @@ public struct SignedRemoteApprovalResponse: Codable, Equatable, Sendable {
             }
         }
         return data
+    }
+
+    public static func webAuthnChallenge(
+        requestID: UUID,
+        deviceID: UUID,
+        requestDigest: Data?,
+        action: RemoteApprovalAction,
+        challengeNonce: Data,
+        encryptedSecret: E2EESealedBox? = nil,
+        unwrappedDEKs: [HPKEDEKBox]? = nil
+    ) -> Data {
+        let transcript = canonicalTranscript(
+            requestID: requestID,
+            deviceID: deviceID,
+            deviceClass: .webPasskey,
+            requestDigest: requestDigest,
+            action: action,
+            challengeNonce: challengeNonce,
+            encryptedSecret: encryptedSecret,
+            unwrappedDEKs: unwrappedDEKs
+        )
+        return Data(SHA256.hash(data: transcript))
+    }
+
+    public static func createWebAuthnSigned(
+        requestID: UUID,
+        deviceID: UUID,
+        requestDigest: Data? = nil,
+        action: RemoteApprovalAction,
+        challengeNonce: Data,
+        encryptedSecret: E2EESealedBox? = nil,
+        unwrappedDEKs: [HPKEDEKBox]? = nil,
+        assertion: WebAuthnApprovalAssertion,
+        issuedAt: Date = Date()
+    ) -> SignedRemoteApprovalResponse {
+        SignedRemoteApprovalResponse(
+            requestID: requestID,
+            deviceID: deviceID,
+            deviceClass: .webPasskey,
+            requestDigest: requestDigest,
+            action: action,
+            challengeNonce: challengeNonce,
+            encryptedSecret: encryptedSecret,
+            unwrappedDEKs: unwrappedDEKs,
+            issuedAt: issuedAt,
+            signatureDER: assertion.signatureDER,
+            webAuthnAssertion: assertion
+        )
     }
 
     public static func createSigned(
@@ -286,12 +365,35 @@ public enum RemoteApprovalVerifier {
             encryptedSecret: response.encryptedSecret,
             unwrappedDEKs: response.unwrappedDEKs
         )
-        guard SoftwareDeviceKeyProvider.verify(
-            signatureDER: response.signatureDER,
-            for: transcript,
-            publicKeyX963: pairedDevice.publicKeyX963
-        ) else {
-            throw RemoteApprovalVerificationError.invalidSignature
+        if let assertion = response.webAuthnAssertion {
+            guard response.deviceClass == .webPasskey else {
+                throw RemoteApprovalVerificationError.invalidSignature
+            }
+            let expectedChallenge = WebAuthnVerifier.base64URLEncode(Data(SHA256.hash(data: transcript)))
+            let expectedOrigin = "https://\(assertion.rpID)"
+            do {
+                _ = try WebAuthnVerifier.verifyAssertion(
+                    publicKeyX963: pairedDevice.publicKeyX963,
+                    storedSignCount: 0,
+                    authenticatorData: assertion.authenticatorData,
+                    clientDataJSON: assertion.clientDataJSON,
+                    signature: assertion.signatureDER,
+                    expectedChallenge: expectedChallenge,
+                    expectedOrigin: expectedOrigin,
+                    expectedRPID: assertion.rpID,
+                    requireUserVerification: true
+                )
+            } catch {
+                throw RemoteApprovalVerificationError.invalidSignature
+            }
+        } else {
+            guard SoftwareDeviceKeyProvider.verify(
+                signatureDER: response.signatureDER,
+                for: transcript,
+                publicKeyX963: pairedDevice.publicKeyX963
+            ) else {
+                throw RemoteApprovalVerificationError.invalidSignature
+            }
         }
 
         let authMethod: ApprovalAuthMethod

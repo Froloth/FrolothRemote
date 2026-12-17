@@ -384,4 +384,72 @@ struct RFBFastPathRegressionTests {
             }
         }
     }
+
+    // MARK: - RGB565 fast paths (Raw vImage + ZRLE)
+
+    @Test("Raw RGB565 vImage and ZRLE RGB565 fast paths match exact channel mapping")
+    func rgb565FastPathsExactMatch() throws {
+        // Pure red (0xF800), pure green (0x07E0), pure blue (0x001F), white (0xFFFF),
+        // black (0x0000), and a mid-tone (r=16, g=32, b=15 -> 0x840F).
+        let samples: [(UInt16, (b: UInt8, g: UInt8, r: UInt8, a: UInt8))] = [
+            (0xF800, (0, 0, 255, 255)),
+            (0x07E0, (0, 255, 0, 255)),
+            (0x001F, (255, 0, 0, 255)),
+            (0xFFFF, (255, 255, 255, 255)),
+            (0x0000, (0, 0, 0, 255)),
+            (0x840F, (123, 130, 132, 255)),
+        ]
+
+        var rawBytes = [UInt8]()
+        rawBytes.reserveCapacity(samples.count * 2)
+        for (px, _) in samples {
+            rawBytes.append(UInt8(px & 0xFF))
+            rawBytes.append(UInt8(px >> 8))
+        }
+
+        let rect = RFBRect(x: 0, y: 0, width: samples.count, height: 1)
+
+        // 1. Raw RGB565 via vImageConvert_RGB565toBGRA8888
+        let rawFB = RFBFramebuffer(width: samples.count, height: 1)
+        try rawFB.applyRaw(rect: rect, data: Data(rawBytes), pixelFormat: .rgb565)
+
+        // 2. ZRLE raw tile (subencoding 0) via isFastRGB565
+        var zrleRawPayload = Data([0])
+        zrleRawPayload.append(contentsOf: rawBytes)
+        let zrleFB = RFBFramebuffer(width: samples.count, height: 1)
+        try zrleFB.applyZRLE(rect: rect, uncompressedData: zrleRawPayload, pixelFormat: .rgb565)
+
+        // 3. ZRLE solid tile (subencoding 1) via readCPixel isFastRGB565
+        let solidFB = RFBFramebuffer(width: 2, height: 2)
+        let solidPayload = Data([1, 0x0F, 0x84]) // 0x840F little-endian
+        try solidFB.applyZRLE(rect: RFBRect(x: 0, y: 0, width: 2, height: 2), uncompressedData: solidPayload, pixelFormat: .rgb565)
+
+        for (x, (_, expected)) in samples.enumerated() {
+            let fromRaw = try #require(rawFB.pixel(x: x, y: 0))
+            let fromZRLE = try #require(zrleFB.pixel(x: x, y: 0))
+            #expect(fromRaw == expected, "Raw RGB565 mismatch at x=\(x)")
+            #expect(fromZRLE == expected, "ZRLE RGB565 mismatch at x=\(x)")
+            #expect(fromRaw == fromZRLE, "Raw vs ZRLE RGB565 mismatch at x=\(x)")
+        }
+        let solidPixel = try #require(solidFB.pixel(x: 1, y: 1))
+        #expect(solidPixel == (123, 130, 132, 255))
+    }
+
+    @Test("RFBBufferedStream.readRectHeader decodes all 12 bytes in one call")
+    func bufferedStreamReadRectHeader() async throws {
+        var bytes = Data()
+        bytes.appendBigEndian(UInt16(120))
+        bytes.appendBigEndian(UInt16(340))
+        bytes.appendBigEndian(UInt16(1280))
+        bytes.appendBigEndian(UInt16(720))
+        bytes.appendBigEndian(RFBEncoding.zrle.rawValue)
+
+        let stream = RFBBufferedStream(transport: ChunkedBenchTransport(source: bytes, chunkSize: 5))
+        let hdr = try await stream.readRectHeader()
+        #expect(hdr.x == 120)
+        #expect(hdr.y == 340)
+        #expect(hdr.width == 1280)
+        #expect(hdr.height == 720)
+        #expect(hdr.encodingRaw == RFBEncoding.zrle.rawValue)
+    }
 }

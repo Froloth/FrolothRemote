@@ -91,6 +91,13 @@ public final class AppRunner {
         do {
             command = try CLIParser.parse(arguments)
         } catch let error as CLIParseError {
+            if arguments.starts(with: ["auth", "invite"]), arguments.contains("--json") {
+                output.writeStdout(Self.encodeJSONLine(["ok": false, "delivered": false, "error": "invalid_usage"]))
+                return AgentExitCode.invalidUsage.rawValue
+            }
+            if arguments.starts(with: ["auth", "request"]), arguments.contains("--json") {
+                return remoteAuthFailure(.invalid, json: true)
+            }
             output.writeStderr("Error: \(error.description)")
             return error.exitCode
         } catch {
@@ -186,6 +193,34 @@ public final class AppRunner {
                 username: username
             )
 
+        case let .sendPairingInvite(provider, json):
+            do {
+                guard let daemonClient else { throw RemoteAuthBroker.Failure.unavailable }
+                let status = try RemotePairingHandoff.send(provider: provider, client: daemonClient)
+                output.writeStdout(json ? Self.encodeJSONLine(status) : "RemoteSudo delivered the pairing invitation. Access still requires approval.")
+                return AgentExitCode.ok.rawValue
+            } catch {
+                if json {
+                    output.writeStdout(Self.encodeJSONLine(["ok": false, "delivered": false, "error": "delivery_failed"]))
+                } else {
+                    output.writeStderr("Error: Could not send the pairing invitation.")
+                }
+                return AgentExitCode.generalError.rawValue
+            }
+
+        case let .requestRemoteAuth(intent, json):
+            return requestRemoteAuth(intent, json: json)
+
+        case let .pairQRFromStdin(service, label, comparisonCode, ttl, json):
+            do {
+                let digest = try RemotePairingInput.digestFromStandardInput()
+                let intent = try RemoteAuthIntent(method: "pair_qr", service: service, action: label,
+                                                  challengeSHA256: digest, comparisonCode: comparisonCode, ttlSeconds: ttl)
+                return requestRemoteAuth(intent, json: json)
+            } catch {
+                return remoteAuthFailure(.invalid, json: json)
+            }
+
         case let .auth(action):
             return try handleAuth(action)
 
@@ -247,6 +282,9 @@ public final class AppRunner {
                 output: output,
                 environment: environment
             ).run(sub)
+
+        case let .swiftail(sub):
+            return SwiftailCommandHandler(output: output).run(sub)
 
         case let .webLogin(cmd):
             return try handleWebLogin(cmd)
@@ -387,6 +425,28 @@ public final class AppRunner {
             "Saved \(keyName) to macOS Keychain (\(masked), \(byteCount) bytes\(policySuffix))."
         )
         return 0
+    }
+
+    private func requestRemoteAuth(_ intent: RemoteAuthIntent, json: Bool) -> Int32 {
+        guard let daemonClient else { return remoteAuthFailure(.unavailable, json: json) }
+        do {
+            let result = try RemoteAuthBroker.request(intent, client: daemonClient)
+            output.writeStdout(json ? Self.encodeJSONLine(result) : "Remote approval confirmed and consumed.")
+            return AgentExitCode.ok.rawValue
+        } catch {
+            return remoteAuthFailure(error as? RemoteAuthBroker.Failure ?? .unverified, json: json)
+        }
+    }
+
+    private func remoteAuthFailure(_ failure: RemoteAuthBroker.Failure, json: Bool) -> Int32 {
+        if json {
+            output.writeStdout(Self.encodeJSONLine([
+                "ok": false, "approved": false, "error": failure.rawValue, "message": failure.message,
+            ]))
+        } else {
+            output.writeStderr("Error: " + failure.message)
+        }
+        return failure.exitCode.rawValue
     }
 
     private func handleAuth(_ action: AuthAction) throws -> Int32 {
@@ -2089,6 +2149,10 @@ public final class AppRunner {
                 "binaries": ["remote-sudo", "kc-secret"],
                 "compatibility": "remote-sudo and kc-secret share one command set; kc-secret remains fully compatible (legacy Keychain services are read and migrated transparently).",
                 "mcp_remote_tools": ["list_remote_hosts", "probe_remote_host"],
+                "mcp_auth_tools": [
+                    "request_remote_auth": "Approve and consume one action using the SHA-256 of a fresh challenge. No raw QR data.",
+                    "send_remote_pairing_invite": "Only on explicit request, send a registered provider's invitation through RemoteSudo. This grants no access.",
+                ],
                 "exit_codes": [
                     "0": "ok",
                     "1": "general_error",
@@ -2116,6 +2180,8 @@ public final class AppRunner {
         output.writeStdout("  5. Execute:   kc-secret run -k <KEY> -- <COMMAND>  (or --standalone-local)")
         output.writeStdout("  6. Drop/Brg:  kc-secret drop create <KEY>  |  kc-secret bridge list")
         output.writeStdout("  7. Remote:    remote-sudo remote status|probe <HOST>|hosts list|add|remove  (passwords never accepted as args)")
+        output.writeStdout("  8. Approval  remote-sudo auth request --help  |  MCP request_remote_auth accepts only a challenge digest.")
+        output.writeStdout("  9. Invite    remote-sudo auth invite --provider <NAME> only on explicit user request. Delivery grants no access.")
         output.writeStdout("  Exit codes:   0=ok 2=usage 3=missing 4=expired 5=denied 6=timeout 7=auth_unavailable 8=daemon_unavailable")
         output.writeStdout("  Full skill:   skills/kc-secret/SKILL.md")
         return 0

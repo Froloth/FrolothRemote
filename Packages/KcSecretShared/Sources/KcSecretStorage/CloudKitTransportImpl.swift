@@ -183,6 +183,57 @@ public final class InMemoryCloudKitTransport: CloudKitApprovalRelayTransport, @u
     }
 }
 
+public enum RelayZoneRetentionPolicy {
+    public static let relayRecordTypes: Set<String> = [
+        "ApprovalRelayRequest",
+        "ApprovalRelayResponse",
+        "ApprovalRelayDismissal",
+    ]
+    public static let defaultTTL: TimeInterval = 24 * 60 * 60
+    public static let pruneThrottleInterval: TimeInterval = 60 * 60
+
+    public static func isExpired(
+        recordType: String,
+        timestamp: Date?,
+        now: Date = Date(),
+        ttl: TimeInterval = defaultTTL
+    ) -> Bool {
+        guard relayRecordTypes.contains(recordType), let timestamp else { return false }
+        return now.timeIntervalSince(timestamp) > ttl
+    }
+
+    public static func shouldPrune(
+        lastPrunedAt: Date?,
+        now: Date = Date(),
+        minInterval: TimeInterval = pruneThrottleInterval
+    ) -> Bool {
+        guard let lastPrunedAt else { return true }
+        return now.timeIntervalSince(lastPrunedAt) >= minInterval
+    }
+}
+
+public struct RelayZoneDeltaState<Key: Hashable & Sendable, Value: Sendable>: Sendable {
+    public private(set) var records: [Key: Value] = [:]
+    public private(set) var hasChangeToken: Bool = false
+
+    public init() {}
+
+    public mutating func apply(changed: [Key: Value], deleted: Set<Key>, hasChangeToken: Bool) {
+        for key in deleted {
+            records.removeValue(forKey: key)
+        }
+        for (key, value) in changed {
+            records[key] = value
+        }
+        self.hasChangeToken = hasChangeToken
+    }
+
+    public mutating func reset() {
+        records.removeAll()
+        hasChangeToken = false
+    }
+}
+
 #if canImport(CloudKit)
 /// Production CloudKit Private Database transport using atomic custom zones (`VaultZone`, `ApprovalRelayZone`)
 /// and `.ifServerRecordUnchanged` CAS saves for multi-device sync & Any-One-Device-Wins relay.
@@ -206,8 +257,13 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
     public let containerIdentifier: String
     private let lock = NSLock()
     private let zoneSetupLock = NSLock()
+    private let relayCacheLock = NSLock()
+    private let pruneQueue = DispatchQueue(label: "io.kc-secret.cloudkit.relay-prune", qos: .utility)
     private var _database: CKDatabase?
     private var ensuredZones = false
+    private var relayZoneChangeToken: CKServerChangeToken?
+    private var relayRecordsByID: [CKRecord.ID: CKRecord] = [:]
+    private var lastRelayPruneAt: Date?
 
     private var database: CKDatabase {
         lock.lock()
@@ -290,21 +346,32 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
 
     public func publishApprovalRequest(_ payloadData: Data, requestID: UUID) throws {
         try ensureZonesIfNeeded()
+        let summary = ApprovalPushSummaryBuilder.nonSecretSummary(from: payloadData)
         let recID = CKRecord.ID(recordName: "req-\(requestID.uuidString)", zoneID: Self.relayZoneID)
         let record = CKRecord(recordType: "ApprovalRelayRequest", recordID: recID)
         record["payload"] = payloadData as NSData
         record["requestID"] = requestID.uuidString as NSString
+        record["summary"] = summary as NSString
         record["dismissed"] = 0 as NSNumber
         record["createdAt"] = Date() as NSDate
-        try modifyRecordsCAS([record], savePolicy: .ifServerRecordUnchanged)
+        do {
+            try modifyRecordsCAS([record], savePolicy: .ifServerRecordUnchanged, rethrowSchemaError: true)
+        } catch let ckErr as CKError where Self.isSchemaOrArgumentError(ckErr) {
+            let fallback = CKRecord(recordType: "ApprovalRelayRequest", recordID: recID)
+            fallback["payload"] = payloadData as NSData
+            fallback["requestID"] = requestID.uuidString as NSString
+            fallback["dismissed"] = 0 as NSNumber
+            fallback["createdAt"] = Date() as NSDate
+            try modifyRecordsCAS([fallback], savePolicy: .ifServerRecordUnchanged)
+        }
     }
 
     public func fetchPendingApprovalRequests(since: Date?) throws -> [Data] {
         try ensureZonesIfNeeded()
-        let records = try fetchZoneRecords(
-            zoneID: Self.relayZoneID,
-            recordTypes: ["ApprovalRelayRequest", "ApprovalRelayResponse", "ApprovalRelayDismissal"]
+        let records = try fetchRelayZoneRecordsDelta(
+            recordTypes: RelayZoneRetentionPolicy.relayRecordTypes
         )
+        scheduleRelayCleanupIfNeeded(records: records)
         var resolvedRequestIDs: Set<String> = []
         for rec in records {
             if rec.recordType == "ApprovalRelayResponse" || rec.recordType == "ApprovalRelayDismissal" {
@@ -380,19 +447,104 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
         try ensureZonesIfNeeded()
 
         // Best-effort cleanup of legacy v3 zone-wide subscription so TrustedDeviceKey updates don't fire duplicate pushes.
-        let cleanupOp = CKModifySubscriptionsOperation(
-            subscriptionsToSave: nil,
-            subscriptionIDsToDelete: ["kc-secret-approval-relay-zone-v3"]
+        _ = try? modifySubscriptions(
+            toSave: nil,
+            toDelete: [CloudKitApprovalSubscriptionIDs.legacyV3],
+            timeout: 8
         )
-        let cleanupSem = DispatchSemaphore(value: 0)
-        cleanupOp.modifySubscriptionsResultBlock = { _ in cleanupSem.signal() }
-        database.add(cleanupOp)
-        _ = cleanupSem.wait(timeout: .now() + 8)
 
-        let alertSubID = "kc-secret-approval-request-alert-v4"
-        let dismissSubID = "kc-secret-approval-dismiss-silent-v4"
+        let vaultSub = CKRecordZoneSubscription(
+            zoneID: Self.vaultZoneID,
+            subscriptionID: CloudKitApprovalSubscriptionIDs.vaultSilent
+        )
+        let vaultInfo = CKSubscription.NotificationInfo()
+        vaultInfo.shouldSendContentAvailable = true
+        vaultSub.notificationInfo = vaultInfo
 
-        let dismissSub = CKRecordZoneSubscription(zoneID: Self.relayZoneID, subscriptionID: dismissSubID)
+        let v5Subscriptions = buildV5QuerySubscriptions(vaultSub: vaultSub)
+        do {
+            try modifySubscriptions(toSave: v5Subscriptions, toDelete: nil, timeout: 15)
+            // Remove legacy v4 zone subscriptions only after v5 query subscriptions succeed,
+            // preventing both duplicate banners and an unsubscribed gap on migration.
+            _ = try? modifySubscriptions(
+                toSave: nil,
+                toDelete: [
+                    CloudKitApprovalSubscriptionIDs.legacyV4Alert,
+                    CloudKitApprovalSubscriptionIDs.legacyV4Dismiss,
+                ],
+                timeout: 8
+            )
+            return
+        } catch let ckErr as CKError where Self.isSchemaOrArgumentError(ckErr) {
+            // Fall back to v4 zone subscriptions if the container schema has not yet indexed
+            // ApprovalRelayRequest / ApprovalRelayDismissal for CKQuerySubscription.
+            let v4Subscriptions = buildV4ZoneSubscriptions(vaultSub: vaultSub)
+            do {
+                try modifySubscriptions(toSave: v4Subscriptions, toDelete: nil, timeout: 15)
+            } catch let err as CloudKitTransportError {
+                throw err
+            } catch {
+                throw CloudKitTransportError.unavailable(error.localizedDescription)
+            }
+        } catch let err as CloudKitTransportError {
+            throw err
+        } catch {
+            throw CloudKitTransportError.unavailable(error.localizedDescription)
+        }
+    }
+
+    private func buildV5QuerySubscriptions(vaultSub: CKSubscription) -> [CKSubscription] {
+        let dismissSub = CKQuerySubscription(
+            recordType: "ApprovalRelayDismissal",
+            predicate: NSPredicate(value: true),
+            subscriptionID: CloudKitApprovalSubscriptionIDs.dismissQueryV5,
+            options: [.firesOnRecordCreation]
+        )
+        dismissSub.zoneID = Self.relayZoneID
+        let dismissInfo = CKSubscription.NotificationInfo()
+        dismissInfo.desiredKeys = ["requestID"]
+        dismissInfo.shouldSendContentAvailable = true
+        dismissSub.notificationInfo = dismissInfo
+
+        var toSave: [CKSubscription] = [dismissSub]
+
+        let includeAlert: Bool
+        #if !os(watchOS)
+        includeAlert = true
+        #else
+        includeAlert = isSubscriptionMissing(id: CloudKitApprovalSubscriptionIDs.alertQueryV5)
+        #endif
+
+        if includeAlert {
+            let alertSub = CKQuerySubscription(
+                recordType: "ApprovalRelayRequest",
+                predicate: NSPredicate(value: true),
+                subscriptionID: CloudKitApprovalSubscriptionIDs.alertQueryV5,
+                options: [.firesOnRecordCreation]
+            )
+            alertSub.zoneID = Self.relayZoneID
+            let alertInfo = CKSubscription.NotificationInfo()
+            alertInfo.title = "RemoteSudo 승인 요청"
+            alertInfo.alertBody = "Mac에서 보안 승인 요청이 도착했습니다. 눌러서 확인하세요."
+            alertInfo.soundName = "default"
+            alertInfo.category = "KC_SECRET_APPROVAL"
+            alertInfo.desiredKeys = ["requestID", "summary"]
+            alertInfo.collapseIDKey = "requestID"
+            alertInfo.shouldSendContentAvailable = true
+            alertInfo.shouldSendMutableContent = true
+            alertSub.notificationInfo = alertInfo
+            toSave.append(alertSub)
+        }
+
+        toSave.append(vaultSub)
+        return toSave
+    }
+
+    private func buildV4ZoneSubscriptions(vaultSub: CKSubscription) -> [CKSubscription] {
+        let dismissSub = CKRecordZoneSubscription(
+            zoneID: Self.relayZoneID,
+            subscriptionID: CloudKitApprovalSubscriptionIDs.legacyV4Dismiss
+        )
         dismissSub.recordType = "ApprovalRelayDismissal"
         let dismissInfo = CKSubscription.NotificationInfo()
         dismissInfo.shouldSendContentAvailable = true
@@ -400,49 +552,56 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
 
         var toSave: [CKSubscription] = [dismissSub]
 
+        let includeAlert: Bool
         #if !os(watchOS)
-        let alertSub = CKRecordZoneSubscription(zoneID: Self.relayZoneID, subscriptionID: alertSubID)
-        alertSub.recordType = "ApprovalRelayRequest"
-        let alertInfo = CKSubscription.NotificationInfo()
-        alertInfo.title = "RemoteSudo 승인 요청"
-        alertInfo.alertBody = "Mac에서 보안 키 접근 승인을 요청했습니다. 눌러서 확인하세요."
-        alertInfo.soundName = "default"
-        alertInfo.category = "KC_SECRET_APPROVAL"
-        alertInfo.shouldSendContentAvailable = true
-        alertInfo.shouldSendMutableContent = true
-        alertSub.notificationInfo = alertInfo
-        toSave.append(alertSub)
+        includeAlert = true
         #else
-        // A failed or unfinished read cannot establish that the rich alert subscription is missing.
-        final class SubscriptionCheck: @unchecked Sendable { var isMissing = false }
-        let check = SubscriptionCheck()
-        let checkSem = DispatchSemaphore(value: 0)
-        database.fetch(withSubscriptionID: alertSubID) { _, error in
-            check.isMissing = (error as? CKError)?.code == .unknownItem
-            checkSem.signal()
-        }
-        if checkSem.wait(timeout: .now() + 8) == .success && check.isMissing {
-            let alertSub = CKRecordZoneSubscription(zoneID: Self.relayZoneID, subscriptionID: alertSubID)
+        includeAlert = isSubscriptionMissing(id: CloudKitApprovalSubscriptionIDs.legacyV4Alert)
+        #endif
+
+        if includeAlert {
+            let alertSub = CKRecordZoneSubscription(
+                zoneID: Self.relayZoneID,
+                subscriptionID: CloudKitApprovalSubscriptionIDs.legacyV4Alert
+            )
             alertSub.recordType = "ApprovalRelayRequest"
             let alertInfo = CKSubscription.NotificationInfo()
-            alertInfo.alertBody = "Mac에서 보안 키 접근 승인을 요청했습니다."
+            alertInfo.title = "RemoteSudo 승인 요청"
+            alertInfo.alertBody = "Mac에서 보안 키 접근 승인을 요청했습니다. 눌러서 확인하세요."
             alertInfo.soundName = "default"
+            alertInfo.category = "KC_SECRET_APPROVAL"
             alertInfo.shouldSendContentAvailable = true
+            alertInfo.shouldSendMutableContent = true
             alertSub.notificationInfo = alertInfo
             toSave.append(alertSub)
         }
-        #endif
 
-        let vaultSub = CKRecordZoneSubscription(
-            zoneID: Self.vaultZoneID,
-            subscriptionID: "kc-secret-vault-zone-silent-sub"
-        )
-        let vaultInfo = CKSubscription.NotificationInfo()
-        vaultInfo.shouldSendContentAvailable = true
-        vaultSub.notificationInfo = vaultInfo
         toSave.append(vaultSub)
+        return toSave
+    }
 
-        let op = CKModifySubscriptionsOperation(subscriptionsToSave: toSave, subscriptionIDsToDelete: nil)
+    #if os(watchOS)
+    private func isSubscriptionMissing(id: String) -> Bool {
+        final class SubscriptionCheck: @unchecked Sendable { var isMissing = false }
+        let check = SubscriptionCheck()
+        let checkSem = DispatchSemaphore(value: 0)
+        database.fetch(withSubscriptionID: id) { _, error in
+            check.isMissing = (error as? CKError)?.code == .unknownItem
+            checkSem.signal()
+        }
+        return checkSem.wait(timeout: .now() + 8) == .success && check.isMissing
+    }
+    #endif
+
+    private func modifySubscriptions(
+        toSave: [CKSubscription]?,
+        toDelete: [CKSubscription.ID]?,
+        timeout: TimeInterval
+    ) throws {
+        let op = CKModifySubscriptionsOperation(
+            subscriptionsToSave: toSave,
+            subscriptionIDsToDelete: toDelete
+        )
         let sem = DispatchSemaphore(value: 0)
         final class Box: @unchecked Sendable { var error: Error? }
         let box = Box()
@@ -451,9 +610,31 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
             sem.signal()
         }
         database.add(op)
-        _ = sem.wait(timeout: .now() + 15)
+        guard sem.wait(timeout: .now() + timeout) == .success else {
+            op.cancel()
+            throw CloudKitTransportError.unavailable("CloudKit 알림 구독 등록 시간이 초과되었습니다.")
+        }
         if let err = box.error {
+            if let ckErr = err as? CKError, Self.isSchemaOrArgumentError(ckErr) {
+                throw ckErr
+            }
             throw CloudKitTransportError.unavailable(err.localizedDescription)
+        }
+    }
+
+    private static func isSchemaOrArgumentError(_ error: CKError) -> Bool {
+        switch error.code {
+        case .invalidArguments, .serverRejectedRequest, .unknownItem:
+            return true
+        case .partialFailure:
+            return error.partialErrorsByItemID?.values.contains { inner in
+                guard let ckErr = inner as? CKError else { return false }
+                return ckErr.code == .invalidArguments
+                    || ckErr.code == .serverRejectedRequest
+                    || ckErr.code == .unknownItem
+            } ?? false
+        default:
+            return false
         }
     }
 
@@ -507,7 +688,11 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
     }
 
     @discardableResult
-    private func modifyRecordsCAS(_ records: [CKRecord], savePolicy: CKModifyRecordsOperation.RecordSavePolicy) throws -> [CKRecord] {
+    private func modifyRecordsCAS(
+        _ records: [CKRecord],
+        savePolicy: CKModifyRecordsOperation.RecordSavePolicy,
+        rethrowSchemaError: Bool = false
+    ) throws -> [CKRecord] {
         let op = CKModifyRecordsOperation(recordsToSave: records, recordIDsToDelete: nil)
         op.savePolicy = savePolicy
         op.isAtomic = true
@@ -544,6 +729,9 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
            }) == true {
             throw CloudKitTransportError.serverRecordChanged
         }
+        if rethrowSchemaError, let ckErr = box.error as? CKError, Self.isSchemaOrArgumentError(ckErr) {
+            throw ckErr
+        }
         if let err = box.error {
             throw CloudKitTransportError.unavailable(err.localizedDescription)
         }
@@ -565,7 +753,9 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
             box.error = error
             sem.signal()
         }
-        _ = sem.wait(timeout: .now() + 15)
+        guard sem.wait(timeout: .now() + 15) == .success else {
+            throw CloudKitTransportError.unavailable("Timed out fetching CloudKit record.")
+        }
         if let ckErr = box.error as? CKError, ckErr.code == .unknownItem {
             return nil
         }
@@ -573,6 +763,170 @@ public final class CloudKitPrivateDatabaseTransport: CloudKitApprovalRelayTransp
             throw CloudKitTransportError.unavailable(err.localizedDescription)
         }
         return box.record
+    }
+
+    private func fetchRelayZoneRecordsDelta(recordTypes: Set<String>) throws -> [CKRecord] {
+        for attempt in 0..<2 {
+            let previousToken: CKServerChangeToken? = relayCacheLock.withLock {
+                attempt == 0 ? relayZoneChangeToken : nil
+            }
+            let config = CKFetchRecordZoneChangesOperation.ZoneConfiguration(
+                previousServerChangeToken: previousToken
+            )
+            let op = CKFetchRecordZoneChangesOperation(
+                recordZoneIDs: [Self.relayZoneID],
+                configurationsByRecordZoneID: [Self.relayZoneID: config]
+            )
+
+            final class Box: @unchecked Sendable {
+                let lock = NSLock()
+                var changed: [CKRecord.ID: CKRecord] = [:]
+                var deleted: Set<CKRecord.ID> = []
+                var latestToken: CKServerChangeToken?
+                var zoneError: Error?
+                var opError: Error?
+            }
+            let box = Box()
+            let sem = DispatchSemaphore(value: 0)
+
+            op.recordWasChangedBlock = { _, result in
+                guard case let .success(rec) = result,
+                      RelayZoneRetentionPolicy.relayRecordTypes.contains(rec.recordType) else { return }
+                box.lock.lock()
+                box.deleted.remove(rec.recordID)
+                box.changed[rec.recordID] = rec
+                box.lock.unlock()
+            }
+            op.recordWithIDWasDeletedBlock = { recID, _ in
+                box.lock.lock()
+                box.changed.removeValue(forKey: recID)
+                box.deleted.insert(recID)
+                box.lock.unlock()
+            }
+            op.recordZoneChangeTokensUpdatedBlock = { _, token, _ in
+                guard let token else { return }
+                box.lock.lock()
+                box.latestToken = token
+                box.lock.unlock()
+            }
+            op.recordZoneFetchResultBlock = { _, result in
+                box.lock.lock()
+                defer { box.lock.unlock() }
+                switch result {
+                case let .success((token, _, _)):
+                    box.latestToken = token
+                case let .failure(err):
+                    box.zoneError = err
+                }
+            }
+            op.fetchRecordZoneChangesResultBlock = { result in
+                if case let .failure(err) = result {
+                    box.lock.lock()
+                    box.opError = err
+                    box.lock.unlock()
+                }
+                sem.signal()
+            }
+            database.add(op)
+            guard sem.wait(timeout: .now() + 20) == .success else {
+                op.cancel()
+                throw CloudKitTransportError.unavailable("Timed out fetching CloudKit relay zone changes.")
+            }
+
+            if let ckErr = (box.zoneError ?? box.opError) as? CKError {
+                if ckErr.code == .zoneNotFound {
+                    relayCacheLock.withLock {
+                        relayZoneChangeToken = nil
+                        relayRecordsByID.removeAll()
+                    }
+                    return []
+                }
+                if ckErr.code == .changeTokenExpired, previousToken != nil, attempt == 0 {
+                    relayCacheLock.withLock {
+                        relayZoneChangeToken = nil
+                        relayRecordsByID.removeAll()
+                    }
+                    continue
+                }
+            }
+            if let err = box.opError ?? box.zoneError {
+                throw CloudKitTransportError.unavailable(err.localizedDescription)
+            }
+
+            return relayCacheLock.withLock {
+                if previousToken == nil {
+                    relayRecordsByID.removeAll()
+                }
+                for recID in box.deleted {
+                    relayRecordsByID.removeValue(forKey: recID)
+                }
+                for (recID, rec) in box.changed {
+                    relayRecordsByID[recID] = rec
+                }
+                if let token = box.latestToken {
+                    relayZoneChangeToken = token
+                }
+                return relayRecordsByID.values.filter { recordTypes.contains($0.recordType) }
+            }
+        }
+        return []
+    }
+
+    private func scheduleRelayCleanupIfNeeded(records: [CKRecord], now: Date = Date()) {
+        let shouldRun = relayCacheLock.withLock { () -> Bool in
+            guard RelayZoneRetentionPolicy.shouldPrune(lastPrunedAt: lastRelayPruneAt, now: now) else {
+                return false
+            }
+            lastRelayPruneAt = now
+            return true
+        }
+        guard shouldRun else { return }
+
+        let expiredIDs: [CKRecord.ID] = records.compactMap { rec in
+            let timestamp = (rec["createdAt"] as? Date)
+                ?? (rec["dismissedAt"] as? Date)
+                ?? rec.creationDate
+            guard RelayZoneRetentionPolicy.isExpired(
+                recordType: rec.recordType,
+                timestamp: timestamp,
+                now: now
+            ) else { return nil }
+            return rec.recordID
+        }
+        guard !expiredIDs.isEmpty else { return }
+
+        pruneQueue.async { [weak self] in
+            guard let self else { return }
+            let batchSize = 100
+            var index = 0
+            while index < expiredIDs.count {
+                let end = min(index + batchSize, expiredIDs.count)
+                let batch = Array(expiredIDs[index..<end])
+                index = end
+
+                let op = CKModifyRecordsOperation(recordsToSave: nil, recordIDsToDelete: batch)
+                op.isAtomic = false
+                let sem = DispatchSemaphore(value: 0)
+                final class Box: @unchecked Sendable { var succeeded = false }
+                let box = Box()
+                op.modifyRecordsResultBlock = { result in
+                    if case .success = result { box.succeeded = true }
+                    sem.signal()
+                }
+                self.database.add(op)
+                guard sem.wait(timeout: .now() + 20) == .success else {
+                    op.cancel()
+                    return
+                }
+                if box.succeeded {
+                    self.relayCacheLock.withLock {
+                        for recID in batch {
+                            self.relayRecordsByID.removeValue(forKey: recID)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     private func fetchZoneRecords(zoneID: CKRecordZone.ID, recordType: String) throws -> [CKRecord] {

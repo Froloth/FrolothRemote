@@ -118,6 +118,8 @@ public struct CapabilityLeaseRecord: Sendable, Identifiable {
     public let rootLeaseID: UUID
     public let parentLeaseID: UUID?
     public let holderDigest: String
+    /// In-memory binding for Studio remote consent. Never delegated or serialized.
+    var studioApproverPin: DesignStudioApproverPin?
     public let allowedKeys: Set<String>
     public let allowedActions: [CapabilityActionKind]
     public let isPermanent: Bool
@@ -212,7 +214,8 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         maxDepth: Int,
         permanent: Bool = false,
         callerProcess: String? = nil,
-        reason: String? = nil
+        reason: String? = nil,
+        studioApproverPin: DesignStudioApproverPin? = nil
     ) throws -> CapabilityLeaseRecord {
         let cleanKeys = Set(keys.map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty })
         guard !allowedActions.isEmpty else {
@@ -239,7 +242,7 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
         let id = UUID()
         let wallNow = nowWall()
         let monoNow = nowMonotonic()
-        let record: CapabilityLeaseRecord
+        var record: CapabilityLeaseRecord
         if permanent {
             record = CapabilityLeaseRecord(
                 id: id,
@@ -290,6 +293,7 @@ public final class CapabilityLeaseRegistry: @unchecked Sendable {
             )
         }
 
+        record.studioApproverPin = studioApproverPin
         lock.lock()
         leases[id] = record
         if permanent {

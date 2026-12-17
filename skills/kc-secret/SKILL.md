@@ -14,7 +14,7 @@ Use `kc-secret mcp` or `kc-secret lease` / `kc-secret run` so all plaintext stay
 ## Standard Agent Workflows
 
 ### A. Zero-Plaintext MCP Server (`kc-secret mcp`)
-Launch `kc-secret mcp` as a stdio MCP tool server exposing 13 zero-plaintext tools:
+Launch `kc-secret mcp` as a stdio MCP tool server exposing 15 zero-plaintext tools:
 - `list_secrets` — metadata, domains, masked previews (never plaintext)
 - `secret_status` — key availability & auth policy without decryption
 - `request_secret_from_owner` — prompts owner out-of-band to provide a missing key
@@ -29,6 +29,12 @@ Launch `kc-secret mcp` as a stdio MCP tool server exposing 13 zero-plaintext too
 
 - `list_remote_hosts` — saved RemoteSudo host profiles as zero-plaintext summaries (name, host, port, auth kind, trust requirement, Tailscale flag, `hasStoredCredential`, last probe); works without the daemon
 - `probe_remote_host` — `{host, port?, timeout_seconds?}`; credential-free RFB probe returning `protocol_banner`, `offered_security_types`, `supports_apple_ard`, `allows_weak_vnc`, `allows_unauthenticated`, `is_tailscale_host`, `latency_ms`, `satisfies_strict_ard`
+- `request_remote_auth` — pass `method` (`sign_in`, `pair_qr`, `confirm` or `custom`), public labels `service` (1–40 characters) and `action` (1–64), and `challengeSHA256` from a fresh challenge (64 lowercase hex digits). `ttlSeconds` defaults to 120 and must be 1–120. `pair_qr` requires a six-digit public `comparisonCode`. Only a paired iPhone or iPad can approve. The grant is immediately consumed once. Execute the requested action only after `approved: true`.
+- `send_remote_pairing_invite` — only on explicit user request, pass `{"provider":"design-studio"}` or another registered provider ID. RemoteSudo requests one signed delivery receipt from a paired iPhone or iPad within 120 seconds. Design Studio invitations require its pinned approval device and remote pairing enabled. `delivered: true` still means `approved: false`. Wait for separate owner approval before pairing.
+
+Use the trusted hardened Developer ID–signed `io.remotesudo.cli` binary for `remote-sudo auth request`. Keep QR payloads, URLs, passwords, OTPs and tokens out of MCP, chat and argv. The CLI can read QR text, PNG or JPEG locally with `--method pair_qr --qr-stdin --comparison-code "$PUBLIC_CODE"`.
+
+For `remote-sudo auth invite --provider <id>`, the owner registers `~/Library/Application Support/kc-secret/PairingProviders/<id>.json` with `service`, `route`, `port` and `invitation`. Use private files (0600) and directories (0700), absolute paths and no symlinks. The provider must have an active, unused invitation. Do not supply paths or links as tool arguments.
 
 ### B. CLI Workflow
 1. **Diagnose & inspect metadata (0 plaintext bytes):**
@@ -71,7 +77,7 @@ Launch `kc-secret mcp` as a stdio MCP tool server exposing 13 zero-plaintext too
 
    # Host permission gates (closed typed enum, .strict multi-device approval, zeroized sudo inside KCSecretMac)
    kc-secret gate list --json
-   kc-secret gate request --action xcode-mcp-allow-folder --path /Volumes/eyedisk/develop/plugins/design-workbench/Apps --reason "Enable Xcode MCP for Studio" --json
+   kc-secret gate request --action xcode-mcp-allow-folder --path /Users/oozoofrog/develop/plugins/design-workbench/Apps --reason "Enable Xcode MCP for Studio" --json
    kc-secret gate request --action xcode-mcp-approve --reason "Enable Xcode MCP server" --json
 
    kc-secret bridge enroll --key STRIPE_LIVE --service api.stripe.com --account ops --class genp --json
